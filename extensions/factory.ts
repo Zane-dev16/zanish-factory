@@ -38,6 +38,11 @@ function isWorktreePathSafe(worktree: string, cwd: string): boolean {
 const NO_FACTORY = "No factory found in this directory.\nRun /setup-factory to create one.";
 const CONFIG_REL = ".pi/factory.json";
 
+function emit(ctx: any, text: string): void {
+  if (ctx?.hasUI) ctx.ui.notify(text, "info");
+  console.log(text);
+}
+
 function configPath(cwd: string): string {
   return path.join(cwd, CONFIG_REL);
 }
@@ -256,17 +261,19 @@ export default function factory(pi: ExtensionAPI): void {
     description: "Open the factory head agent for this directory",
     handler: async (args, ctx) => {
       if (!factoryExists(ctx.cwd)) {
-        ctx.ui.notify(NO_FACTORY, "info");
+        emit(ctx, NO_FACTORY);
         return;
       }
       let config: string;
       try {
         config = fs.readFileSync(configPath(ctx.cwd), "utf-8");
       } catch {
-        ctx.ui.notify("Factory config unreadable. Run /setup-factory to recreate it.", "info");
+        emit(ctx, "Factory config unreadable. Run /setup-factory to recreate it.");
         return;
       }
-      await pi.sendUserMessage(headInstructions(ctx.cwd, config, args.trim()));
+      const head = headInstructions(ctx.cwd, config, args.trim());
+      if (!ctx.hasUI) console.log(head);
+      await pi.sendUserMessage(head);
     },
   });
 
@@ -274,7 +281,7 @@ export default function factory(pi: ExtensionAPI): void {
     description: "Create a factory in this directory",
     handler: async (_args, ctx) => {
       if (factoryExists(ctx.cwd)) {
-        ctx.ui.notify("Factory already exists here. Edit .pi/factory.json through the head agent.", "info");
+        emit(ctx, "Factory already exists here. Edit .pi/factory.json through the head agent.");
         return;
       }
       let entries: string[] = [];
@@ -304,7 +311,7 @@ export default function factory(pi: ExtensionAPI): void {
       fs.mkdirSync(path.join(ctx.cwd, ".pi"), { recursive: true });
       const config = { scopeDir, createdAt: new Date().toISOString(), agents: ["head", "builder", "verifier", "reviewer"] };
       fs.writeFileSync(configPath(ctx.cwd), `${JSON.stringify(config, null, 2)}\n`);
-      ctx.ui.notify(`Factory created. Scope: ${scopeDir}. Agents: head, builder, verifier, reviewer.`, "info");
+      emit(ctx, `Factory created. Scope: ${scopeDir}. Agents: head, builder, verifier, reviewer.`);
     },
   });
 }
