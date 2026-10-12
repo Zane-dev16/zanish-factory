@@ -1,3 +1,5 @@
 # zanish-factory
 
-Autonomous software workspace operated through Pi. See `SPEC.md`.
+Pi factory package. Manifest in `package.json`. Behavior in `../docs/SPEC.md`.
+
+Run `scripts/verify-factory.sh` for the SPEC gate.
