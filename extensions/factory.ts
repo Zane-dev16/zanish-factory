@@ -13,8 +13,27 @@ type Task = {
   commit: string | null;
   needsVerification: boolean;
 };
-type Agent = { role: string; taskId: string | null };
-type FactoryState = { scopeDir: string; tasks: Record<string, Task>; agents: Record<string, Agent> };
+type KnownRole = "head" | "builder" | "verifier" | "reviewer";
+type AgentRole = KnownRole | (string & {});
+type Agent = { role: AgentRole; taskId: string | null };
+type FactoryMessage = { from: string; to: string; body: string; at: string };
+type FactoryState = { scopeDir: string; tasks: Record<string, Task>; agents: Record<string, Agent>; messages: FactoryMessage[] };
+const KNOWN_ROLES: KnownRole[] = ["head", "builder", "verifier", "reviewer"];
+
+function safeQuote(s: string): string {
+  return s.replace(/'/g, `'\\''`);
+}
+
+function isWorktreePathSafe(worktree: string, cwd: string): boolean {
+  if (!worktree || !worktree.trim()) return false;
+  if (/[\n\r]/.test(worktree)) return false;
+  if (/[;|&$`\\]/.test(worktree)) return false;
+  const resolved = path.resolve(cwd, worktree);
+  if (resolved === cwd || resolved.startsWith(cwd + path.sep)) return true;
+  if (resolved === "/tmp" || resolved.startsWith("/tmp/")) return true;
+  if (resolved === "/workspace" || resolved.startsWith("/workspace/")) return true;
+  return false;
+}
 
 const NO_FACTORY = "No factory found in this directory.\nRun /setup-factory to create one.";
 const CONFIG_REL = ".pi/factory.json";
@@ -36,19 +55,23 @@ const states = new Map<string, FactoryState>();
 function getState(scopeDir: string): FactoryState {
   let state = states.get(scopeDir);
   if (!state) {
-    state = { scopeDir, tasks: {}, agents: {} };
+    state = { scopeDir, tasks: {}, agents: {}, messages: [] };
     states.set(scopeDir, state);
   }
   return state;
 }
 
-function getTask(state: FactoryState, taskId: string): Task {
+function getOrCreateTask(state: FactoryState, taskId: string): Task {
   let task = state.tasks[taskId];
   if (!task) {
     task = { status: "running", approvals: [], blocker: null, commit: null, needsVerification: true };
     state.tasks[taskId] = task;
   }
   return task;
+}
+
+function requireTask(state: FactoryState, taskId: string): Task | null {
+  return state.tasks[taskId] ?? null;
 }
 
 function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: string } {
@@ -98,13 +121,15 @@ export default function factory(pi: ExtensionAPI): void {
     description:
       "Launch a factory agent for a task via Pi subagent spawning. Roles: head, builder, verifier, reviewer.",
     parameters: Type.Object({
-      taskId: Type.String({ description: "Factory task id" }),
-      role: Type.String({ description: "Agent role to launch" }),
-      task: Type.String({ description: "Work description for the agent" }),
+      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
+      role: Type.String({ minLength: 1, description: "Agent role to launch" }),
+      task: Type.String({ minLength: 1, description: "Work description for the agent" }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const state = getState(ctx.cwd);
-      const task = getTask(state, params.taskId);
+      if (!(KNOWN_ROLES as string[]).includes(params.role))
+        console.warn(`Custom factory role "${params.role}" not in ${(KNOWN_ROLES as string[]).join("|")}.`);
+      const task = getOrCreateTask(state, params.taskId);
       if (task.status === "paused" || task.status === "abandoned")
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
       const callable = ctx.tools.map((t) => t.name);
@@ -116,7 +141,7 @@ export default function factory(pi: ExtensionAPI): void {
       const outcome = await ctx.executeTool("subagent", { agent: params.role, task: params.task });
       const first = outcome.content[0];
       const out = first && first.type === "text" ? first.text : "(no output)";
-      state.agents[params.role] = { role: params.role, taskId: params.taskId };
+      state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
       return textResult(`Launched ${params.role} for "${params.taskId}": ${out}`, {
         taskId: params.taskId,
         role: params.role,
@@ -129,13 +154,14 @@ export default function factory(pi: ExtensionAPI): void {
     label: "Send message",
     description: "Pass a message between factory agents. Carry the relevant point, not full histories.",
     parameters: Type.Object({
-      from: Type.String({ description: "Sending agent" }),
-      to: Type.String({ description: "Receiving agent" }),
-      body: Type.String({ description: "The relevant point to convey" }),
+      from: Type.String({ minLength: 1, description: "Sending agent" }),
+      to: Type.String({ minLength: 1, description: "Receiving agent" }),
+      body: Type.String({ minLength: 1, description: "The relevant point to convey" }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      getState(ctx.cwd);
-      return textResult(`Message from ${params.from} to ${params.to}: ${params.body}`, { ...params });
+      const state = getState(ctx.cwd);
+      state.messages.push({ from: params.from, to: params.to, body: params.body, at: new Date().toISOString() });
+      return textResult(`Message from ${params.from} to ${params.to}: ${params.body} (${state.messages.length} stored)`, { ...params, count: state.messages.length });
     },
   });
 
@@ -144,7 +170,7 @@ export default function factory(pi: ExtensionAPI): void {
     label: "Set task status",
     description: "Move a factory task through its lifecycle. Pause blocks merge and leaves work alone.",
     parameters: Type.Object({
-      taskId: Type.String({ description: "Factory task id" }),
+      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       status: Type.Union(
         [
           Type.Literal("running"),
@@ -159,7 +185,8 @@ export default function factory(pi: ExtensionAPI): void {
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const state = getState(ctx.cwd);
-      const task = getTask(state, params.taskId);
+      const task = requireTask(state, params.taskId);
+      if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
       task.status = params.status;
       if (params.status === "abandoned") task.blocker = null;
       return textResult(`Task "${params.taskId}" is now ${params.status}.`, {
@@ -174,7 +201,7 @@ export default function factory(pi: ExtensionAPI): void {
     label: "Check merge gate",
     description:
       "Check whether a task may merge. Review approval is the minimum; verified flows need both approvals on the exact commit.",
-    parameters: Type.Object({ taskId: Type.String({ description: "Factory task id" }) }),
+    parameters: Type.Object({ taskId: Type.String({ minLength: 1, description: "Factory task id" }) }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const gate = canMerge(params.taskId, getState(ctx.cwd));
       return textResult(gate.reason, { taskId: params.taskId, ok: gate.ok });
@@ -187,26 +214,30 @@ export default function factory(pi: ExtensionAPI): void {
     description:
       "Release task resources after merge or abandonment. Removes the git worktree, preserves needed work, surfaces incomplete cleanup.",
     parameters: Type.Object({
-      taskId: Type.String({ description: "Factory task id" }),
-      worktree: Type.Optional(Type.String({ description: "Worktree path to remove" })),
+      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
+      worktree: Type.Optional(Type.String({ minLength: 1, description: "Worktree path to remove" })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const state = getState(ctx.cwd);
-      const task = state.tasks[params.taskId];
+      const task = requireTask(state, params.taskId);
       const notes: string[] = [];
-      if (params.worktree && ctx.tools.map((t) => t.name).includes("bash")) {
-        const outcome = await ctx.executeTool("bash", {
-          command: `git worktree remove --force ${params.worktree} || git worktree prune`,
-        });
-        const first = outcome.content[0];
-        notes.push(first && first.type === "text" ? first.text : "worktree removal attempted");
-      } else if (params.worktree) {
-        notes.push(`Remove worktree manually: git worktree remove --force ${params.worktree}`);
+      if (params.worktree) {
+        if (!isWorktreePathSafe(params.worktree, ctx.cwd))
+          return textResult(`Refused: invalid worktree path "${params.worktree}".`, { taskId: params.taskId });
+        if (ctx.tools.map((t) => t.name).includes("bash")) {
+          const outcome = await ctx.executeTool("bash", {
+            command: `git worktree remove --force '${safeQuote(params.worktree)}' || git worktree prune`,
+          });
+          const first = outcome.content[0];
+          notes.push(first && first.type === "text" ? first.text : "worktree removal attempted");
+        } else {
+          notes.push(`Remove worktree manually: git worktree remove --force '${safeQuote(params.worktree)}'`);
+        }
       }
-      for (const [name, agent] of Object.entries(state.agents)) {
-        if (agent.taskId === params.taskId) {
-          agent.taskId = null;
-          notes.push(`Released agent ${name}.`);
+      for (const [key, agent] of Object.entries(state.agents)) {
+        if (key.startsWith(`${params.taskId}:`) || agent.taskId === params.taskId) {
+          delete state.agents[key];
+          notes.push(`Released agent ${agent.role}.`);
         }
       }
       if (task && task.status !== "merged") {
@@ -228,7 +259,13 @@ export default function factory(pi: ExtensionAPI): void {
         ctx.ui.notify(NO_FACTORY, "info");
         return;
       }
-      const config = fs.readFileSync(configPath(ctx.cwd), "utf-8");
+      let config: string;
+      try {
+        config = fs.readFileSync(configPath(ctx.cwd), "utf-8");
+      } catch {
+        ctx.ui.notify("Factory config unreadable. Run /setup-factory to recreate it.", "info");
+        return;
+      }
       await pi.sendUserMessage(headInstructions(ctx.cwd, config, args.trim()));
     },
   });
