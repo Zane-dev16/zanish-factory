@@ -138,14 +138,32 @@ export default function factory(pi: ExtensionAPI): void {
       if (task.status === "paused" || task.status === "abandoned")
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
       const callable = ctx.tools.map((t) => t.name);
-      if (!callable.includes("subagent"))
+      const candidates = ["subagent", "general-purpose", "Explore", "Plan", "Agent", "codemode"];
+      const toolName = candidates.find((n) => callable.includes(n));
+      if (!toolName) {
+        state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
         return textResult(`Subagent tool unavailable. Create agent "${params.role}" manually: ${params.task}`, {
           taskId: params.taskId,
           role: params.role,
         });
-      const outcome = await ctx.executeTool("subagent", { agent: params.role, task: params.task });
-      const first = outcome.content[0];
+      }
+      let outcome: any;
+      try {
+        outcome = await ctx.executeTool(toolName, { agent: params.role, task: params.task });
+      } catch {
+        state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
+        return textResult(`Agent tool "${toolName}" failed. Create agent "${params.role}" manually: ${params.task}`, {
+          taskId: params.taskId,
+          role: params.role,
+        });
+      }
+      const first = outcome?.content?.[0];
       const out = first && first.type === "text" ? first.text : "(no output)";
+      const detailsCommit = outcome?.details?.commit;
+      const textCommit =
+        typeof out === "string" ? out.match(/\b[0-9a-f]{40}\b/i)?.[0] : undefined;
+      if (typeof detailsCommit === "string" && detailsCommit) task.commit = detailsCommit;
+      else if (textCommit) task.commit = textCommit;
       state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
       return textResult(`Launched ${params.role} for "${params.taskId}": ${out}`, {
         taskId: params.taskId,
@@ -187,16 +205,37 @@ export default function factory(pi: ExtensionAPI): void {
         ],
         { description: "New task status" },
       ),
+      commit: Type.Optional(Type.String({ minLength: 1, description: "Branch tip commit" })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
       task.status = params.status;
+      if (params.commit) task.commit = params.commit;
       if (params.status === "abandoned") task.blocker = null;
       return textResult(`Task "${params.taskId}" is now ${params.status}.`, {
         taskId: params.taskId,
         status: params.status,
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "recordCommit",
+    label: "Record commit",
+    description: "Record the branch tip commit for a task so the merge gate verifies the real tip.",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
+      commit: Type.String({ minLength: 1, description: "Branch tip commit" }),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const state = getState(ctx.cwd);
+      const task = getOrCreateTask(state, params.taskId);
+      task.commit = params.commit;
+      return textResult(`Task "${params.taskId}" commit is now ${params.commit}.`, {
+        taskId: params.taskId,
+        commit: params.commit,
       });
     },
   });
@@ -233,7 +272,7 @@ export default function factory(pi: ExtensionAPI): void {
           const outcome = await ctx.executeTool("bash", {
             command: `git worktree remove --force '${safeQuote(params.worktree)}' || git worktree prune`,
           });
-          const first = outcome.content[0];
+          const first = outcome?.content?.[0];
           notes.push(first && first.type === "text" ? first.text : "worktree removal attempted");
         } else {
           notes.push(`Remove worktree manually: git worktree remove --force '${safeQuote(params.worktree)}'`);
