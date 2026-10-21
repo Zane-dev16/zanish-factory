@@ -70,6 +70,35 @@ function requireTask(state: FactoryState, taskId: string): Task | null {
   return state.tasks[taskId] ?? null;
 }
 
+// Pause/resume log. LogLine: "- <time> | <event> | <commit>". Git branch and worktree stay the source of truth. The log is only a bookmark.
+function safeTaskId(taskId: string): string {
+  return taskId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80) || "task";
+}
+
+function taskLogPath(cwd: string, taskId: string): string {
+  return path.join(cwd, ".pi", "factory", "tasks", `${safeTaskId(taskId)}.md`);
+}
+
+function appendTaskLog(cwd: string, taskId: string, event: TaskStatus, commit: string | null): number {
+  try {
+    const p = taskLogPath(cwd, taskId);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.appendFileSync(p, `- ${new Date().toISOString()} | ${event} | ${commit ?? "-"}\n`);
+    return fs.readFileSync(p, "utf-8").split("\n").filter((l) => l.startsWith("- ")).length;
+  } catch {
+    return 0;
+  }
+}
+
+function readTaskLogTail(cwd: string, taskId: string, n = 20): string {
+  try {
+    const lines = fs.readFileSync(taskLogPath(cwd, taskId), "utf-8").split("\n").filter(Boolean);
+    return lines.slice(-n).join("\n") || "(empty log)";
+  } catch {
+    return "(no log yet)";
+  }
+}
+
 function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: string } {
   const task = state.tasks[taskId];
   if (!task) return { ok: false, reason: `Unknown task "${taskId}".` };
@@ -185,6 +214,17 @@ export default function factory(pi: ExtensionAPI): void {
       task.status = params.status;
       if (params.commit) task.commit = params.commit;
       if (params.status === "abandoned") task.blocker = null;
+      const n = appendTaskLog(ctx.cwd, params.taskId, params.status, task.commit);
+      if (params.status === "paused")
+        return textResult(
+          `Task "${params.taskId}" paused at event-${n} on ${task.commit ?? "no commit"}. Resume: read last 20 log lines plus git log --oneline -5, then continue at the next step.`,
+          { taskId: params.taskId, status: params.status },
+        );
+      if (params.status === "running" && n > 1)
+        return textResult(
+          `Task "${params.taskId}" resumed. Log tail:\n${readTaskLogTail(ctx.cwd, params.taskId)}\nNext: git log --oneline -5, then continue at the next step.`,
+          { taskId: params.taskId, status: params.status },
+        );
       return textResult(`Task "${params.taskId}" is now ${params.status}.`, {
         taskId: params.taskId,
         status: params.status,

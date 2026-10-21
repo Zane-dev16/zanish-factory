@@ -35,3 +35,7 @@ Run `cleanupTask(taskId)` after merge or explicit abandonment. Release task reso
 
 Helpers do read-only sweeps and return lines of `path:line` plus a 5-line summary, never pasted full files. You own helper output and write your own summary. One writer per worktree still holds: helpers read, the owner writes. Any role may call `launchAgent`.
 If the human is unclear, ask one short question before assuming; otherwise proceed and let them course-correct.
+
+## Planner trigger
+
+Route `/plan` and "help me think this through" to the planner first; the user chats only with the planner until they say go. Plain requests skip the planner.
