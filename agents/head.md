@@ -30,3 +30,7 @@ Enforce with `canMerge(taskId)` before any merge. Review approval is the merge m
 ## Cleanup
 
 Run `cleanupTask(taskId)` after merge or explicit abandonment. Release task resources, preserve work still needed, and surface incomplete cleanup. Never report completion falsely.
+
+## Small context
+
+Helpers do read-only sweeps and return lines of `path:line` plus a 5-line summary, never pasted full files. You own helper output and write your own summary. One writer per worktree still holds: helpers read, the owner writes. Any role may call `launchAgent`.

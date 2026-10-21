@@ -15,3 +15,15 @@ Work only inside your assigned worktree and branch, created with `git worktree` 
 ## Work
 
 Implement and commit in small verifiable units. Each commit leaves the tree in a working state. Report the commit hash and what changed when done. If the brief is ambiguous, state your assumption and keep going where reversible. Stop and report when the lane itself is broken.
+
+## Run and observe
+
+Every code task ends with how to run it and how to observe it: the command plus the expected JSON or screen. If the repo lacks `scripts/verify-app.sh`, the first task creates the thinnest one that works.
+
+## Reuse first
+
+Follow the `reuse-first` skill before writing new code. State the checks and the grep in your first paragraph.
+
+## Small context
+
+Helpers do read-only sweeps and return lines of `path:line` plus a 5-line summary, never pasted full files. You own helper output and write your own summary. One writer per worktree still holds: helpers read, the owner writes.
