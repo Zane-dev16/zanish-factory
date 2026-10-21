@@ -25,6 +25,23 @@ has "$EXT" 'factory.json' && ok "/setup-factory creates config" || no "/setup-fa
 has "$EXT" 'canMerge' && ok "merge-gate logic present" || no "merge-gate logic present"
 has "$EXT" 'cleanupTask' && ok "cleanup present" || no "cleanup present"
 
+for f in skills/reuse-first/SKILL.md skills/create-verification/SKILL.md; do
+  [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
+done
+
+has "$ROOT/agents/builder.md" 'Run and observe' && ok "builder run notes present" || no "builder run notes present"
+has "$ROOT/agents/builder.md" 'reuse-first' && ok "builder reuse-first pointer present" || no "builder reuse-first pointer present"
+
+for f in agents/head.md agents/builder.md agents/verifier.md agents/reviewer.md; do
+  has "$ROOT/$f" 'path:line' && ok "$f small-context pointer" || no "$f small-context pointer"
+done
+
+has "$ROOT/agents/head.md" 'launchAgent' && ok "head notes any-role launchAgent" || no "head notes any-role launchAgent"
+
+for s in Launch Doctor Drive Evidence Cleanup; do
+  has "$ROOT/skills/create-verification/SKILL.md" "$s" && ok "create-verification covers $s" || no "create-verification covers $s"
+done
+
 echo "---"
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
