@@ -6,6 +6,16 @@ import { Type } from "typebox";
 type TaskStatus = "running" | "verifying" | "reviewing" | "merged" | "abandoned" | "paused";
 type Approval = { role: "reviewer" | "verifier"; commit: string; ok: boolean };
 type Blocker = { what: string; why: string; needed: string; next: string } | null;
+type HumanFormat = "yes_no" | "choice" | "free_text";
+type HumanRequest = {
+  question: string;
+  context: string;
+  urgency: string;
+  format: HumanFormat;
+  options: string[];
+  attempts: number;
+};
+const MAX_HUMAN_RETRIES = 3;
 type Task = {
   status: TaskStatus;
   approvals: Approval[];
@@ -14,7 +24,7 @@ type Task = {
   needsVerification: boolean;
 };
 type Agent = { role: string; taskId: string | null };
-type FactoryState = { scopeDir: string; tasks: Record<string, Task>; agents: Record<string, Agent> };
+type FactoryState = { scopeDir: string; tasks: Record<string, Task>; agents: Record<string, Agent>; human: Record<string, HumanRequest>; parked: Record<string, string> };
 
 function safeQuote(s: string): string {
   return s.replace(/'/g, `'\\''`);
@@ -51,7 +61,7 @@ const states = new Map<string, FactoryState>();
 function getState(scopeDir: string): FactoryState {
   let state = states.get(scopeDir);
   if (!state) {
-    state = { scopeDir, tasks: {}, agents: {} };
+    state = { scopeDir, tasks: {}, agents: {}, human: {}, parked: {} };
     states.set(scopeDir, state);
   }
   return state;
@@ -99,6 +109,25 @@ function readTaskLogTail(cwd: string, taskId: string, n = 20): string {
   }
 }
 
+function checkHumanAnswer(req: HumanRequest, answer: string): string | null {
+  const a = answer.trim();
+  if (!a) return "Empty answer. Please reply with substance.";
+  if (req.format === "yes_no" && !/^(yes|no|y|n)$/i.test(a)) return `Expected yes or no, got "${answer}".`;
+  if (req.format === "choice" && !req.options.some((o) => o.toLowerCase() === a.toLowerCase()))
+    return `Expected one of ${req.options.join(" | ")}, got "${answer}".`;
+  return null;
+}
+
+function humanPrompt(req: HumanRequest): string {
+  const hint =
+    req.format === "yes_no"
+      ? "Reply yes or no."
+      : req.format === "choice"
+        ? `Reply with one of: ${req.options.join(" | ")}.`
+        : "Reply in free text.";
+  return `${req.question} [${req.urgency}] ${hint} Context: ${req.context}`;
+}
+
 function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: string } {
   const task = state.tasks[taskId];
   if (!task) return { ok: false, reason: `Unknown task "${taskId}".` };
@@ -128,7 +157,7 @@ function headInstructions(scopeDir: string, config: string, request: string): st
     `Factory config: ${config}`,
     `Request: ${request || "(no request given; ask what the user wants)"}`,
     ``,
-    `Mechanics. Use the factory tools. launchAgent(taskId, role) spawns a Pi subagent with isolated context. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle. canMerge(taskId) checks the merge gate. cleanupTask(taskId) releases resources.`,
+    `Mechanics. Use the factory tools. launchAgent(taskId, role) spawns a Pi subagent with isolated context. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle. canMerge(taskId) checks the merge gate. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
     `Code tasks run in isolation. Create a branch per task and a worktree with git worktree add. Open PRs and merge with gh without routine permission prompts.`,
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop abandons the task and runs cleanup: release worktrees and agents, preserve work still needed, surface incomplete work. Never report completion falsely.`,
@@ -285,6 +314,109 @@ export default function factory(pi: ExtensionAPI): void {
         notes.push(`Unknown task "${params.taskId}". Released matching agents only.`);
       }
       return textResult(notes.join(" "), { taskId: params.taskId });
+    },
+  });
+
+  pi.registerTool({
+    name: "requestHuman",
+    label: "Request human input",
+    description:
+      "Ask the human about a true blocker or one-way door. Reversible work proceeds without asking. Malformed answers retry up to 3 times, then escalate.",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
+      question: Type.String({ minLength: 1, description: "The exact question for the human" }),
+      context: Type.String({ minLength: 1, description: "Why this is stuck and what follows once answered" }),
+      urgency: Type.String({ minLength: 1, description: "How urgent the answer is" }),
+      format: Type.Union([Type.Literal("yes_no"), Type.Literal("choice"), Type.Literal("free_text")], {
+        description: "Expected answer shape",
+      }),
+      options: Type.Optional(Type.Array(Type.String(), { description: "Allowed answers when format is choice" })),
+      answer: Type.Optional(Type.String({ description: "Human answer routed back to the task" })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const state = getState(ctx.cwd);
+      const task = requireTask(state, params.taskId);
+      if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
+      if (task.status === "paused" || task.status === "abandoned")
+        return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
+      if (params.format === "choice" && !(params.options ?? []).length)
+        return textResult(`Refused: format "choice" needs options. Resend with options listed.`, {
+          taskId: params.taskId,
+        });
+      if (params.answer === undefined) {
+        const prior = state.human[params.taskId];
+        const req: HumanRequest = {
+          question: params.question,
+          context: params.context,
+          urgency: params.urgency,
+          format: params.format,
+          options: params.options ?? [],
+          attempts: prior && prior.question === params.question ? prior.attempts : 0,
+        };
+        state.human[params.taskId] = req;
+        task.blocker = {
+          what: params.question,
+          why: params.context,
+          needed: params.question,
+          next: `Unblocks when the human answers (${params.format}).`,
+        };
+        return textResult(`Human input requested for "${params.taskId}": ${humanPrompt(req)}`, {
+          taskId: params.taskId,
+          format: params.format,
+        });
+      }
+      const req = state.human[params.taskId];
+      if (!req)
+        return textResult(`No pending human request for "${params.taskId}". Call without answer first.`, {
+          taskId: params.taskId,
+        });
+      const err = checkHumanAnswer(req, params.answer);
+      if (!err) {
+        delete state.human[params.taskId];
+        task.blocker = null;
+        return textResult(`Human answered for "${params.taskId}": ${params.answer.trim()}`, {
+          taskId: params.taskId,
+        });
+      }
+      req.attempts += 1;
+      if (req.attempts >= MAX_HUMAN_RETRIES) {
+        task.blocker = {
+          what: req.question,
+          why: req.context,
+          needed: req.question,
+          next: `Human answers were malformed ${req.attempts} times. Escalated: decide without them or pause the task.`,
+        };
+        return textResult(
+          `Escalated "${params.taskId}" after ${req.attempts} malformed answers. Last error: ${err} Blocker: stuck on "${req.question}" because "${req.context}". Needed: "${req.question}". Next once it arrives: resume the task.`,
+          { taskId: params.taskId, escalated: true },
+        );
+      }
+      return textResult(
+        `Malformed answer for "${params.taskId}" (attempt ${req.attempts} of ${MAX_HUMAN_RETRIES}). ${err}`,
+        { taskId: params.taskId },
+      );
+    },
+  });
+
+  pi.registerTool({
+    name: "doneForNow",
+    label: "Park task for now",
+    description: "Park a task with a summary of what is done and what is next. Resume with setStatus running.",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
+      summary: Type.String({ minLength: 1, description: "What is done and what is next" }),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const state = getState(ctx.cwd);
+      const task = requireTask(state, params.taskId);
+      if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
+      task.status = "paused";
+      state.parked[params.taskId] = params.summary;
+      const n = appendTaskLog(ctx.cwd, params.taskId, "paused", task.commit);
+      return textResult(
+        `Task "${params.taskId}" parked at event-${n}. Summary: ${params.summary} Resume: setStatus running, then continue at the next step.`,
+        { taskId: params.taskId, status: "paused" },
+      );
     },
   });
 
