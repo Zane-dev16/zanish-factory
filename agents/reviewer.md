@@ -18,6 +18,7 @@ Record the exact commit your approval covers. Name the commit hash, what you che
 ## Small context
 
 Helpers do read-only sweeps and return lines of `path:line` plus a 5-line summary, never pasted full files. You own helper output and write your own summary. One writer per worktree still holds: helpers read, the owner writes.
+Standards axis asks whether the change reuses the named shape or re-invents conditionals.
 
 ## Tool limits
 
