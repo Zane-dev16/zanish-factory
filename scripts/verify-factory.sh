@@ -55,6 +55,15 @@ has "$ROOT/agents/head.md" 'planner' && ok "head planner trigger present" || no 
 has "$EXT" 'appendTaskLog' && ok "pause/resume task log present" || no "pause/resume task log present"
 has "$EXT" '.pi", "factory", "tasks"' && ok "task log path scoped" || no "task log path scoped"
 
+for f in skills/garden/SKILL.md skills/retro/SKILL.md skills/prototype-variants/SKILL.md skills/build-the-lever/SKILL.md; do
+  [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
+done
+
+[ -f "$ROOT/agents/evaluator.md" ] && ok "agents/evaluator.md exists" || no "agents/evaluator.md exists"
+has "$ROOT/agents/reviewer.md" 'Two-axis' && ok "reviewer two-axis present" || no "reviewer two-axis present"
+has "$ROOT/agents/head.md" 'verifiersPerPR' && ok "head verifier dial present" || no "head verifier dial present"
+has "$ROOT/agents/head.md" 'one-way door' && ok "head one-way-door pause present" || no "head one-way-door pause present"
+
 echo "---"
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

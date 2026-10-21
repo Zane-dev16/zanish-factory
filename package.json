@@ -6,7 +6,7 @@
   "pi": {
     "extensions": ["./extensions/factory.ts"],
     "agents": ["./agents"],
-    "skills": ["./skills/maintain-factory", "./skills/addressing-blockers", "./skills/reuse-first", "./skills/create-verification", "./skills/diagnose-fix", "./skills/model-the-domain"]
+    "skills": ["./skills/maintain-factory", "./skills/addressing-blockers", "./skills/reuse-first", "./skills/create-verification", "./skills/diagnose-fix", "./skills/model-the-domain", "./skills/garden", "./skills/retro", "./skills/prototype-variants", "./skills/build-the-lever"]
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
