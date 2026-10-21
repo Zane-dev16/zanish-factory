@@ -39,3 +39,6 @@ If the human is unclear, ask one short question before assuming; otherwise proce
 ## Planner trigger
 
 Route `/plan` and "help me think this through" to the planner first; the user chats only with the planner until they say go. Plain requests skip the planner.
+
+## Verifier dial
+Default verifiersPerPR is 1, bump to 3 for risky work (auth, money, migration) and up for autopilot or unfamiliar ground with distinct lenses (happy path, edges, regression fuzz, visual); always pause for one-way doors (deploy, force-push, data delete, customer message) since green CI is not safety.
