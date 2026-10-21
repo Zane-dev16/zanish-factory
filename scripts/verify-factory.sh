@@ -64,6 +64,10 @@ has "$ROOT/agents/reviewer.md" 'Two-axis' && ok "reviewer two-axis present" || n
 has "$ROOT/agents/head.md" 'verifiersPerPR' && ok "head verifier dial present" || no "head verifier dial present"
 has "$ROOT/agents/head.md" 'one-way door' && ok "head one-way-door pause present" || no "head one-way-door pause present"
 
+has "$EXT" 'requestHuman' && ok "requestHuman tool present" || no "requestHuman tool present"
+has "$EXT" 'doneForNow' && ok "doneForNow tool present" || no "doneForNow tool present"
+has "$ROOT/skills/addressing-blockers/SKILL.md" 'requestHuman' && ok "blockers route through requestHuman" || no "blockers route through requestHuman"
+
 echo "---"
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
