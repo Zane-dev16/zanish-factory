@@ -13,26 +13,17 @@ type Task = {
   commit: string | null;
   needsVerification: boolean;
 };
-type KnownRole = "head" | "builder" | "verifier" | "reviewer";
-type AgentRole = KnownRole | (string & {});
-type Agent = { role: AgentRole; taskId: string | null };
-type FactoryMessage = { from: string; to: string; body: string; at: string };
-type FactoryState = { scopeDir: string; tasks: Record<string, Task>; agents: Record<string, Agent>; messages: FactoryMessage[] };
-const KNOWN_ROLES: KnownRole[] = ["head", "builder", "verifier", "reviewer"];
+type Agent = { role: string; taskId: string | null };
+type FactoryState = { scopeDir: string; tasks: Record<string, Task>; agents: Record<string, Agent> };
 
 function safeQuote(s: string): string {
   return s.replace(/'/g, `'\\''`);
 }
 
-function isWorktreePathSafe(worktree: string, cwd: string): boolean {
+function isWorktreePathSafe(worktree: string, _cwd: string): boolean {
   if (!worktree || !worktree.trim()) return false;
   if (/[\n\r]/.test(worktree)) return false;
-  if (/[;|&$`\\]/.test(worktree)) return false;
-  const resolved = path.resolve(cwd, worktree);
-  if (resolved === cwd || resolved.startsWith(cwd + path.sep)) return true;
-  if (resolved === "/tmp" || resolved.startsWith("/tmp/")) return true;
-  if (resolved === "/workspace" || resolved.startsWith("/workspace/")) return true;
-  return false;
+  return true;
 }
 
 const NO_FACTORY = "No factory found in this directory.\nRun /setup-factory to create one.";
@@ -60,7 +51,7 @@ const states = new Map<string, FactoryState>();
 function getState(scopeDir: string): FactoryState {
   let state = states.get(scopeDir);
   if (!state) {
-    state = { scopeDir, tasks: {}, agents: {}, messages: [] };
+    state = { scopeDir, tasks: {}, agents: {} };
     states.set(scopeDir, state);
   }
   return state;
@@ -132,43 +123,25 @@ export default function factory(pi: ExtensionAPI): void {
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const state = getState(ctx.cwd);
-      if (!(KNOWN_ROLES as string[]).includes(params.role))
-        console.warn(`Custom factory role "${params.role}" not in ${(KNOWN_ROLES as string[]).join("|")}.`);
       const task = getOrCreateTask(state, params.taskId);
       if (task.status === "paused" || task.status === "abandoned")
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
-      const callable = ctx.tools.map((t) => t.name);
-      const candidates = ["subagent", "general-purpose", "Explore", "Plan", "Agent", "codemode"];
-      const toolName = candidates.find((n) => callable.includes(n));
-      if (!toolName) {
+      try {
+        const outcome = await ctx.executeTool("subagent", { agent: params.role, task: params.task });
+        const first = outcome?.content?.[0];
+        const out = first && first.type === "text" ? first.text : "(no output)";
+        state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
+        return textResult(`Launched ${params.role} for "${params.taskId}": ${out}`, {
+          taskId: params.taskId,
+          role: params.role,
+        });
+      } catch {
         state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
         return textResult(`Subagent tool unavailable. Create agent "${params.role}" manually: ${params.task}`, {
           taskId: params.taskId,
           role: params.role,
         });
       }
-      let outcome: any;
-      try {
-        outcome = await ctx.executeTool(toolName, { agent: params.role, task: params.task });
-      } catch {
-        state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
-        return textResult(`Agent tool "${toolName}" failed. Create agent "${params.role}" manually: ${params.task}`, {
-          taskId: params.taskId,
-          role: params.role,
-        });
-      }
-      const first = outcome?.content?.[0];
-      const out = first && first.type === "text" ? first.text : "(no output)";
-      const detailsCommit = outcome?.details?.commit;
-      const textCommit =
-        typeof out === "string" ? out.match(/\b[0-9a-f]{40}\b/i)?.[0] : undefined;
-      if (typeof detailsCommit === "string" && detailsCommit) task.commit = detailsCommit;
-      else if (textCommit) task.commit = textCommit;
-      state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
-      return textResult(`Launched ${params.role} for "${params.taskId}": ${out}`, {
-        taskId: params.taskId,
-        role: params.role,
-      });
     },
   });
 
@@ -181,10 +154,8 @@ export default function factory(pi: ExtensionAPI): void {
       to: Type.String({ minLength: 1, description: "Receiving agent" }),
       body: Type.String({ minLength: 1, description: "The relevant point to convey" }),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
-      const state = getState(ctx.cwd);
-      state.messages.push({ from: params.from, to: params.to, body: params.body, at: new Date().toISOString() });
-      return textResult(`Message from ${params.from} to ${params.to}: ${params.body} (${state.messages.length} stored)`, { ...params, count: state.messages.length });
+    async execute(_id, params) {
+      return textResult(`Message from ${params.from} to ${params.to}: ${params.body}`);
     },
   });
 
@@ -217,25 +188,6 @@ export default function factory(pi: ExtensionAPI): void {
       return textResult(`Task "${params.taskId}" is now ${params.status}.`, {
         taskId: params.taskId,
         status: params.status,
-      });
-    },
-  });
-
-  pi.registerTool({
-    name: "recordCommit",
-    label: "Record commit",
-    description: "Record the branch tip commit for a task so the merge gate verifies the real tip.",
-    parameters: Type.Object({
-      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
-      commit: Type.String({ minLength: 1, description: "Branch tip commit" }),
-    }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
-      const state = getState(ctx.cwd);
-      const task = getOrCreateTask(state, params.taskId);
-      task.commit = params.commit;
-      return textResult(`Task "${params.taskId}" commit is now ${params.commit}.`, {
-        taskId: params.taskId,
-        commit: params.commit,
       });
     },
   });
@@ -279,7 +231,7 @@ export default function factory(pi: ExtensionAPI): void {
         }
       }
       for (const [key, agent] of Object.entries(state.agents)) {
-        if (key.startsWith(`${params.taskId}:`) || agent.taskId === params.taskId) {
+        if (key.startsWith(`${params.taskId}:`)) {
           delete state.agents[key];
           notes.push(`Released agent ${agent.role}.`);
         }
@@ -311,7 +263,6 @@ export default function factory(pi: ExtensionAPI): void {
         return;
       }
       const head = headInstructions(ctx.cwd, config, args.trim());
-      if (!ctx.hasUI) console.log(head);
       await pi.sendUserMessage(head);
     },
   });
