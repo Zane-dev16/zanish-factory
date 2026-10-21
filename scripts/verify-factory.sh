@@ -50,6 +50,11 @@ has "$ROOT/agents/builder.md" 'model-the-domain' && ok "builder shape-first poin
 has "$ROOT/agents/reviewer.md" 'named shape' && ok "reviewer shape check present" || no "reviewer shape check present"
 has "$ROOT/agents/head.md" 'one short question' && ok "head clarify-if-unclear present" || no "head clarify-if-unclear present"
 
+[ -f "$ROOT/agents/planner.md" ] && ok "agents/planner.md exists" || no "agents/planner.md exists"
+has "$ROOT/agents/head.md" 'planner' && ok "head planner trigger present" || no "head planner trigger present"
+has "$EXT" 'appendTaskLog' && ok "pause/resume task log present" || no "pause/resume task log present"
+has "$EXT" '.pi", "factory", "tasks"' && ok "task log path scoped" || no "task log path scoped"
+
 echo "---"
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
