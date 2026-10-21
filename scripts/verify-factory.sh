@@ -42,6 +42,14 @@ for s in Launch Doctor Drive Evidence Cleanup; do
   has "$ROOT/skills/create-verification/SKILL.md" "$s" && ok "create-verification covers $s" || no "create-verification covers $s"
 done
 
+for f in skills/diagnose-fix/SKILL.md skills/model-the-domain/SKILL.md; do
+  [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
+done
+
+has "$ROOT/agents/builder.md" 'model-the-domain' && ok "builder shape-first pointer present" || no "builder shape-first pointer present"
+has "$ROOT/agents/reviewer.md" 'named shape' && ok "reviewer shape check present" || no "reviewer shape check present"
+has "$ROOT/agents/head.md" 'one short question' && ok "head clarify-if-unclear present" || no "head clarify-if-unclear present"
+
 echo "---"
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
