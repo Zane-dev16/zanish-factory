@@ -50,16 +50,22 @@ function workspace() {
 
 function harness(cwd) {
   const tools = new Map();
+  const commands = new Map();
+  const handlers = new Map();
+  const entries = [];
   mod.default({
     registerTool: (def) => tools.set(def.name, def),
-    registerCommand: (name, def) => tools.set(`cmd:${name}`, def),
+    registerCommand: (name, def) => commands.set(name, def),
+    appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
+    on: (name, fn) => handlers.set(name, fn),
     sendUserMessage: async () => {},
   });
   const ctx = {
     cwd,
     hasUI: false,
     tools: [{ name: "bash" }],
-    ui: { notify: () => {}, confirm: async () => true, select: async (_q, o) => o[0] },
+    sessionManager: { getBranch: () => entries, getEntries: () => entries },
+    ui: { notify: () => {}, confirm: async () => true, select: async (_q, o) => o[0], setStatus: () => {} },
     executeTool: async () => ({ content: [{ type: "text", text: "subagent-stub" }] }),
   };
   const call = async (name, params) => {
@@ -68,7 +74,17 @@ function harness(cwd) {
     const res = await tool.execute("id", params, null, null, ctx);
     return res.content.map((c) => c.text || "").join(" ");
   };
-  return { call };
+  const run = async (name, args = "") => {
+    const command = commands.get(name);
+    if (!command) throw new Error(`no command ${name}`);
+    await command.handler(args, ctx);
+  };
+  const emit = async (name, event) => {
+    const handler = handlers.get(name);
+    if (!handler) throw new Error(`no handler ${name}`);
+    return handler(event, ctx);
+  };
+  return { call, run, emit, entries, ctx };
 }
 
 function fakeVerify(dir) {
@@ -185,6 +201,67 @@ test("pause blocks merge and logs", async () => {
 
   const refused = await call("mergeTask", { taskId: "p1" });
   record(refused.includes("paused"), "paused task cannot merge", refused);
+});
+
+test("factory mode injects the head section", async () => {
+  const dir = workspace();
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  const { run, emit } = harness(dir);
+
+  const before = { systemPromptOptions: { sections: {} } };
+  await emit("before_agent_start", before);
+  record(before.systemPromptOptions.sections.factory === undefined, "no section while the mode is off");
+
+  await run("factory");
+  const on = { systemPromptOptions: { sections: {} } };
+  await emit("before_agent_start", on);
+  const section = on.systemPromptOptions.sections.factory || "";
+  record(section.includes("factory mode"), "mode on injects the head section", section.slice(0, 120));
+  record(section.includes("mergeTask"), "injected section carries the merge mechanics", section.slice(0, 120));
+
+  await run("factory", "off");
+  const off = { systemPromptOptions: { sections: { factory: "stale" } } };
+  await emit("before_agent_start", off);
+  record(off.systemPromptOptions.sections.factory === undefined, "mode off clears the stale section");
+});
+
+test("mode input writes the plan obligation", async () => {
+  const dir = workspace();
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  const { run, emit } = harness(dir);
+
+  await emit("input", { source: "user", text: "migrate zot from swift to react native" });
+  record(!fs.existsSync(path.join(dir, ".pi", "factory", "plan", ".required")), "no plan obligation while the mode is off");
+
+  await run("factory");
+  await emit("input", { source: "user", text: "migrate zot from swift to react native" });
+  record(
+    fs.existsSync(path.join(dir, ".pi", "factory", "plan", ".required")),
+    "migration text writes the plan obligation in mode",
+  );
+
+  await emit("input", { source: "user", text: "stop factory" });
+  const after = { systemPromptOptions: { sections: {} } };
+  await emit("before_agent_start", after);
+  record(after.systemPromptOptions.sections.factory === undefined, "deactivation phrase turns the mode off");
+});
+
+test("mode survives a session restart", async () => {
+  const dir = workspace();
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  const { run, emit, entries } = harness(dir);
+  await run("factory");
+  record(entries.some((e) => e.customType === "factory-mode" && e.data.mode === "on"), "mode is persisted as a session entry");
+  await emit("session_start", {});
+  const restarted = { systemPromptOptions: { sections: {} } };
+  await emit("before_agent_start", restarted);
+  record(
+    String(restarted.systemPromptOptions.sections.factory || "").includes("factory mode"),
+    "mode is restored on session start",
+  );
 });
 
 for (const { name, fn } of cases) {

@@ -18,6 +18,9 @@ for f in agents/head.md agents/builder.md agents/verifier.md agents/reviewer.md 
 done
 
 has "$EXT" 'registerCommand("factory"' && ok "/factory registered" || no "/factory registered"
+has "$EXT" 'before_agent_start' && ok "mode injects via before_agent_start" || no "mode injects via before_agent_start"
+has "$EXT" 'MODE_ENTRY' && ok "mode persists as a session entry" || no "mode persists as a session entry"
+has "$EXT" 'session_start' && ok "mode restores on session start" || no "mode restores on session start"
 has "$EXT" 'registerCommand("setup-factory"' && ok "/setup-factory registered" || no "/setup-factory registered"
 has "$EXT" 'No factory found in this directory.' && ok "/factory no-config string" || no "/factory no-config string"
 has "$EXT" 'Run /setup-factory to create one.' && ok "no-config points at /setup-factory" || no "no-config points at /setup-factory"
