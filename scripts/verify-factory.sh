@@ -68,6 +68,16 @@ has "$EXT" 'requestHuman' && ok "requestHuman tool present" || no "requestHuman 
 has "$EXT" 'doneForNow' && ok "doneForNow tool present" || no "doneForNow tool present"
 has "$ROOT/skills/addressing-blockers/SKILL.md" 'requestHuman' && ok "blockers route through requestHuman" || no "blockers route through requestHuman"
 
+if command -v node >/dev/null 2>&1; then
+  if node "$ROOT/scripts/verify-tools.mjs" >/tmp/factory-tools-gate.log 2>&1; then
+    ok "behavioral tool gate ($(tail -n 1 /tmp/factory-tools-gate.log))"
+  else
+    no "behavioral tool gate ($(tail -n 1 /tmp/factory-tools-gate.log))"
+  fi
+else
+  no "behavioral tool gate (node not found)"
+fi
+
 echo "---"
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
