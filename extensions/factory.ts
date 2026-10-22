@@ -592,24 +592,16 @@ export default function factory(pi: ExtensionAPI): void {
       const config = { scopeDir, createdAt: new Date().toISOString(), agents: ["head", "builder", "verifier", "reviewer"] };
       fs.writeFileSync(configPath(ctx.cwd), `${JSON.stringify(config, null, 2)}\n`);
       emit(ctx, `Factory created. Scope: ${scopeDir}. Agents: head, builder, verifier, reviewer.`);
+      const skillsDir = path.join(scopeDir, ".pi", "skills");
       const brief = [
-        `Generate the project verification skill for ${scopeDir}.`,
-        `Follow the create-verification skill exactly. Interview the repo, not the user.`,
-        `Write ${path.join(scopeDir, ".pi", "skills", "verify-<app>")}/SKILL.md with Launch, Doctor, Drive, Evidence, Cleanup, plus features/ for the top 3 to 5 features.`,
-        `Then run your own instructions once on one feature end to end and confirm the evidence still exists after cleanup. Never-executed counts as draft.`,
+        `Task zero for the new factory at ${scopeDir}.`,
+        `Generate the project verification skill before anything else. Follow the create-verification skill exactly and interview the repo, not the user:`,
+        `write ${skillsDir}/verify-<app>/SKILL.md with Launch, Doctor, Drive, Evidence, and Cleanup, plus features/ for the top 3 to 5 features.`,
+        `Then run those instructions once on one feature end to end and confirm the evidence still exists after cleanup. Never-executed counts as draft.`,
         `Prefer a harness the repo already has: Playwright, Cypress, a PTY helper, or curl. Do not add a verification framework.`,
+        `Report the skill path and the proof you ran. Builders stay refused until ${skillsDir}/verify-*/SKILL.md exists.`,
       ].join(" ");
-      try {
-        const outcome = await ctx.executeTool("subagent", { agent: "general-purpose", task: brief });
-        const first = outcome?.content?.[0];
-        const out = first && first.type === "text" ? first.text : "(no output)";
-        emit(ctx, `Verification skill task finished: ${out}`);
-      } catch {
-        emit(
-          ctx,
-          `Verification skill not generated. Run it in the head with the create-verification skill before any code task. Builders stay refused until ${path.join(scopeDir, ".pi", "skills")}/verify-*/SKILL.md exists.`,
-        );
-      }
+      await pi.sendUserMessage(brief);
     },
   });
 }
