@@ -39,6 +39,8 @@ function isWorktreePathSafe(worktree: string, _cwd: string): boolean {
 const NO_FACTORY = "No factory found in this directory.\nRun /setup-factory to create one.";
 const CONFIG_REL = ".pi/factory.json";
 const PLAN_REL = ".pi/factory/plan";
+const MODE_ENTRY = "factory-mode";
+const DEACTIVATING = [/^stop factory$/i, /^factory off$/i, /^exit factory$/i, /^factory stop$/i];
 const PLANNING_SHAPES = [/\bmigrat/i, /\brewrit/i, /\brearchitect/i, /\bredesign/i, /\boverhaul/i, /\bport(ing)?\b/i, /\bconvert\b/i, /\bfrom\b.+\bto\b/i, /\breplace\b.+\bwith\b/i, /\bswap\b/i];
 
 function needsPlanning(request: string): boolean {
@@ -200,16 +202,15 @@ function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: s
   return { ok: true, reason: `Task "${taskId}" meets the merge gate at ${task.commit}.` };
 }
 
-function headInstructions(scopeDir: string, config: string, request: string): string {
-  const planning = request ? needsPlanning(request) : false;
+function headSection(scopeDir: string, config: string, planning: boolean): string {
   return [
-    `You are the factory head agent for ${scopeDir}.`,
+    `You are running inside factory mode for ${scopeDir}.`,
     `Factory config: ${config}`,
-    `Request: ${request || "(no request given; ask what the user wants)"}`,
-    ``, `Mechanics. Use the factory tools. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer or verifier approval on an exact commit. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
+    `Mechanics. Use the factory tools. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer or verifier approval on an exact commit. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
     `Code tasks run in isolation. Create a branch per task and a worktree with git worktree add. Open PRs and merge with gh without routine permission prompts.`,
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop abandons the task and runs cleanup: release worktrees and agents, preserve work still needed, surface incomplete work. Never report completion falsely.`,
+    `Clarify. If the human is unclear, ask one short question before assuming. Otherwise proceed and let them course-correct.`,
     planning
       ? `Planning required. This request is architecture-sized. Do not dispatch builders and do not substitute your own plan. Launch the planner role first with launchAgent and a bounded brief. The planner interviews the human, then writes a plan under ${PLAN_REL}/. Builders stay refused until that file exists.`
       : `Planning optional. Dispatch directly when the request is small. Route it to the planner with launchAgent when the shape is unclear.`,
@@ -221,6 +222,91 @@ function textResult(text: string, details?: unknown) {
 }
 
 export default function factory(pi: ExtensionAPI): void {
+  let modeOn = false;
+  let lastCtx: any = null;
+
+  const syncStatus = (ctx: any) => {
+    if (ctx) lastCtx = ctx;
+    const c = ctx || lastCtx;
+    if (!c?.ui?.setStatus) return;
+    try {
+      const theme = c.ui.theme;
+      if (!theme?.fg) return;
+      c.ui.setStatus(
+        "factory",
+        modeOn
+          ? `${theme.fg("accent", "●")} 🏭 ${theme.fg("muted", "factory: ")}${theme.fg("text", "ON")}`
+          : undefined,
+      );
+    } catch {
+      // theme proxies can throw before initTheme; the indicator is cosmetic
+    }
+  };
+
+  const setMode = (on: boolean, ctx: any) => {
+    modeOn = on;
+    pi.appendEntry(MODE_ENTRY, { mode: on ? "on" : "off" });
+    syncStatus(ctx);
+    ctx?.ui?.notify?.(on ? "Factory mode on. Every message now runs through the head." : "Factory mode off.", "info");
+  };
+
+  const restoreMode = (ctx: any) => {
+    const entries = ctx?.sessionManager?.getBranch?.() || ctx?.sessionManager?.getEntries?.() || [];
+    modeOn = false;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      if (entry?.type !== "custom" || entry?.customType !== MODE_ENTRY) continue;
+      modeOn = entry?.data?.mode === "on";
+      break;
+    }
+    syncStatus(ctx);
+  };
+
+  pi.on("session_start", async (_event: any, ctx: any) => {
+    restoreMode(ctx);
+  });
+
+  pi.on("session_tree", async (_event: any, ctx: any) => {
+    restoreMode(ctx);
+  });
+
+  pi.on("input", async (event: any, ctx: any) => {
+    if (event?.source === "extension") return;
+    const text = String(event?.text || "").trim();
+    if (!text) return;
+    if (modeOn && DEACTIVATING.some((r) => r.test(text))) {
+      setMode(false, ctx);
+      return;
+    }
+    if (!modeOn) return;
+    const inputCwd = ctx?.cwd;
+    if (inputCwd && needsPlanning(text) && !planExists(inputCwd)) requirePlan(inputCwd);
+  });
+
+  pi.on("before_agent_start", async (event: any) => {
+    const sections = event?.systemPromptOptions?.sections;
+    if (!modeOn) {
+      if (sections && typeof sections === "object") delete sections.factory;
+      return;
+    }
+    const cwd = lastCtx?.cwd;
+    if (!cwd || !factoryExists(cwd)) return;
+    let config: string;
+    try {
+      config = fs.readFileSync(configPath(cwd), "utf-8");
+    } catch {
+      return;
+    }
+    const planning = planRequired(cwd) && !planExists(cwd);
+    const section = headSection(cwd, config, planning);
+    if (sections && typeof sections === "object") {
+      sections.factory = section;
+      return;
+    }
+    const base = event?.systemPrompt ? `${event.systemPrompt}\n\n` : "";
+    return { systemPrompt: `${base}${section}` };
+  });
+
   pi.registerTool({
     name: "launchAgent",
     label: "Launch agent",
@@ -537,23 +623,28 @@ export default function factory(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("factory", {
-    description: "Open the factory head agent for this directory",
+    description: "Toggle factory mode (on | off | status). Every message then runs through the head.",
     handler: async (args, ctx) => {
+      const cmd = args.trim().toLowerCase();
+      if (cmd === "status") {
+        emit(ctx, `Factory mode ${modeOn ? "on" : "off"} for ${ctx.cwd}.`);
+        return;
+      }
       if (!factoryExists(ctx.cwd)) {
         emit(ctx, NO_FACTORY);
         return;
       }
-      let config: string;
-      try {
-        config = fs.readFileSync(configPath(ctx.cwd), "utf-8");
-      } catch {
-        emit(ctx, "Factory config unreadable. Run /setup-factory to recreate it.");
+      if (cmd === "off" || cmd === "stop") {
+        setMode(false, ctx);
         return;
       }
-      const request = args.trim();
-      if (request && needsPlanning(request) && !planExists(ctx.cwd)) requirePlan(ctx.cwd);
-      const head = headInstructions(ctx.cwd, config, request);
-      await pi.sendUserMessage(head);
+      const wasOn = modeOn;
+      setMode(true, ctx);
+      if (cmd && cmd !== "on") {
+        emit(ctx, `Factory mode on. Send that as a normal message, not as a command argument.`);
+        return;
+      }
+      if (!wasOn) emit(ctx, `Factory head active for ${ctx.cwd}. Send your request as a normal message.`);
     },
   });
 
@@ -601,6 +692,7 @@ export default function factory(pi: ExtensionAPI): void {
         `Prefer a harness the repo already has: Playwright, Cypress, a PTY helper, or curl. Do not add a verification framework.`,
         `Report the skill path and the proof you ran. Builders stay refused until ${skillsDir}/verify-*/SKILL.md exists.`,
       ].join(" ");
+      setMode(true, ctx);
       await pi.sendUserMessage(brief);
     },
   });
