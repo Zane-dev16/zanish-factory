@@ -128,6 +128,24 @@ function humanPrompt(req: HumanRequest): string {
   return `${req.question} [${req.urgency}] ${hint} Context: ${req.context}`;
 }
 
+const COMMIT_RE = /^[0-9a-f]{7,40}$/i;
+
+function hasVerificationSkill(scopeDir: string): boolean {
+  const skillsDir = path.join(scopeDir, ".pi", "skills");
+  try {
+    return fs
+      .readdirSync(skillsDir, { withFileTypes: true })
+      .some(
+        (entry) =>
+          entry.isDirectory() &&
+          entry.name.startsWith("verify-") &&
+          fs.existsSync(path.join(skillsDir, entry.name, "SKILL.md")),
+      );
+  } catch {
+    return false;
+  }
+}
+
 function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: string } {
   const task = state.tasks[taskId];
   if (!task) return { ok: false, reason: `Unknown task "${taskId}".` };
@@ -157,9 +175,9 @@ function headInstructions(scopeDir: string, config: string, request: string): st
     `Factory config: ${config}`,
     `Request: ${request || "(no request given; ask what the user wants)"}`,
     ``,
-    `Mechanics. Use the factory tools. launchAgent(taskId, role) spawns a Pi subagent with isolated context. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle. canMerge(taskId) checks the merge gate. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
+    `Mechanics. Use the factory tools. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer or verifier approval on an exact commit. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
     `Code tasks run in isolation. Create a branch per task and a worktree with git worktree add. Open PRs and merge with gh without routine permission prompts.`,
-    `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Never report success while required approvals are missing or failures stand.`,
+    `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop abandons the task and runs cleanup: release worktrees and agents, preserve work still needed, surface incomplete work. Never report completion falsely.`,
   ].join("\n");
 }
@@ -184,6 +202,11 @@ export default function factory(pi: ExtensionAPI): void {
       const task = getOrCreateTask(state, params.taskId);
       if (task.status === "paused" || task.status === "abandoned")
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
+      if ((params.role === "builder" || params.role === "verifier") && !hasVerificationSkill(state.scopeDir))
+        return textResult(
+          `Refused: no verification skill for ${state.scopeDir}. Generate one with the create-verification skill first. Expected ${path.join(state.scopeDir, ".pi", "skills")}/verify-*/SKILL.md.`,
+          { taskId: params.taskId, role: params.role },
+        );
       try {
         const outcome = await ctx.executeTool("subagent", { agent: params.role, task: params.task });
         const first = outcome?.content?.[0];
@@ -220,7 +243,8 @@ export default function factory(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "setStatus",
     label: "Set task status",
-    description: "Move a factory task through its lifecycle. Pause blocks merge and leaves work alone.",
+    description:
+      "Move a factory task through its lifecycle. Pause blocks merge and leaves work alone. Merged is refused; use mergeTask.",
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       status: Type.Union(
@@ -240,6 +264,11 @@ export default function factory(pi: ExtensionAPI): void {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
+      if (params.status === "merged")
+        return textResult(
+          `Refused: merged comes from mergeTask, not setStatus. Call mergeTask("${params.taskId}") after the gate passes.`,
+          { taskId: params.taskId },
+        );
       task.status = params.status;
       if (params.commit) task.commit = params.commit;
       if (params.status === "abandoned") task.blocker = null;
@@ -270,6 +299,54 @@ export default function factory(pi: ExtensionAPI): void {
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const gate = canMerge(params.taskId, getState(ctx.cwd));
       return textResult(gate.reason, { taskId: params.taskId, ok: gate.ok });
+    },
+  });
+
+  pi.registerTool({
+    name: "recordApproval",
+    label: "Record approval",
+    description:
+      "Record a reviewer or verifier approval for a task on an exact commit. Replaces the prior approval from that role.",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
+      role: Type.Union([Type.Literal("reviewer"), Type.Literal("verifier")], {
+        description: "Approving role",
+      }),
+      commit: Type.String({ minLength: 1, description: "Exact commit approved" }),
+      ok: Type.Boolean({ description: "Whether the role approves" }),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const state = getState(ctx.cwd);
+      const task = requireTask(state, params.taskId);
+      if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
+      if (task.status === "paused" || task.status === "abandoned")
+        return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
+      if (!COMMIT_RE.test(params.commit))
+        return textResult(`Refused: "${params.commit}" is not a git commit (7 to 40 hex characters).`, {
+          taskId: params.taskId,
+        });
+      task.approvals = task.approvals.filter((a) => a.role !== params.role);
+      task.approvals.push({ role: params.role, commit: params.commit, ok: params.ok });
+      return textResult(
+        `Recorded ${params.role} approval for "${params.taskId}" at ${params.commit}: ok=${params.ok}.`,
+        { taskId: params.taskId, role: params.role, commit: params.commit, ok: params.ok },
+      );
+    },
+  });
+
+  pi.registerTool({
+    name: "mergeTask",
+    label: "Merge task",
+    description: "Merge a task through the merge gate. Refuses and changes nothing when the gate fails.",
+    parameters: Type.Object({ taskId: Type.String({ minLength: 1, description: "Factory task id" }) }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const state = getState(ctx.cwd);
+      const gate = canMerge(params.taskId, state);
+      if (!gate.ok) return textResult(gate.reason, { taskId: params.taskId, ok: false });
+      const task = state.tasks[params.taskId];
+      task.status = "merged";
+      appendTaskLog(ctx.cwd, params.taskId, "merged", task.commit);
+      return textResult(gate.reason, { taskId: params.taskId, ok: true });
     },
   });
 
