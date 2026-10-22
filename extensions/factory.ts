@@ -38,6 +38,20 @@ function isWorktreePathSafe(worktree: string, _cwd: string): boolean {
 
 const NO_FACTORY = "No factory found in this directory.\nRun /setup-factory to create one.";
 const CONFIG_REL = ".pi/factory.json";
+const PLAN_REL = ".pi/factory/plan";
+const PLANNING_SHAPES = [/\bmigrat/i, /\brewrit/i, /\brearchitect/i, /\bredesign/i, /\boverhaul/i, /\bport(ing)?\b/i, /\bconvert\b/i, /\bfrom\b.+\bto\b/i, /\breplace\b.+\bwith\b/i, /\bswap\b/i];
+
+function needsPlanning(request: string): boolean {
+  return PLANNING_SHAPES.some((r) => r.test(request));
+}
+
+function planExists(cwd: string): boolean {
+  try {
+    return fs.readdirSync(path.join(cwd, PLAN_REL)).some((f) => f.endsWith(".md"));
+  } catch {
+    return false;
+  }
+}
 
 function emit(ctx: any, text: string): void {
   if (ctx?.hasUI) ctx.ui.notify(text, "info");
@@ -57,6 +71,23 @@ function factoryExists(cwd: string): boolean {
 }
 
 const states = new Map<string, FactoryState>();
+
+function planPendingPath(cwd: string): string {
+  return path.join(cwd, PLAN_REL, ".required");
+}
+
+function planRequired(cwd: string): boolean {
+  try {
+    return fs.statSync(planPendingPath(cwd)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function requirePlan(cwd: string): void {
+  fs.mkdirSync(path.join(cwd, PLAN_REL), { recursive: true });
+  fs.writeFileSync(planPendingPath(cwd), "architecture-sized request needs a plan before builders run\n");
+}
 
 function getState(scopeDir: string): FactoryState {
   let state = states.get(scopeDir);
@@ -170,15 +201,18 @@ function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: s
 }
 
 function headInstructions(scopeDir: string, config: string, request: string): string {
+  const planning = request ? needsPlanning(request) : false;
   return [
     `You are the factory head agent for ${scopeDir}.`,
     `Factory config: ${config}`,
     `Request: ${request || "(no request given; ask what the user wants)"}`,
-    ``,
-    `Mechanics. Use the factory tools. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer or verifier approval on an exact commit. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
+    ``, `Mechanics. Use the factory tools. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer or verifier approval on an exact commit. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
     `Code tasks run in isolation. Create a branch per task and a worktree with git worktree add. Open PRs and merge with gh without routine permission prompts.`,
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop abandons the task and runs cleanup: release worktrees and agents, preserve work still needed, surface incomplete work. Never report completion falsely.`,
+    planning
+      ? `Planning required. This request is architecture-sized. Do not dispatch builders and do not substitute your own plan. Launch the planner role first with launchAgent and a bounded brief. The planner interviews the human, then writes a plan under ${PLAN_REL}/. Builders stay refused until that file exists.`
+      : `Planning optional. Dispatch directly when the request is small. Route it to the planner with launchAgent when the shape is unclear.`,
   ].join("\n");
 }
 
@@ -205,6 +239,11 @@ export default function factory(pi: ExtensionAPI): void {
       if ((params.role === "builder" || params.role === "verifier") && !hasVerificationSkill(state.scopeDir))
         return textResult(
           `Refused: no verification skill for ${state.scopeDir}. Generate one with the create-verification skill first. Expected ${path.join(state.scopeDir, ".pi", "skills")}/verify-*/SKILL.md.`,
+          { taskId: params.taskId, role: params.role },
+        );
+      if (params.role === "builder" && planRequired(ctx.cwd) && !planExists(ctx.cwd))
+        return textResult(
+          `Refused: this request is architecture-sized and has no plan yet. Launch the planner first. Expected a plan under ${path.join(ctx.cwd, PLAN_REL)}/.`,
           { taskId: params.taskId, role: params.role },
         );
       try {
@@ -511,7 +550,9 @@ export default function factory(pi: ExtensionAPI): void {
         emit(ctx, "Factory config unreadable. Run /setup-factory to recreate it.");
         return;
       }
-      const head = headInstructions(ctx.cwd, config, args.trim());
+      const request = args.trim();
+      if (request && needsPlanning(request) && !planExists(ctx.cwd)) requirePlan(ctx.cwd);
+      const head = headInstructions(ctx.cwd, config, request);
       await pi.sendUserMessage(head);
     },
   });
@@ -551,6 +592,24 @@ export default function factory(pi: ExtensionAPI): void {
       const config = { scopeDir, createdAt: new Date().toISOString(), agents: ["head", "builder", "verifier", "reviewer"] };
       fs.writeFileSync(configPath(ctx.cwd), `${JSON.stringify(config, null, 2)}\n`);
       emit(ctx, `Factory created. Scope: ${scopeDir}. Agents: head, builder, verifier, reviewer.`);
+      const brief = [
+        `Generate the project verification skill for ${scopeDir}.`,
+        `Follow the create-verification skill exactly. Interview the repo, not the user.`,
+        `Write ${path.join(scopeDir, ".pi", "skills", "verify-<app>")}/SKILL.md with Launch, Doctor, Drive, Evidence, Cleanup, plus features/ for the top 3 to 5 features.`,
+        `Then run your own instructions once on one feature end to end and confirm the evidence still exists after cleanup. Never-executed counts as draft.`,
+        `Prefer a harness the repo already has: Playwright, Cypress, a PTY helper, or curl. Do not add a verification framework.`,
+      ].join(" ");
+      try {
+        const outcome = await ctx.executeTool("subagent", { agent: "general-purpose", task: brief });
+        const first = outcome?.content?.[0];
+        const out = first && first.type === "text" ? first.text : "(no output)";
+        emit(ctx, `Verification skill task finished: ${out}`);
+      } catch {
+        emit(
+          ctx,
+          `Verification skill not generated. Run it in the head with the create-verification skill before any code task. Builders stay refused until ${path.join(scopeDir, ".pi", "skills")}/verify-*/SKILL.md exists.`,
+        );
+      }
     },
   });
 }

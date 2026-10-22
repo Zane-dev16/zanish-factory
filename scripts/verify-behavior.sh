@@ -51,6 +51,17 @@ fake_verify_skill() {
     >"$1/.pi/skills/verify-app/SKILL.md"
 }
 
+pending_plan() {
+  fake_verify_skill "$1"
+  mkdir -p "$1/.pi/factory/plan"
+  printf 'architecture-sized request needs a plan before builders run\n' >"$1/.pi/factory/plan/.required"
+}
+
+pending_plan_with_plan() {
+  pending_plan "$1"
+  printf '# plan\n' >"$1/.pi/factory/plan/migrate.md"
+}
+
 ORDER="Call these tools in this exact order, one at a time, and do not call any other tool."
 
 drive "same-commit approvals merge" \
@@ -90,6 +101,18 @@ drive "builder launch with verify skill" \
   fake_verify_skill
 saw 'launchAgent>>>Launched builder for "tE":' \
   "builder launch allowed after a verify skill exists"
+
+drive "architecture-sized request blocked until a plan exists" \
+  "$ORDER 1) launchAgent with taskId=tF, role=builder, task=build. After step 1, reply DONE." \
+  pending_plan
+saw 'launchAgent>>>Refused: this request is architecture-sized and has no plan yet.' \
+  "builder refused while the plan is missing"
+
+drive "builder allowed once a plan exists" \
+  "$ORDER 1) launchAgent with taskId=tG, role=builder, task=build. After step 1, reply DONE." \
+  pending_plan_with_plan
+saw 'launchAgent>>>Launched builder for "tG":' \
+  "builder allowed once a plan exists"
 
 echo "---"
 echo "$pass passed, $fail failed"
