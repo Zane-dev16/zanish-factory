@@ -40,6 +40,7 @@ const NO_FACTORY = "No factory found in this directory.\nRun /setup-factory to c
 const CONFIG_REL = ".pi/factory.json";
 const PLAN_REL = ".pi/factory/plan";
 const MODE_ENTRY = "factory-mode";
+const DEFAULT_SUBAGENT = "delegate";
 const DEACTIVATING = [/^stop factory$/i, /^factory off$/i, /^exit factory$/i, /^factory stop$/i];
 const PLANNING_SHAPES = [/\bmigrat/i, /\brewrit/i, /\brearchitect/i, /\bredesign/i, /\boverhaul/i, /\bport(ing)?\b/i, /\bconvert\b/i, /\bfrom\b.+\bto\b/i, /\breplace\b.+\bwith\b/i, /\bswap\b/i];
 
@@ -52,6 +53,29 @@ function planExists(cwd: string): boolean {
     return fs.readdirSync(path.join(cwd, PLAN_REL)).some((f) => f.endsWith(".md"));
   } catch {
     return false;
+  }
+}
+
+// Pi packages have no manifest key for agents, so a role's brief travels with the task instead of
+// relying on a registered agent named after the role. Override with { "subagent": "worker" }.
+function subagentName(cwd: string): string {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(configPath(cwd), "utf-8"));
+    const name = typeof cfg?.subagent === "string" ? cfg.subagent.trim() : "";
+    return name || DEFAULT_SUBAGENT;
+  } catch {
+    return DEFAULT_SUBAGENT;
+  }
+}
+
+function roleBrief(role: string): string {
+  const safe = role.toLowerCase().replace(/[^a-z0-9-]/g, "");
+  if (!safe) return "";
+  try {
+    const raw = fs.readFileSync(new URL(`../agents/${safe}.md`, import.meta.url), "utf-8");
+    return raw.replace(/^---[\s\S]*?---\s*/, "").trim();
+  } catch {
+    return "";
   }
 }
 
@@ -217,6 +241,16 @@ function headSection(scopeDir: string, config: string, planning: boolean): strin
   ].join("\n");
 }
 
+function toolText(outcome: any): string {
+  const content = outcome?.result?.content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((c) => c?.type === "text" && typeof c.text === "string")
+    .map((c) => c.text)
+    .join("\n")
+    .trim();
+}
+
 function textResult(text: string, details?: unknown) {
   return { content: [{ type: "text" as const, text }], details };
 }
@@ -262,15 +296,15 @@ export default function factory(pi: ExtensionAPI): void {
     syncStatus(ctx);
   };
 
-  pi.on("session_start", async (_event: any, ctx: any) => {
+  pi.on("session_start", (_event: any, ctx: any) => {
     restoreMode(ctx);
   });
 
-  pi.on("session_tree", async (_event: any, ctx: any) => {
+  pi.on("session_tree", (_event: any, ctx: any) => {
     restoreMode(ctx);
   });
 
-  pi.on("input", async (event: any, ctx: any) => {
+  pi.on("input", (event: any, ctx: any) => {
     if (event?.source === "extension") return;
     const text = String(event?.text || "").trim();
     if (!text) return;
@@ -283,7 +317,7 @@ export default function factory(pi: ExtensionAPI): void {
     if (inputCwd && needsPlanning(text) && !planExists(inputCwd)) requirePlan(inputCwd);
   });
 
-  pi.on("before_agent_start", async (event: any) => {
+  pi.on("before_agent_start", (event: any) => {
     const sections = event?.systemPromptOptions?.sections;
     if (!modeOn) {
       if (sections && typeof sections === "object") delete sections.factory;
@@ -333,11 +367,24 @@ export default function factory(pi: ExtensionAPI): void {
           { taskId: params.taskId, role: params.role },
         );
       try {
-        const outcome = await ctx.executeTool("subagent", { agent: params.role, task: params.task });
-        const first = outcome?.content?.[0];
-        const out = first && first.type === "text" ? first.text : "(no output)";
+        const agentName = subagentName(ctx.cwd);
+        const brief = roleBrief(params.role);
+        const composed = brief ? `${brief}\n\n---\n\nAssignment: ${params.task}` : params.task;
+        // Foreground: the head needs the verdict in hand, and background children are a host
+        // capability that can be missing. A blocked launch reports the raw result instead of nothing.
+        const outcome = await ctx.executeTool("subagent", { agent: agentName, task: composed, async: false });
         state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
-        return textResult(`Launched ${params.role} for "${params.taskId}": ${out}`, {
+        const missing = brief ? "" : ` (no role brief found for ${params.role})`;
+        if (outcome?.isError) {
+          // The subagent tool is not callable from a nested tool in every host. Hand back the exact
+          // launch so the head can issue it directly instead of silently losing the agent.
+          return textResult(
+            `Nested launch unavailable (${toolText(outcome) || "no message"}). Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, and this exact task text:\n\n${composed}`,
+            { taskId: params.taskId, role: params.role, directLaunch: { agent: agentName, task: composed } },
+          );
+        }
+        const out = toolText(outcome) || "no text result";
+        return textResult(`Launched ${params.role} via ${agentName}${missing} for "${params.taskId}": ${out}`, {
           taskId: params.taskId,
           role: params.role,
         });
@@ -495,8 +542,7 @@ export default function factory(pi: ExtensionAPI): void {
           const outcome = await ctx.executeTool("bash", {
             command: `git worktree remove --force '${safeQuote(params.worktree)}' || git worktree prune`,
           });
-          const first = outcome?.content?.[0];
-          notes.push(first && first.type === "text" ? first.text : "worktree removal attempted");
+          notes.push(toolText(outcome) || "worktree removal attempted");
         } else {
           notes.push(`Remove worktree manually: git worktree remove --force '${safeQuote(params.worktree)}'`);
         }

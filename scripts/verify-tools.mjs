@@ -10,6 +10,7 @@ function sandbox() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-mod-"));
   fs.mkdirSync(path.join(dir, "extensions"), { recursive: true });
   fs.copyFileSync(SRC_EXT, path.join(dir, "extensions", "factory.ts"));
+  fs.cpSync(new URL("../agents/", import.meta.url), path.join(dir, "agents"), { recursive: true });
   const candidates = [
     "/root/.pi/agent/npm/node_modules",
     ...String(process.env.FACTORY_HOST_MODULES || "").split(":"),
@@ -60,13 +61,24 @@ function harness(cwd) {
     on: (name, fn) => handlers.set(name, fn),
     sendUserMessage: async () => {},
   });
+  const subagentCalls = [];
   const ctx = {
     cwd,
     hasUI: false,
     tools: [{ name: "bash" }],
     sessionManager: { getBranch: () => entries, getEntries: () => entries },
     ui: { notify: () => {}, confirm: async () => true, select: async (_q, o) => o[0], setStatus: () => {} },
-    executeTool: async () => ({ content: [{ type: "text", text: "subagent-stub" }] }),
+    executeTool: async (name, args) => {
+      subagentCalls.push({ name, args });
+      if (name === "subagent" && args?.task?.includes("MAKE-IT-FAIL")) {
+        return { toolCall: { name, arguments: args }, result: { content: [{ type: "text", text: "child refused" }] }, isError: true };
+      }
+      return {
+        toolCall: { name, arguments: args },
+        result: { content: [{ type: "text", text: "subagent-stub" }] },
+        isError: false,
+      };
+    },
   };
   const call = async (name, params) => {
     const tool = tools.get(name);
@@ -84,7 +96,7 @@ function harness(cwd) {
     if (!handler) throw new Error(`no handler ${name}`);
     return handler(event, ctx);
   };
-  return { call, run, emit, entries, ctx };
+  return { call, run, emit, entries, ctx, subagentCalls };
 }
 
 function fakeVerify(dir) {
@@ -106,7 +118,7 @@ test("builder launch needs a verify skill", async () => {
 
   fakeVerify(dir);
   const allowed = await call("launchAgent", { taskId: "t1", role: "builder", task: "build" });
-  record(allowed.includes('Launched builder for "t1"'), "builder allowed once a verify skill exists", allowed);
+  record(allowed.includes('Launched builder via delegate for "t1"'), "builder allowed once a verify skill exists", allowed);
 });
 
 test("architecture-sized work needs a plan", async () => {
@@ -121,7 +133,7 @@ test("architecture-sized work needs a plan", async () => {
 
   fs.writeFileSync(path.join(dir, ".pi", "factory", "plan", "migrate.md"), "# plan\n");
   const allowed = await call("launchAgent", { taskId: "t2", role: "builder", task: "build" });
-  record(allowed.includes('Launched builder for "t2"'), "builder allowed once a plan exists", allowed);
+  record(allowed.includes('Launched builder via delegate for "t2"'), "builder allowed once a plan exists", allowed);
 });
 
 test("merge gate needs both approvals on one commit", async () => {
@@ -262,6 +274,26 @@ test("mode survives a session restart", async () => {
     String(restarted.systemPromptOptions.sections.factory || "").includes("factory mode"),
     "mode is restored on session start",
   );
+});
+
+test("launch carries the role brief to a registered agent", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call, subagentCalls } = harness(dir);
+  const out = await call("launchAgent", { taskId: "r1", role: "builder", task: "build the shell" });
+  record(out.includes("via delegate"), "launch names the subagent it used", out);
+
+  const sent = subagentCalls.at(-1);
+  record(sent.args.agent === "delegate", "launches through a registered agent, not the role name", String(sent.args.agent));
+  record(sent.args.task.includes("# Builder"), "task carries the builder role brief", sent.args.task.slice(0, 60));
+  record(sent.args.task.includes("Assignment: build the shell"), "task carries the assignment", sent.args.task.slice(-60));
+  record(sent.args.async === false, "launch runs in the foreground", String(sent.args.async));
+  record(out.includes("subagent-stub"), "launch returns the child text, read from outcome.result", out);
+
+  const failed = await call("launchAgent", { taskId: "r2", role: "builder", task: "MAKE-IT-FAIL" });
+  record(!failed.includes("no text result"), "a failing child reports its message, not emptiness", failed);
+  record(failed.includes("directly with the subagent tool"), "nested failure hands off a direct launch", failed.slice(0, 120));
+  record(failed.includes("Assignment: MAKE-IT-FAIL"), "handoff carries the composed role brief", failed.slice(-120));
 });
 
 for (const { name, fn } of cases) {
