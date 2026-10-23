@@ -351,7 +351,7 @@ export default function factory(pi: ExtensionAPI): void {
       role: Type.String({ minLength: 1, description: "Agent role to launch" }),
       task: Type.String({ minLength: 1, description: "Work description for the agent" }),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
       const state = getState(ctx.cwd);
       const task = getOrCreateTask(state, params.taskId);
       if (task.status === "paused" || task.status === "abandoned")
@@ -407,7 +407,7 @@ export default function factory(pi: ExtensionAPI): void {
       to: Type.String({ minLength: 1, description: "Receiving agent" }),
       body: Type.String({ minLength: 1, description: "The relevant point to convey" }),
     }),
-    async execute(_id, params) {
+    async execute(_id: string, params: any) {
       return textResult(`Message from ${params.from} to ${params.to}: ${params.body}`);
     },
   });
@@ -432,7 +432,7 @@ export default function factory(pi: ExtensionAPI): void {
       ),
       commit: Type.Optional(Type.String({ minLength: 1, description: "Branch tip commit" })),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
@@ -468,7 +468,7 @@ export default function factory(pi: ExtensionAPI): void {
     description:
       "Check whether a task may merge. Review approval is the minimum; verified flows need both approvals on the exact commit.",
     parameters: Type.Object({ taskId: Type.String({ minLength: 1, description: "Factory task id" }) }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
       const gate = canMerge(params.taskId, getState(ctx.cwd));
       return textResult(gate.reason, { taskId: params.taskId, ok: gate.ok });
     },
@@ -487,7 +487,7 @@ export default function factory(pi: ExtensionAPI): void {
       commit: Type.String({ minLength: 1, description: "Exact commit approved" }),
       ok: Type.Boolean({ description: "Whether the role approves" }),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
@@ -511,7 +511,7 @@ export default function factory(pi: ExtensionAPI): void {
     label: "Merge task",
     description: "Merge a task through the merge gate. Refuses and changes nothing when the gate fails.",
     parameters: Type.Object({ taskId: Type.String({ minLength: 1, description: "Factory task id" }) }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
       const state = getState(ctx.cwd);
       const gate = canMerge(params.taskId, state);
       if (!gate.ok) return textResult(gate.reason, { taskId: params.taskId, ok: false });
@@ -531,7 +531,7 @@ export default function factory(pi: ExtensionAPI): void {
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       worktree: Type.Optional(Type.String({ minLength: 1, description: "Worktree path to remove" })),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       const notes: string[] = [];
@@ -581,7 +581,7 @@ export default function factory(pi: ExtensionAPI): void {
       options: Type.Optional(Type.Array(Type.String(), { description: "Allowed answers when format is choice" })),
       answer: Type.Optional(Type.String({ description: "Human answer routed back to the task" })),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
@@ -654,7 +654,7 @@ export default function factory(pi: ExtensionAPI): void {
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       summary: Type.String({ minLength: 1, description: "What is done and what is next" }),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
