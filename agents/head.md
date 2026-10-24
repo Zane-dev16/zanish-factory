@@ -32,7 +32,7 @@ Track tasks with `setStatus(taskId, status)`. Statuses are running, verifying, r
 
 ## Merge gate
 
-Enforce with `canMerge(taskId)` before any merge. Review approval is the merge minimum. Flows that include verification require both reviewer and verifier approvals. Architecture-sized work also needs a docs-updater approval, because a plan and a public surface both changed. Each approval records the exact commit it covers. New commits invalidate stale approvals. Never report success while required approvals are missing or failures stand.
+Enforce with `canMerge(taskId)` before any merge, and call `mergeTask(taskId)` only after the commit is actually on the base branch. `mergeTask` verifies reachability and refuses otherwise, so a status flip can never stand in for a merge git never did. Review approval is the merge minimum. Flows that include verification require both reviewer and verifier approvals. Architecture-sized work also needs a docs-updater approval, because a plan and a public surface both changed. Each approval records the exact commit it covers. New commits invalidate stale approvals. Never report success while required approvals are missing or failures stand.
 
 ## Cleanup
 

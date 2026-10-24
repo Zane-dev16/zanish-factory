@@ -414,6 +414,39 @@ function takeTaskZero(scopeDir: string): string {
   return brief;
 }
 
+// The tool confirms the merge rather than performing it: the head owns git and gh. One bash call
+// resolves the base and tests reachability, so a status flip can never outrun the actual merge.
+async function commitOnBase(
+  ctx: any,
+  commit: string | null,
+  explicitBase?: string,
+): Promise<{ on: boolean; base: string }> {
+  if (!commit) return { on: false, base: "" };
+  const dir = safeQuote(ctx.cwd);
+  const resolve = explicitBase
+    ? `BASE='${safeQuote(explicitBase)}'`
+    : [
+        `BASE=$(git -C '${dir}' rev-parse --abbrev-ref origin/HEAD 2>/dev/null)`,
+        `[ -n "$BASE" ] || BASE=$(git -C '${dir}' rev-parse --abbrev-ref origin/main 2>/dev/null)`,
+        `[ -n "$BASE" ] || BASE=$(git -C '${dir}' rev-parse --abbrev-ref origin/master 2>/dev/null)`,
+        `[ -n "$BASE" ] || { git -C '${dir}' rev-parse --verify --quiet main >/dev/null && BASE=main || BASE=master; }`,
+      ].join("\n");
+  const command = [
+    resolve,
+    `if git -C '${dir}' merge-base --is-ancestor ${commit} "$BASE" 2>/dev/null; then echo "REACHED:$BASE"; else echo "MISSING:$BASE"; fi`,
+  ].join("\n");
+  try {
+    const outcome = await ctx.executeTool("bash", { command });
+    const text = toolText(outcome).trim();
+    const line = text.split("\n").filter((l) => l.startsWith("REACHED:") || l.startsWith("MISSING:")).pop();
+    if (!line) return { on: false, base: "" };
+    const [verdict, base] = line.split(":");
+    return { on: verdict === "REACHED", base: base || "" };
+  } catch {
+    return { on: false, base: "" };
+  }
+}
+
 function headSection(scopeDir: string, config: string, taskZero: string): string {
   return [
     roleBrief("head"),
@@ -750,13 +783,25 @@ export default function factory(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "mergeTask",
     label: "Merge task",
-    description: "Merge a task through the merge gate. Refuses and changes nothing when the gate fails.",
-    parameters: Type.Object({ taskId: Type.String({ minLength: 1, description: "Factory task id" }) }),
+    description:
+      "Confirm a task merged. Refuses and changes nothing when the gate fails, or when the approved commit is not on the base branch, so a task cannot be reported merged while git never merged it.",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
+      base: Type.Optional(
+        Type.String({ minLength: 1, description: "Base branch the commit must be on. Defaults to the repo default branch." }),
+      ),
+    }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const state = getState(ctx.cwd);
       const gate = canMerge(params.taskId, state);
       if (!gate.ok) return textResult(gate.reason, { taskId: params.taskId, ok: false });
       const task = state.tasks[params.taskId];
+      const reached = await commitOnBase(ctx, task.commit, params.base);
+      if (!reached.on)
+        return textResult(
+          `Refused: ${task.commit} is not on ${reached.base || "any base branch"}. Merge it there first, then call mergeTask again. A gate that flips the status without the commit reaching the base branch reports a merge that never happened.`,
+          { taskId: params.taskId, ok: false, base: reached.base },
+        );
       task.status = "merged";
       saveTask(state, params.taskId, task);
       appendTaskLog(ctx.cwd, params.taskId, "merged", task.commit);

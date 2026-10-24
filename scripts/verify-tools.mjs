@@ -89,6 +89,14 @@ function harness(cwd, options = {}, m = mod) {
     },
     executeTool: async (name, args) => {
       subagentCalls.push({ name, args });
+      if (name === "bash") {
+        const text = typeof ui.bashResult === "function" ? ui.bashResult(args?.command) : (ui.bashResult ?? "");
+        return {
+          toolCall: { name, arguments: args },
+          result: { content: [{ type: "text", text }] },
+          isError: false,
+        };
+      }
       if (name === "subagent" && args?.task?.includes("MAKE-IT-FAIL")) {
         return { toolCall: { name, arguments: args }, result: { content: [{ type: "text", text: "child refused" }] }, isError: true };
       }
@@ -313,7 +321,7 @@ test("merge needs a size verdict and a dispatched builder", async () => {
 test("architecture merges need a plan and a docs approval", async () => {
   const dir = workspace();
   fakeVerify(dir);
-  const { call } = harness(dir);
+  const { call } = harness(dir, { bashResult: "REACHED:master" });
   const plan = path.join(dir, ".pi", "factory", "plan");
   fs.mkdirSync(plan, { recursive: true });
   fs.writeFileSync(path.join(plan, "migrate.md"), "# plan\n");
@@ -377,7 +385,7 @@ test("task state survives a fresh module load", async () => {
 test("merge gate needs both approvals on one commit", async () => {
   const dir = workspace();
   fakeVerify(dir);
-  const { call } = harness(dir);
+  const { call } = harness(dir, { bashResult: "REACHED:master" });
   await call("planVerdict", { taskId: "m1", size: "small", why: "two file change" });
   await call("launchAgent", { taskId: "m1", role: "builder", task: "build" });
   await call("launchAgent", { taskId: "m1", role: "verifier", task: "verify" });
@@ -402,6 +410,32 @@ test("merge gate needs both approvals on one commit", async () => {
 
   const after = await call("canMerge", { taskId: "m1" });
   record(after.includes("already merged"), "task is merged afterwards", after);
+});
+
+test("a merge is refused when the commit never reached the base branch", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir, { bashResult: "MISSING:master" });
+  await call("planVerdict", { taskId: "base1", size: "small", why: "one file" });
+  await call("launchAgent", { taskId: "base1", role: "builder", task: "build" });
+  await call("launchAgent", { taskId: "base1", role: "verifier", task: "verify" });
+  await call("launchAgent", { taskId: "base1", role: "reviewer", task: "review" });
+  await call("setStatus", { taskId: "base1", status: "reviewing", commit: "abcdef1" });
+  await call("recordApproval", { taskId: "base1", role: "reviewer", commit: "abcdef1", ok: true });
+  await call("recordApproval", { taskId: "base1", role: "verifier", commit: "abcdef1", ok: true });
+
+  const refused = await call("mergeTask", { taskId: "base1" });
+  record(
+    refused.startsWith("Refused: abcdef1 is not on master."),
+    "merge refused while the commit is off the base branch",
+    refused,
+  );
+  const stillOpen = await call("canMerge", { taskId: "base1" });
+  record(
+    stillOpen === 'Task "base1" meets the merge gate at abcdef1.',
+    "refused merge leaves the task unmerged",
+    stillOpen,
+  );
 });
 
 test("merged only comes from mergeTask", async () => {

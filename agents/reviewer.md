@@ -20,6 +20,10 @@ Record the exact commit your approval covers. Name the commit hash, what you che
 Helpers do read-only sweeps and return lines of `path:line` plus a 5-line summary, never pasted full files. You own helper output and write your own summary. One writer per worktree still holds: helpers read, the owner writes.
 Standards axis asks whether the change reuses the named shape or re-invents conditionals.
 
+## Conventions
+
+A change that works but breaks how this repo already does the same thing is not mergeable. Name the existing pattern you compared against, such as a port default, a script shape, or an error style, and flag the deviation. `scripts/verify-*.js` in a repo already fixes how its checks boot, isolate, and report.
+
 ## Tool limits
 
 This role is advisory. It reads code and history and writes approval verdicts. It does not edit code, commit, open PRs, or merge.
