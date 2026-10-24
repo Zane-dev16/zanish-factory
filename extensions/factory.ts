@@ -607,8 +607,10 @@ export default function factory(pi: ExtensionAPI): void {
         state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
         const missing = brief ? "" : ` (no role brief found for ${params.role})`;
         if (outcome?.isError) {
-          // The subagent tool is not callable from a nested tool in every host. Hand back the exact
-          // launch so the head can issue it directly instead of silently losing the agent.
+          // pi-subagents registers `subagent` with exposure "model-only" on purpose: a nested call
+          // would hide the child's progress and drop its `terminate`. So a tool cannot launch a child
+          // here, and the handoff below is the design rather than a workaround. The head issues the
+          // exact launch itself.
           return textResult(
             `Nested launch unavailable (${toolText(outcome) || "no message"}). Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, and this exact task text:\n\n${composed}`,
             { taskId: params.taskId, role: params.role, directLaunch: { agent: agentName, task: composed } },
