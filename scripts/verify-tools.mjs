@@ -29,6 +29,14 @@ try {
   process.exit(1);
 }
 
+async function freshModule() {
+  try {
+    return await import(new URL(`file://${sandbox()}`).href);
+  } catch (error) {
+    throw new Error(`cannot load a fresh extension module: ${error.message}`);
+  }
+}
+
 let pass = 0;
 let fail = 0;
 const dirs = [];
@@ -49,13 +57,13 @@ function workspace() {
   return dir;
 }
 
-function harness(cwd, options = {}) {
+function harness(cwd, options = {}, m = mod) {
   const ui = { hasUI: false, confirm: true, select: 0, ...options };
   const tools = new Map();
   const commands = new Map();
   const handlers = new Map();
   const entries = [];
-  mod.default({
+  m.default({
     registerTool: (def) => tools.set(def.name, def),
     registerCommand: (name, def) => commands.set(name, def),
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
@@ -136,6 +144,14 @@ function readConfig(dir) {
   }
 }
 
+function readTaskFile(dir, taskId) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, ".pi", "factory", "tasks", `${taskId}.json`), "utf8"));
+  } catch (error) {
+    throw new Error(`unreadable task state for ${taskId}: ${error.message}`);
+  }
+}
+
 const cases = [];
 const test = (name, fn) => cases.push({ name, fn });
 
@@ -146,29 +162,226 @@ test("builder launch needs a verify skill", async () => {
   record(refused.includes("Refused: no verification skill"), "builder refused before a verify skill exists", refused);
 
   fakeVerify(dir);
+  await call("planVerdict", { taskId: "t1", size: "small", why: "one file change" });
   const allowed = await call("launchAgent", { taskId: "t1", role: "builder", task: "build" });
   record(allowed.includes('Launched builder via delegate for "t1"'), "builder allowed once a verify skill exists", allowed);
 });
 
-test("architecture-sized work needs a plan", async () => {
+test("builder waits for a size verdict", async () => {
   const dir = workspace();
   fakeVerify(dir);
-  fs.mkdirSync(path.join(dir, ".pi", "factory", "plan"), { recursive: true });
-  fs.writeFileSync(path.join(dir, ".pi", "factory", "plan", ".required"), "plan needed\n");
   const { call } = harness(dir);
 
-  const refused = await call("launchAgent", { taskId: "t2", role: "builder", task: "build" });
-  record(refused.includes("architecture-sized"), "builder refused while the plan is missing", refused);
+  const noSize = await call("launchAgent", { taskId: "v1", role: "builder", task: "build" });
+  record(
+    noSize.includes('Refused: task "v1" has no size verdict. Call planVerdict'),
+    "builder refused before a size verdict",
+    noSize,
+  );
 
+  const verifier = await call("launchAgent", { taskId: "v1", role: "verifier", task: "verify" });
+  record(
+    verifier.includes('Refused: task "v1" has no size verdict'),
+    "verifier refused before a size verdict",
+    verifier,
+  );
+
+  const verdict = await call("planVerdict", { taskId: "v1", size: "small", why: "one screen change" });
+  record(
+    verdict === 'Recorded size verdict "small" for "v1" at event-1: one screen change',
+    "planVerdict records the size and the why",
+    verdict,
+  );
+
+  const log = fs.readFileSync(path.join(dir, ".pi", "factory", "tasks", "v1.md"), "utf8");
+  record(log.includes("| running | - | size=small: one screen change"), "the task log carries the verdict why", log);
+
+  const allowed = await call("launchAgent", { taskId: "v1", role: "builder", task: "build" });
+  record(allowed.includes('Launched builder via delegate for "v1"'), "builder allowed after a verdict", allowed);
+
+  const state = readTaskFile(dir, "v1");
+  record(
+    JSON.stringify(state.dispatched) === JSON.stringify(["builder"]),
+    "launchAgent records the dispatched role once",
+    JSON.stringify(state.dispatched),
+  );
+});
+
+test("architecture verdict refuses the builder without a plan", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "t2", size: "architecture", why: "migration" });
+
+  const refused = await call("launchAgent", { taskId: "t2", role: "builder", task: "build" });
+  record(
+    refused.includes('Refused: this request is architecture-sized and has no plan yet'),
+    "builder refused on architecture without a plan",
+    refused,
+  );
+
+  fs.mkdirSync(path.join(dir, ".pi", "factory", "plan"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".pi", "factory", "plan", "migrate.md"), "# plan\n");
   const allowed = await call("launchAgent", { taskId: "t2", role: "builder", task: "build" });
   record(allowed.includes('Launched builder via delegate for "t2"'), "builder allowed once a plan exists", allowed);
+
+  const verifier = await call("launchAgent", { taskId: "t2", role: "verifier", task: "verify" });
+  record(
+    verifier.includes('Launched verifier via delegate for "t2"'),
+    "a verifier is not held to the plan file",
+    verifier,
+  );
+});
+
+test("approvals only count from a dispatched role", async () => {
+  const dir = workspace();
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "l1", size: "small", why: "typo" });
+  await call("setStatus", { taskId: "l1", status: "reviewing", commit: "abcdef1" });
+
+  const refused = await call("recordApproval", { taskId: "l1", role: "reviewer", commit: "abcdef1", ok: true });
+  record(
+    refused ===
+      'Refused: role "reviewer" was never dispatched for task "l1". Dispatch it with launchAgent before approving its work.',
+    "approval refused for an undispatched role",
+    refused,
+  );
+
+  await call("launchAgent", { taskId: "l1", role: "reviewer", task: "review" });
+  const ok = await call("recordApproval", { taskId: "l1", role: "reviewer", commit: "abcdef1", ok: true });
+  record(
+    ok === 'Recorded reviewer approval for "l1" at abcdef1: ok=true.',
+    "approval allowed once the role is dispatched",
+    ok,
+  );
+
+  await call("launchAgent", { taskId: "l1", role: "docs-updater", task: "document" });
+  const docs = await call("recordApproval", { taskId: "l1", role: "docs-updater", commit: "abcdef1", ok: true });
+  record(
+    docs === 'Recorded docs-updater approval for "l1" at abcdef1: ok=true.',
+    "a docs-updater approval round-trips",
+    docs,
+  );
+});
+
+test("a size verdict cannot shrink once build work starts", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  const plan = path.join(dir, ".pi", "factory", "plan");
+  fs.mkdirSync(plan, { recursive: true });
+  fs.writeFileSync(path.join(plan, "migrate.md"), "# plan\n");
+
+  await call("planVerdict", { taskId: "shrink1", size: "architecture", why: "rewrite" });
+  await call("launchAgent", { taskId: "shrink1", role: "builder", task: "build" });
+  const down = await call("planVerdict", { taskId: "shrink1", size: "small", why: "never mind" });
+  record(
+    down ===
+      'Refused: "shrink1" already dispatched a builder under a "architecture" verdict. A verdict cannot shrink after build work starts.',
+    "verdict refuses to shrink after a builder dispatched",
+    down,
+  );
+  const up = await call("planVerdict", { taskId: "shrink1", size: "architecture", why: "restated" });
+  record(
+    typeof up === "string" && up.startsWith('Recorded size verdict "architecture" for "shrink1"'),
+    "restating the same verdict still works",
+    up,
+  );
+});
+
+test("merge needs a size verdict and a dispatched builder", async () => {
+  const dir = workspace();
+  const { call } = harness(dir);
+
+  await call("launchAgent", { taskId: "nb2", role: "head", task: "seed" });
+  await call("setStatus", { taskId: "nb2", status: "reviewing", commit: "abcdef1" });
+  const unsized = await call("canMerge", { taskId: "nb2" });
+  record(
+    unsized === 'Task "nb2" has no size verdict. Call planVerdict before merging.',
+    "merge refused without a size verdict",
+    unsized,
+  );
+
+  await call("planVerdict", { taskId: "nb1", size: "small", why: "typo" });
+  await call("setStatus", { taskId: "nb1", status: "reviewing", commit: "abcdef1" });
+  await call("launchAgent", { taskId: "nb1", role: "reviewer", task: "review" });
+  await call("recordApproval", { taskId: "nb1", role: "reviewer", commit: "abcdef1", ok: true });
+  const noBuilder = await call("mergeTask", { taskId: "nb1" });
+  record(noBuilder === 'Task "nb1" never dispatched a builder.', "merge refused when no builder was dispatched", noBuilder);
+});
+
+test("architecture merges need a plan and a docs approval", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  const plan = path.join(dir, ".pi", "factory", "plan");
+  fs.mkdirSync(plan, { recursive: true });
+  fs.writeFileSync(path.join(plan, "migrate.md"), "# plan\n");
+
+  await call("planVerdict", { taskId: "arch1", size: "architecture", why: "rewrite" });
+  await call("launchAgent", { taskId: "arch1", role: "builder", task: "build" });
+  await call("launchAgent", { taskId: "arch1", role: "verifier", task: "verify" });
+  await call("launchAgent", { taskId: "arch1", role: "reviewer", task: "review" });
+  await call("setStatus", { taskId: "arch1", status: "reviewing", commit: "abcdef1" });
+  await call("recordApproval", { taskId: "arch1", role: "reviewer", commit: "abcdef1", ok: true });
+  await call("recordApproval", { taskId: "arch1", role: "verifier", commit: "abcdef1", ok: true });
+
+  fs.rmSync(path.join(plan, "migrate.md"));
+  const noPlan = await call("mergeTask", { taskId: "arch1" });
+  record(
+    noPlan === 'Task "arch1" is architecture-sized and has no plan under .pi/factory/plan/.',
+    "architecture merge refused without a plan",
+    noPlan,
+  );
+
+  fs.writeFileSync(path.join(plan, "migrate.md"), "# plan\n");
+  const noDocs = await call("mergeTask", { taskId: "arch1" });
+  record(
+    noDocs === 'Task "arch1" lacks docs-updater approval for the architecture-sized change.',
+    "architecture merge refused without a docs-updater approval",
+    noDocs,
+  );
+
+  await call("launchAgent", { taskId: "arch1", role: "docs-updater", task: "update docs" });
+  await call("recordApproval", { taskId: "arch1", role: "docs-updater", commit: "abcdef1", ok: true });
+  const merged = await call("mergeTask", { taskId: "arch1" });
+  record(
+    merged === 'Task "arch1" meets the merge gate at abcdef1.',
+    "architecture merge passes once every rule is satisfied",
+    merged,
+  );
+});
+
+test("task state survives a fresh module load", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const first = harness(dir);
+  await first.call("planVerdict", { taskId: "per1", size: "small", why: "restart" });
+  await first.call("setStatus", { taskId: "per1", status: "reviewing", commit: "abcdef1" });
+
+  const saved = readTaskFile(dir, "per1");
+  record(
+    saved.size === "small" && saved.commit === "abcdef1",
+    "task state is written to a per-task JSON file",
+    JSON.stringify(saved),
+  );
+
+  fs.writeFileSync(path.join(dir, ".pi", "factory", "tasks", "corrupt.json"), "{not json");
+  const second = harness(dir, {}, await freshModule());
+  const gate = await second.call("canMerge", { taskId: "per1" });
+  record(gate === 'Task "per1" never dispatched a builder.', "a fresh module load reads the task back", gate);
+  const bad = await second.call("canMerge", { taskId: "corrupt" });
+  record(bad === 'Unknown task "corrupt".', "a corrupt task file is skipped, not fatal", bad);
 });
 
 test("merge gate needs both approvals on one commit", async () => {
   const dir = workspace();
+  fakeVerify(dir);
   const { call } = harness(dir);
-  await call("launchAgent", { taskId: "m1", role: "head", task: "seed" });
+  await call("planVerdict", { taskId: "m1", size: "small", why: "two file change" });
+  await call("launchAgent", { taskId: "m1", role: "builder", task: "build" });
+  await call("launchAgent", { taskId: "m1", role: "verifier", task: "verify" });
+  await call("launchAgent", { taskId: "m1", role: "reviewer", task: "review" });
   await call("setStatus", { taskId: "m1", status: "reviewing", commit: "abcdef1" });
 
   const review = await call("recordApproval", { taskId: "m1", role: "reviewer", commit: "abcdef1", ok: true });
@@ -267,20 +480,24 @@ test("factory mode injects the head section", async () => {
   record(off.systemPromptOptions.sections.factory === undefined, "mode off clears the stale section");
 });
 
-test("mode input writes the plan obligation", async () => {
+test("mode input no longer guesses the plan obligation", async () => {
   const dir = workspace();
   fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
-  const { run, emit } = harness(dir);
-
-  await emit("input", { source: "user", text: "migrate zot from swift to react native" });
-  record(!fs.existsSync(path.join(dir, ".pi", "factory", "plan", ".required")), "no plan obligation while the mode is off");
+  const { run, emit, call } = harness(dir);
 
   await run("factory");
   await emit("input", { source: "user", text: "migrate zot from swift to react native" });
   record(
-    fs.existsSync(path.join(dir, ".pi", "factory", "plan", ".required")),
-    "migration text writes the plan obligation in mode",
+    !fs.existsSync(path.join(dir, ".pi", "factory", "plan", ".required")),
+    "migration text no longer writes a plan obligation",
+  );
+
+  const refused = await call("launchAgent", { taskId: "g1", role: "builder", task: "build" });
+  record(
+    refused.includes("Refused: no verification skill"),
+    "migration text alone does not unblock a builder",
+    refused,
   );
 
   await emit("input", { source: "user", text: "stop factory" });
@@ -309,6 +526,7 @@ test("launch carries the role brief to a registered agent", async () => {
   const dir = workspace();
   fakeVerify(dir);
   const { call, subagentCalls } = harness(dir);
+  await call("planVerdict", { taskId: "r1", size: "small", why: "shell change" });
   const out = await call("launchAgent", { taskId: "r1", role: "builder", task: "build the shell" });
   record(out.includes("via delegate"), "launch names the subagent it used", out);
 
@@ -319,10 +537,57 @@ test("launch carries the role brief to a registered agent", async () => {
   record(sent.args.async === false, "launch runs in the foreground", String(sent.args.async));
   record(out.includes("subagent-stub"), "launch returns the child text, read from outcome.result", out);
 
+  await call("planVerdict", { taskId: "r2", size: "small", why: "handoff probe" });
   const failed = await call("launchAgent", { taskId: "r2", role: "builder", task: "MAKE-IT-FAIL" });
   record(!failed.includes("no text result"), "a failing child reports its message, not emptiness", failed);
   record(failed.includes("directly with the subagent tool"), "nested failure hands off a direct launch", failed.slice(0, 120));
   record(failed.includes("Assignment: MAKE-IT-FAIL"), "handoff carries the composed role brief", failed.slice(-120));
+
+  const handedOff = readTaskFile(dir, "r2");
+  record(
+    JSON.stringify(handedOff.dispatched) === JSON.stringify(["builder"]),
+    "a handoff launch still records the dispatch",
+    JSON.stringify(handedOff.dispatched),
+  );
+});
+
+test("the head section carries the head brief and task zero", async () => {
+  const dir = workspace();
+  fakeRepo(dir);
+  const { run, emit } = harness(dir);
+  await run("setup-factory");
+
+  const zero = path.join(dir, ".pi", "factory", "task-zero.md");
+  record(fs.existsSync(zero), "setup writes the task-zero brief to a file", String(fs.existsSync(zero)));
+
+  const on = { systemPromptOptions: { sections: {} } };
+  await emit("before_agent_start", on);
+  const section = String(on.systemPromptOptions.sections.factory ?? "");
+  record(section.includes("You are the factory head."), "the head brief reaches the head section", section.slice(0, 120));
+  record(
+    section.includes("Generate the project verification skill before anything else"),
+    "the task-zero brief rides in the section",
+    section.slice(0, 120),
+  );
+  record(
+    section.includes('planVerdict(taskId, "small" | "architecture", why)'),
+    "the section states the verdict rule",
+    section.slice(0, 200),
+  );
+  record(
+    section.includes("A role's approval only counts after you dispatched that role."),
+    "the section states the dispatch rule",
+    section.slice(0, 200),
+  );
+
+  fakeVerify(dir);
+  const later = { systemPromptOptions: { sections: {} } };
+  await emit("before_agent_start", later);
+  record(!fs.existsSync(zero), "the task-zero brief is deleted once a verify skill exists", String(fs.existsSync(zero)));
+  record(
+    !String(later.systemPromptOptions.sections.factory ?? "").includes("Generate the project verification skill"),
+    "the section drops the finished brief",
+  );
 });
 
 test("setup without a UI records the full flow", async () => {

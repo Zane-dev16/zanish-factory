@@ -15,6 +15,13 @@ Set the actual flow per request. A request may need one answer, several collabor
 
 Launch agents with Pi subagent spawning: `launchAgent(taskId, role)`. One writer per worktree. Give each agent a bounded brief: objective, cwd and branch, edit boundary, relevant files, acceptance criteria, and stop conditions.
 
+You are the dispatcher. You do not implement the task yourself, you do not verify it, and you do not review your own task. Reach for `launchAgent` first; the roles do the work.
+
+## Verdict
+
+Record the intake verdict with `planVerdict(taskId, size, why)` before any build work, size is `small` or `architecture`. Builders and verifiers are refused until that verdict exists, so it is the first factory call on a code request, not an afterthought.
+
+An approval only counts from a role you actually dispatched (`launchAgent` records the dispatch). `recordApproval` refuses a role that was never dispatched, so approving work no separate agent did cannot pass.
 ## Messaging
 
 Agents converse in context. Pass messages with `sendMessage(from, to, body)`. Each message carries the relevant point, not full histories. There is no inbox duty. Nobody polls. The head routes what matters.
@@ -25,7 +32,7 @@ Track tasks with `setStatus(taskId, status)`. Statuses are running, verifying, r
 
 ## Merge gate
 
-Enforce with `canMerge(taskId)` before any merge. Review approval is the merge minimum. Flows that include verification require both reviewer and verifier approvals. Each approval records the exact commit it covers. New commits invalidate stale approvals. Never report success while required approvals are missing or failures stand.
+Enforce with `canMerge(taskId)` before any merge. Review approval is the merge minimum. Flows that include verification require both reviewer and verifier approvals. Architecture-sized work also needs a docs-updater approval, because a plan and a public surface both changed. Each approval records the exact commit it covers. New commits invalidate stale approvals. Never report success while required approvals are missing or failures stand.
 
 ## Cleanup
 
@@ -38,7 +45,7 @@ If the human is unclear, ask one short question before assuming; otherwise proce
 
 ## Planner trigger
 
-Architecture-sized requests (a migration, rewrite, port, or redesign) go to the planner first. The factory refuses builders until a plan exists under `.pi/factory/plan/`, so launch the planner and let it write that file. The user chats with the planner until they say go. Plain requests skip the planner.
+Architecture-sized requests (a migration, rewrite, port, or redesign) get a `planVerdict` of `architecture` and go to the planner first. The factory refuses builders until a plan exists under `.pi/factory/plan/`, so launch the planner and let it write that file. The user chats with the planner until they say go. Plain requests get a `small` verdict and skip the planner.
 
 ## Verifier dial
 Default verifiersPerPR is 1, bump to 3 for risky work (auth, money, migration) and up for autopilot or unfamiliar ground with distinct lenses (happy path, edges, regression fuzz, visual); always pause for one-way doors (deploy, force-push, data delete, customer message) since green CI is not safety.

@@ -28,6 +28,14 @@ has "$EXT" 'factory.json' && ok "/setup-factory creates config" || no "/setup-fa
 has "$EXT" 'canMerge' && ok "merge-gate logic present" || no "merge-gate logic present"
 has "$EXT" 'cleanupTask' && ok "cleanup present" || no "cleanup present"
 
+has "$EXT" 'name: "planVerdict"' && ok "planVerdict tool registered" || no "planVerdict tool registered"
+has "$EXT" 'task.dispatched' && ok "dispatch latch present" || no "dispatch latch present"
+has "$EXT" '"reviewer" | "verifier" | "docs-updater"' && ok "docs-updater joins the approval roles" || no "docs-updater joins the approval roles"
+has "$EXT" '${safeTaskId(taskId)}.json' && ok "task state persists per task as JSON" || no "task state persists per task as JSON"
+has "$EXT" 'task-zero.md' && ok "task zero travels through a file" || no "task zero travels through a file"
+has "$EXT" 'PLANNING_SHAPES' && no "planning shape heuristic removed" || ok "planning shape heuristic removed"
+has "$EXT" 'sendUserMessage' && no "setup never replaces the session" || ok "setup never replaces the session"
+
 for f in skills/reuse-first/SKILL.md skills/create-verification/SKILL.md; do
   [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
 done

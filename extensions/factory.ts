@@ -4,7 +4,9 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 type TaskStatus = "running" | "verifying" | "reviewing" | "merged" | "abandoned" | "paused";
-type Approval = { role: "reviewer" | "verifier"; commit: string; ok: boolean };
+type Size = "small" | "architecture";
+type ApprovalRole = "reviewer" | "verifier" | "docs-updater";
+type Approval = { role: ApprovalRole; commit: string; ok: boolean };
 type Blocker = { what: string; why: string; needed: string; next: string } | null;
 type HumanFormat = "yes_no" | "choice" | "free_text";
 type HumanRequest = {
@@ -22,6 +24,8 @@ type Task = {
   blocker: Blocker;
   commit: string | null;
   needsVerification: boolean;
+  size: Size | null;
+  dispatched: string[];
 };
 type Agent = { role: string; taskId: string | null };
 type FactoryState = { scopeDir: string; tasks: Record<string, Task>; agents: Record<string, Agent>; human: Record<string, HumanRequest>; parked: Record<string, string> };
@@ -39,17 +43,14 @@ function isWorktreePathSafe(worktree: string, _cwd: string): boolean {
 const NO_FACTORY = "No factory found in this directory.\nRun /setup-factory to create one.";
 const CONFIG_REL = ".pi/factory.json";
 const PLAN_REL = ".pi/factory/plan";
+const TASKS_REL = path.join(".pi", "factory", "tasks");
+const TASK_ZERO_REL = ".pi/factory/task-zero.md";
 const MODE_ENTRY = "factory-mode";
 const DEFAULT_SUBAGENT = "delegate";
 const DEACTIVATING = [/^stop factory$/i, /^factory off$/i, /^exit factory$/i, /^factory stop$/i];
-const PLANNING_SHAPES = [/\bmigrat/i, /\brewrit/i, /\brearchitect/i, /\bredesign/i, /\boverhaul/i, /\bport(ing)?\b/i, /\bconvert\b/i, /\bfrom\b.+\bto\b/i, /\breplace\b.+\bwith\b/i, /\bswap\b/i];
 const CORE_ROLES = ["builder", "verifier", "reviewer"];
 const CODE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".py", ".swift", ".go", ".rs", ".rb", ".java", ".kt", ".c", ".cpp", ".cs", ".vue", ".svelte"]);
 const SCAN_SKIP = new Set([".git", ".pi", "node_modules", "dist", "build", "vendor", "Pods"]);
-
-function needsPlanning(request: string): boolean {
-  return PLANNING_SHAPES.some((r) => r.test(request));
-}
 
 function planExists(cwd: string): boolean {
   try {
@@ -196,27 +197,47 @@ function agreedRoles(config: string): string[] {
 
 const states = new Map<string, FactoryState>();
 
-function planPendingPath(cwd: string): string {
-  return path.join(cwd, PLAN_REL, ".required");
+function taskJsonPath(scopeDir: string, taskId: string): string {
+  return path.join(scopeDir, TASKS_REL, `${safeTaskId(taskId)}.json`);
 }
 
-function planRequired(cwd: string): boolean {
+// The .md log is the human trail; these files are the machine state. A corrupt or half-written
+// file is skipped so one bad task never costs the rest of the scope its state.
+function loadTasks(scopeDir: string): Record<string, Task> {
+  const tasks: Record<string, Task> = {};
+  let names: string[];
   try {
-    return fs.statSync(planPendingPath(cwd)).isFile();
+    names = fs.readdirSync(path.join(scopeDir, TASKS_REL));
   } catch {
-    return false;
+    return tasks;
   }
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const task = JSON.parse(fs.readFileSync(path.join(scopeDir, TASKS_REL, name), "utf-8"));
+      if (task && typeof task === "object" && Array.isArray(task.approvals) && Array.isArray(task.dispatched))
+        tasks[name.slice(0, -5)] = task as Task;
+    } catch {
+      // unreadable state is skipped, never fatal
+    }
+  }
+  return tasks;
 }
 
-function requirePlan(cwd: string): void {
-  fs.mkdirSync(path.join(cwd, PLAN_REL), { recursive: true });
-  fs.writeFileSync(planPendingPath(cwd), "architecture-sized request needs a plan before builders run\n");
+function saveTask(state: FactoryState, taskId: string, task: Task): void {
+  try {
+    const p = taskJsonPath(state.scopeDir, taskId);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, `${JSON.stringify(task, null, 2)}\n`);
+  } catch {
+    // a task that cannot be written still lives in memory for this process
+  }
 }
 
 function getState(scopeDir: string): FactoryState {
   let state = states.get(scopeDir);
   if (!state) {
-    state = { scopeDir, tasks: {}, agents: {}, human: {}, parked: {} };
+    state = { scopeDir, tasks: loadTasks(scopeDir), agents: {}, human: {}, parked: {} };
     states.set(scopeDir, state);
   }
   return state;
@@ -225,7 +246,15 @@ function getState(scopeDir: string): FactoryState {
 function getOrCreateTask(state: FactoryState, taskId: string): Task {
   let task = state.tasks[taskId];
   if (!task) {
-    task = { status: "running", approvals: [], blocker: null, commit: null, needsVerification: true };
+    task = {
+      status: "running",
+      approvals: [],
+      blocker: null,
+      commit: null,
+      needsVerification: true,
+      size: null,
+      dispatched: [],
+    };
     state.tasks[taskId] = task;
   }
   return task;
@@ -241,14 +270,15 @@ function safeTaskId(taskId: string): string {
 }
 
 function taskLogPath(cwd: string, taskId: string): string {
-  return path.join(cwd, ".pi", "factory", "tasks", `${safeTaskId(taskId)}.md`);
+  return path.join(cwd, TASKS_REL, `${safeTaskId(taskId)}.md`);
 }
 
-function appendTaskLog(cwd: string, taskId: string, event: TaskStatus, commit: string | null): number {
+function appendTaskLog(cwd: string, taskId: string, event: TaskStatus, commit: string | null, note?: string): number {
   try {
     const p = taskLogPath(cwd, taskId);
     fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.appendFileSync(p, `- ${new Date().toISOString()} | ${event} | ${commit ?? "-"}\n`);
+    const tail = note ? ` | ${note}` : "";
+    fs.appendFileSync(p, `- ${new Date().toISOString()} | ${event} | ${commit ?? "-"}${tail}\n`);
     return fs.readFileSync(p, "utf-8").split("\n").filter((l) => l.startsWith("- ")).length;
   } catch {
     return 0;
@@ -306,6 +336,28 @@ function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: s
     return { ok: false, reason: `Task "${taskId}" was abandoned. It cannot merge.` };
   if (task.status === "merged") return { ok: false, reason: `Task "${taskId}" already merged.` };
   if (!task.commit) return { ok: false, reason: `Task "${taskId}" has no commit. Nothing to merge.` };
+  if (!task.size)
+    return {
+      ok: false,
+      reason: `Task "${taskId}" has no size verdict. Call planVerdict before merging.`,
+    };
+  if (!task.dispatched.includes("builder"))
+    return { ok: false, reason: `Task "${taskId}" never dispatched a builder.` };
+  if (task.size === "architecture") {
+    if (!planExists(state.scopeDir))
+      return {
+        ok: false,
+        reason: `Task "${taskId}" is architecture-sized and has no plan under ${PLAN_REL}/.`,
+      };
+    const docs = task.approvals.find((a) => a.role === "docs-updater" && a.ok);
+    if (!docs)
+      return {
+        ok: false,
+        reason: `Task "${taskId}" lacks docs-updater approval for the architecture-sized change.`,
+      };
+    if (docs.commit !== task.commit)
+      return { ok: false, reason: `Docs approval is stale. New commits invalidate it.` };
+  }
   const review = task.approvals.find((a) => a.role === "reviewer" && a.ok);
   if (!review) return { ok: false, reason: `Task "${taskId}" lacks reviewer approval.` };
   if (review.commit !== task.commit)
@@ -321,23 +373,44 @@ function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: s
   return { ok: true, reason: `Task "${taskId}" meets the merge gate at ${task.commit}.` };
 }
 
-function headSection(scopeDir: string, config: string, planning: boolean): string {
+function takeTaskZero(scopeDir: string): string {
+  const p = path.join(scopeDir, TASK_ZERO_REL);
+  let brief: string;
+  try {
+    brief = fs.readFileSync(p, "utf-8").trim();
+  } catch {
+    return "";
+  }
+  if (hasVerificationSkill(scopeDir)) {
+    try {
+      fs.rmSync(p);
+    } catch {
+      // a stale brief costs one extra line until the next start
+    }
+    return "";
+  }
+  return brief;
+}
+
+function headSection(scopeDir: string, config: string, taskZero: string): string {
   return [
+    roleBrief("head"),
     `You are running inside factory mode for ${scopeDir}.`,
     `Factory config: ${config}`,
     `Agreed roles for this repo: ${agreedRoles(config).join(", ")}. Optional roles are opted in for consequential requests; the human can override per request.`,
-    `Mechanics. Use the factory tools. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer or verifier approval on an exact commit. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
-    `Code tasks run in isolation. Create a branch per task and a worktree with git worktree add. Open PRs and merge with gh without routine permission prompts.`,
-    `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
+    `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work: builders and verifiers are refused until that verdict is recorded. Then dispatch each role with launchAgent. A role's approval only counts after you dispatched that role.`,
+    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
+    `Code tasks open PRs and merge with gh without routine permission prompts.`,
+    `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals, and architecture-sized work also needs a docs-updater approval. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop abandons the task and runs cleanup: release worktrees and agents, preserve work still needed, surface incomplete work. Never report completion falsely.`,
-    `Clarify. If the human is unclear, ask one short question before assuming. Otherwise proceed and let them course-correct.`,
     hasVerificationSkill(scopeDir)
       ? `Verification skill present. Run it before any merge verdict.`
       : `Task zero. No verification skill exists yet. Generate one with the create-verification skill and prove it on one feature before doing anything else.`,
-    planning
-      ? `Planning required. This request is architecture-sized. Do not dispatch builders and do not substitute your own plan. Launch the planner role first with launchAgent and a bounded brief. The planner interviews the human, then writes a plan under ${PLAN_REL}/. Builders stay refused until that file exists.`
-      : `Planning optional. Dispatch directly when the request is small. Route it to the planner with launchAgent when the shape is unclear.`,
-  ].join("\n");
+    taskZero,
+    `Planning. Record the verdict with planVerdict(taskId, "small" | "architecture", why) before any build work. An architecture verdict means launch the planner role with launchAgent and a bounded brief, do not dispatch builders, and do not substitute your own plan: the planner interviews the human then writes a plan under ${PLAN_REL}/, and builders stay refused until that file exists. A small verdict dispatches directly.`,
+  ]
+    .filter((line) => line.trim())
+    .join("\n");
 }
 
 function toolText(outcome: any): string {
@@ -407,13 +480,7 @@ export default function factory(pi: ExtensionAPI): void {
     if (event?.source === "extension") return;
     const text = String(event?.text || "").trim();
     if (!text) return;
-    if (modeOn && DEACTIVATING.some((r) => r.test(text))) {
-      setMode(false, ctx);
-      return;
-    }
-    if (!modeOn) return;
-    const inputCwd = ctx?.cwd;
-    if (inputCwd && needsPlanning(text) && !planExists(inputCwd)) requirePlan(inputCwd);
+    if (modeOn && DEACTIVATING.some((r) => r.test(text))) setMode(false, ctx);
   });
 
   pi.on("before_agent_start", (event: any) => {
@@ -430,14 +497,45 @@ export default function factory(pi: ExtensionAPI): void {
     } catch {
       return;
     }
-    const planning = planRequired(cwd) && !planExists(cwd);
-    const section = headSection(cwd, config, planning);
+    const section = headSection(cwd, config, takeTaskZero(cwd));
     if (sections && typeof sections === "object") {
       sections.factory = section;
       return;
     }
     const base = event?.systemPrompt ? `${event.systemPrompt}\n\n` : "";
     return { systemPrompt: `${base}${section}` };
+  });
+
+  pi.registerTool({
+    name: "planVerdict",
+    label: "Record size verdict",
+    description:
+      "Record whether a task is small or architecture-sized, and why. The only way a task gets a size; builders and verifiers stay refused until it is recorded.",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
+      size: Type.Union([Type.Literal("small"), Type.Literal("architecture")], {
+        description: "Intake verdict",
+      }),
+      why: Type.String({ minLength: 1, description: "Why the request is that size" }),
+    }),
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
+      const state = getState(ctx.cwd);
+      const task = getOrCreateTask(state, params.taskId);
+      if (task.status === "paused" || task.status === "abandoned")
+        return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
+      if (task.size && task.size !== params.size && task.dispatched.some((r) => r === "builder" || r === "verifier"))
+        return textResult(
+          `Refused: "${params.taskId}" already dispatched a ${task.size === "architecture" ? "builder" : "builder"} under a "${task.size}" verdict. A verdict cannot shrink after build work starts.`,
+          { taskId: params.taskId, size: task.size },
+        );
+      task.size = params.size;
+      saveTask(state, params.taskId, task);
+      const n = appendTaskLog(ctx.cwd, params.taskId, "running", task.commit, `size=${params.size}: ${params.why}`);
+      return textResult(
+        `Recorded size verdict "${params.size}" for "${params.taskId}" at event-${n}: ${params.why}`,
+        { taskId: params.taskId, size: params.size },
+      );
+    },
   });
 
   pi.registerTool({
@@ -460,11 +558,19 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: no verification skill for ${state.scopeDir}. Generate one with the create-verification skill first. Expected ${path.join(state.scopeDir, ".pi", "skills")}/verify-*/SKILL.md.`,
           { taskId: params.taskId, role: params.role },
         );
-      if (params.role === "builder" && planRequired(ctx.cwd) && !planExists(ctx.cwd))
+      if ((params.role === "builder" || params.role === "verifier") && task.size === null)
+        return textResult(
+          `Refused: task "${params.taskId}" has no size verdict. Call planVerdict(taskId, "small" | "architecture", why) first.`,
+          { taskId: params.taskId, role: params.role },
+        );
+      if (params.role === "builder" && task.size === "architecture" && !planExists(ctx.cwd))
         return textResult(
           `Refused: this request is architecture-sized and has no plan yet. Launch the planner first. Expected a plan under ${path.join(ctx.cwd, PLAN_REL)}/.`,
           { taskId: params.taskId, role: params.role },
         );
+      // A handoff the head must issue itself still counts: the head issues it right after.
+      if (!task.dispatched.includes(params.role)) task.dispatched.push(params.role);
+      saveTask(state, params.taskId, task);
       try {
         const agentName = subagentName(ctx.cwd);
         const brief = roleBrief(params.role);
@@ -543,6 +649,7 @@ export default function factory(pi: ExtensionAPI): void {
       task.status = params.status;
       if (params.commit) task.commit = params.commit;
       if (params.status === "abandoned") task.blocker = null;
+      saveTask(state, params.taskId, task);
       const n = appendTaskLog(ctx.cwd, params.taskId, params.status, task.commit);
       if (params.status === "paused")
         return textResult(
@@ -577,10 +684,10 @@ export default function factory(pi: ExtensionAPI): void {
     name: "recordApproval",
     label: "Record approval",
     description:
-      "Record a reviewer or verifier approval for a task on an exact commit. Replaces the prior approval from that role.",
+      "Record a reviewer, verifier, or docs approval for a task on an exact commit. Refused for any role that was never dispatched. Replaces the prior approval from that role.",
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
-      role: Type.Union([Type.Literal("reviewer"), Type.Literal("verifier")], {
+      role: Type.Union([Type.Literal("reviewer"), Type.Literal("verifier"), Type.Literal("docs-updater")], {
         description: "Approving role",
       }),
       commit: Type.String({ minLength: 1, description: "Exact commit approved" }),
@@ -596,8 +703,15 @@ export default function factory(pi: ExtensionAPI): void {
         return textResult(`Refused: "${params.commit}" is not a git commit (7 to 40 hex characters).`, {
           taskId: params.taskId,
         });
+      // Anti-self-review latch: an approval only counts from a role the head actually dispatched.
+      if (!task.dispatched.includes(params.role))
+        return textResult(
+          `Refused: role "${params.role}" was never dispatched for task "${params.taskId}". Dispatch it with launchAgent before approving its work.`,
+          { taskId: params.taskId, role: params.role },
+        );
       task.approvals = task.approvals.filter((a) => a.role !== params.role);
       task.approvals.push({ role: params.role, commit: params.commit, ok: params.ok });
+      saveTask(state, params.taskId, task);
       return textResult(
         `Recorded ${params.role} approval for "${params.taskId}" at ${params.commit}: ok=${params.ok}.`,
         { taskId: params.taskId, role: params.role, commit: params.commit, ok: params.ok },
@@ -616,6 +730,7 @@ export default function factory(pi: ExtensionAPI): void {
       if (!gate.ok) return textResult(gate.reason, { taskId: params.taskId, ok: false });
       const task = state.tasks[params.taskId];
       task.status = "merged";
+      saveTask(state, params.taskId, task);
       appendTaskLog(ctx.cwd, params.taskId, "merged", task.commit);
       return textResult(gate.reason, { taskId: params.taskId, ok: true });
     },
@@ -654,6 +769,7 @@ export default function factory(pi: ExtensionAPI): void {
       }
       if (task && task.status !== "merged") {
         task.status = "abandoned";
+        saveTask(state, params.taskId, task);
         notes.push(`Task "${params.taskId}" abandoned. Incomplete work stays in its branch and worktree.`);
       } else if (task) {
         notes.push(`Task "${params.taskId}" merged. Resources released.`);
@@ -707,6 +823,7 @@ export default function factory(pi: ExtensionAPI): void {
           needed: params.question,
           next: `Unblocks when the human answers (${params.format}).`,
         };
+        saveTask(state, params.taskId, task);
         return textResult(`Human input requested for "${params.taskId}": ${humanPrompt(req)}`, {
           taskId: params.taskId,
           format: params.format,
@@ -721,6 +838,7 @@ export default function factory(pi: ExtensionAPI): void {
       if (!err) {
         delete state.human[params.taskId];
         task.blocker = null;
+        saveTask(state, params.taskId, task);
         return textResult(`Human answered for "${params.taskId}": ${params.answer.trim()}`, {
           taskId: params.taskId,
         });
@@ -733,6 +851,7 @@ export default function factory(pi: ExtensionAPI): void {
           needed: req.question,
           next: `Human answers were malformed ${req.attempts} times. Escalated: decide without them or pause the task.`,
         };
+        saveTask(state, params.taskId, task);
         return textResult(
           `Escalated "${params.taskId}" after ${req.attempts} malformed answers. Last error: ${err} Blocker: stuck on "${req.question}" because "${req.context}". Needed: "${req.question}". Next once it arrives: resume the task.`,
           { taskId: params.taskId, escalated: true },
@@ -759,6 +878,7 @@ export default function factory(pi: ExtensionAPI): void {
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
       task.status = "paused";
       state.parked[params.taskId] = params.summary;
+      saveTask(state, params.taskId, task);
       const n = appendTaskLog(ctx.cwd, params.taskId, "paused", task.commit);
       return textResult(
         `Task "${params.taskId}" parked at event-${n}. Summary: ${params.summary} Resume: setStatus running, then continue at the next step.`,
@@ -842,15 +962,15 @@ export default function factory(pi: ExtensionAPI): void {
         `Prefer a harness the repo already has: Playwright, Cypress, a PTY helper, or curl. Do not add a verification framework.`,
         `Report the skill path and the proof you ran. Builders stay refused until ${skillsDir}/verify-*/SKILL.md exists.`,
       ].join(" ");
+      // No session replacement: the brief rides in the injected section until a verify skill exists.
+      const zeroPath = path.join(scopeDir, TASK_ZERO_REL);
+      fs.mkdirSync(path.dirname(zeroPath), { recursive: true });
+      fs.writeFileSync(zeroPath, `${brief}\n`);
       setMode(true, ctx);
-      if (ctx.hasUI) {
-        await pi.sendUserMessage(brief);
-      } else {
-        emit(
-          ctx,
-          `Task zero pending: send any message and the head generates the verification skill before anything else. Builders stay refused until ${skillsDir}/verify-*/SKILL.md exists.`,
-        );
-      }
+      emit(
+        ctx,
+        `Task zero underway. The head generates the verification skill at ${skillsDir}/verify-*/SKILL.md before anything else.`,
+      );
     },
   });
 }
