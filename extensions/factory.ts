@@ -426,10 +426,10 @@ async function commitOnBase(
   const resolve = explicitBase
     ? `BASE='${safeQuote(explicitBase)}'`
     : [
-        `BASE=$(git -C '${dir}' rev-parse --abbrev-ref origin/HEAD 2>/dev/null)`,
-        `[ -n "$BASE" ] || BASE=$(git -C '${dir}' rev-parse --abbrev-ref origin/main 2>/dev/null)`,
-        `[ -n "$BASE" ] || BASE=$(git -C '${dir}' rev-parse --abbrev-ref origin/master 2>/dev/null)`,
-        `[ -n "$BASE" ] || { git -C '${dir}' rev-parse --verify --quiet main >/dev/null && BASE=main || BASE=master; }`,
+        // --abbrev-ref alone echoes the input name on failure, so every probe verifies first.
+        `BASE=$(git -C '${dir}' symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null)`,
+        `[ -n "$BASE" ] || { git -C '${dir}' rev-parse --verify --quiet refs/heads/main >/dev/null && BASE=main; }`,
+        `[ -n "$BASE" ] || { git -C '${dir}' rev-parse --verify --quiet refs/heads/master >/dev/null && BASE=master; }`,
       ].join("\n");
   const command = [
     resolve,
