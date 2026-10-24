@@ -43,6 +43,9 @@ const MODE_ENTRY = "factory-mode";
 const DEFAULT_SUBAGENT = "delegate";
 const DEACTIVATING = [/^stop factory$/i, /^factory off$/i, /^exit factory$/i, /^factory stop$/i];
 const PLANNING_SHAPES = [/\bmigrat/i, /\brewrit/i, /\brearchitect/i, /\bredesign/i, /\boverhaul/i, /\bport(ing)?\b/i, /\bconvert\b/i, /\bfrom\b.+\bto\b/i, /\breplace\b.+\bwith\b/i, /\bswap\b/i];
+const CORE_ROLES = ["builder", "verifier", "reviewer"];
+const CODE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".py", ".swift", ".go", ".rs", ".rb", ".java", ".kt", ".c", ".cpp", ".cs", ".vue", ".svelte"]);
+const SCAN_SKIP = new Set([".git", ".pi", "node_modules", "dist", "build", "vendor", "Pods"]);
 
 function needsPlanning(request: string): boolean {
   return PLANNING_SHAPES.some((r) => r.test(request));
@@ -94,6 +97,101 @@ function factoryExists(cwd: string): boolean {
   } catch {
     return false;
   }
+}
+
+type RepoFacts = {
+  files: number;
+  languages: { ext: string; files: number }[];
+  docs: boolean;
+  tests: boolean;
+  ui: boolean;
+};
+
+type FlowProposal = {
+  core: string[];
+  optional: { role: string; why: string }[];
+  alternatives: { name: string; roles: string[]; when: string }[];
+};
+
+function inspectRepo(cwd: string): RepoFacts {
+  const counts = new Map<string, number>();
+  let files = 0, docs = false, tests = false, ui = false;
+  const walk = (dir: string, depth: number) => {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        docs ||= entry.name === "docs";
+        tests ||= /^(tests?|__tests__)$/i.test(entry.name);
+        ui ||= entry.name.endsWith(".xcodeproj");
+        if (depth < 1 && !SCAN_SKIP.has(entry.name) && !entry.name.startsWith(".")) walk(path.join(dir, entry.name), depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      files += 1;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (ext) counts.set(ext, (counts.get(ext) ?? 0) + 1);
+      docs ||= /^readme(\.[a-z]+)?$/i.test(entry.name);
+      tests ||= /[a-z]Tests?\.swift$/i.test(entry.name) || /\.(test|spec)\.[a-z]+$/i.test(entry.name) || /^(playwright|cypress|jest)\.config\.[a-z]+$/i.test(entry.name);
+      ui ||= /\.(tsx|jsx|vue|svelte|html|css)$/i.test(entry.name);
+    }
+  };
+  walk(cwd, 0);
+  try {
+    if (/"react-native"\s*:/.test(fs.readFileSync(path.join(cwd, "package.json"), "utf-8"))) ui = true;
+  } catch {
+    // a repo without package.json has no react-native marker
+  }
+  const languages = [...counts.entries()]
+    .filter(([ext]) => CODE_EXTS.has(ext))
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([ext, n]) => ({ ext, files: n }));
+  return { files, languages, docs, tests, ui };
+}
+
+function proposeFlow(facts: RepoFacts): FlowProposal {
+  const core = [...CORE_ROLES];
+  const optional: { role: string; why: string }[] = [];
+  optional.push({
+    role: "planner",
+    why:
+      facts.files >= 200 || facts.languages.length >= 3
+        ? `large repo: ${facts.files} files across ${facts.languages.length} languages`
+        : "architecture-sized work needs a plan before builders run",
+  });
+  if (facts.docs) optional.push({ role: "docs-updater", why: "docs or README exists and will drift" });
+  if (facts.ui) optional.push({ role: "evaluator", why: "UI surface exists, so variants need a judge" });
+  const full = [...core, ...optional.map((o) => o.role)];
+  return {
+    core,
+    optional,
+    alternatives: [
+      { name: "minimal", roles: core, when: "small, low-risk change" },
+      { name: "full", roles: full, when: "consequential change across the detected surfaces" },
+    ],
+  };
+}
+
+function flowText(facts: RepoFacts, flow: FlowProposal): string {
+  const langs = facts.languages.length ? facts.languages.map((l) => `${l.ext} ${l.files}`).join(", ") : "none detected";
+  return [
+    `Repo facts: ${facts.files} files. Languages: ${langs}.`,
+    `Docs: ${facts.docs ? "yes" : "no"}. Tests: ${facts.tests ? "yes" : "no"}. UI: ${facts.ui ? "yes" : "no"}.`,
+    `Core roles: ${flow.core.join(", ")}.`,
+    flow.optional.length ? `Optional roles: ${flow.optional.map((o) => `${o.role} (${o.why})`).join("; ")}.` : "Optional roles: none for this repo.",
+    `Alternatives: ${flow.alternatives.map((a) => `${a.name} = ${a.roles.join(", ")} (${a.when})`).join("; ")}.`,
+  ].join("\n");
+}
+
+function agreedRoles(config: string): string[] {
+  try {
+    const roles = JSON.parse(config)?.flow?.roles;
+    if (Array.isArray(roles) && roles.length && roles.every((r: unknown) => typeof r === "string")) return roles;
+  } catch {
+    // an unreadable config still gets the core roles
+  }
+  return [...CORE_ROLES];
 }
 
 const states = new Map<string, FactoryState>();
@@ -176,12 +274,9 @@ function checkHumanAnswer(req: HumanRequest, answer: string): string | null {
 }
 
 function humanPrompt(req: HumanRequest): string {
-  const hint =
-    req.format === "yes_no"
-      ? "Reply yes or no."
-      : req.format === "choice"
-        ? `Reply with one of: ${req.options.join(" | ")}.`
-        : "Reply in free text.";
+  let hint = "Reply in free text.";
+  if (req.format === "yes_no") hint = "Reply yes or no.";
+  else if (req.format === "choice") hint = `Reply with one of: ${req.options.join(" | ")}.`;
   return `${req.question} [${req.urgency}] ${hint} Context: ${req.context}`;
 }
 
@@ -230,11 +325,15 @@ function headSection(scopeDir: string, config: string, planning: boolean): strin
   return [
     `You are running inside factory mode for ${scopeDir}.`,
     `Factory config: ${config}`,
+    `Agreed roles for this repo: ${agreedRoles(config).join(", ")}. Optional roles are opted in for consequential requests; the human can override per request.`,
     `Mechanics. Use the factory tools. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer or verifier approval on an exact commit. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
     `Code tasks run in isolation. Create a branch per task and a worktree with git worktree add. Open PRs and merge with gh without routine permission prompts.`,
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop abandons the task and runs cleanup: release worktrees and agents, preserve work still needed, surface incomplete work. Never report completion falsely.`,
     `Clarify. If the human is unclear, ask one short question before assuming. Otherwise proceed and let them course-correct.`,
+    hasVerificationSkill(scopeDir)
+      ? `Verification skill present. Run it before any merge verdict.`
+      : `Task zero. No verification skill exists yet. Generate one with the create-verification skill and prove it on one feature before doing anything else.`,
     planning
       ? `Planning required. This request is architecture-sized. Do not dispatch builders and do not substitute your own plan. Launch the planner role first with launchAgent and a bounded brief. The planner interviews the human, then writes a plan under ${PLAN_REL}/. Builders stay refused until that file exists.`
       : `Planning optional. Dispatch directly when the request is small. Route it to the planner with launchAgent when the shape is unclear.`,
@@ -351,7 +450,7 @@ export default function factory(pi: ExtensionAPI): void {
       role: Type.String({ minLength: 1, description: "Agent role to launch" }),
       task: Type.String({ minLength: 1, description: "Work description for the agent" }),
     }),
-    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const state = getState(ctx.cwd);
       const task = getOrCreateTask(state, params.taskId);
       if (task.status === "paused" || task.status === "abandoned")
@@ -432,7 +531,7 @@ export default function factory(pi: ExtensionAPI): void {
       ),
       commit: Type.Optional(Type.String({ minLength: 1, description: "Branch tip commit" })),
     }),
-    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
@@ -468,7 +567,7 @@ export default function factory(pi: ExtensionAPI): void {
     description:
       "Check whether a task may merge. Review approval is the minimum; verified flows need both approvals on the exact commit.",
     parameters: Type.Object({ taskId: Type.String({ minLength: 1, description: "Factory task id" }) }),
-    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const gate = canMerge(params.taskId, getState(ctx.cwd));
       return textResult(gate.reason, { taskId: params.taskId, ok: gate.ok });
     },
@@ -487,7 +586,7 @@ export default function factory(pi: ExtensionAPI): void {
       commit: Type.String({ minLength: 1, description: "Exact commit approved" }),
       ok: Type.Boolean({ description: "Whether the role approves" }),
     }),
-    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
@@ -511,7 +610,7 @@ export default function factory(pi: ExtensionAPI): void {
     label: "Merge task",
     description: "Merge a task through the merge gate. Refuses and changes nothing when the gate fails.",
     parameters: Type.Object({ taskId: Type.String({ minLength: 1, description: "Factory task id" }) }),
-    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const state = getState(ctx.cwd);
       const gate = canMerge(params.taskId, state);
       if (!gate.ok) return textResult(gate.reason, { taskId: params.taskId, ok: false });
@@ -531,7 +630,7 @@ export default function factory(pi: ExtensionAPI): void {
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       worktree: Type.Optional(Type.String({ minLength: 1, description: "Worktree path to remove" })),
     }),
-    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       const notes: string[] = [];
@@ -581,7 +680,7 @@ export default function factory(pi: ExtensionAPI): void {
       options: Type.Optional(Type.Array(Type.String(), { description: "Allowed answers when format is choice" })),
       answer: Type.Optional(Type.String({ description: "Human answer routed back to the task" })),
     }),
-    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
@@ -654,7 +753,7 @@ export default function factory(pi: ExtensionAPI): void {
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       summary: Type.String({ minLength: 1, description: "What is done and what is next" }),
     }),
-    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any) {
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
@@ -701,34 +800,39 @@ export default function factory(pi: ExtensionAPI): void {
         emit(ctx, "Factory already exists here. Edit .pi/factory.json through the head agent.");
         return;
       }
-      let entries: string[] = [];
-      try {
-        entries = fs.readdirSync(ctx.cwd);
-      } catch {
-        entries = [];
-      }
-      const preview = entries.slice(0, 8).join(", ") || "(empty)";
-      const create = ctx.hasUI
-        ? await ctx.ui.confirm("Create factory here?", `Directory: ${ctx.cwd}\nContents: ${preview}`)
-        : true;
-      if (!create) return;
-      let scopeDir = ctx.cwd;
-      const subdirs = entries.filter((e) => {
-        try {
-          return fs.statSync(path.join(ctx.cwd, e)).isDirectory() && !e.startsWith(".");
-        } catch {
-          return false;
+      const facts = inspectRepo(ctx.cwd);
+      const proposal = proposeFlow(facts);
+      emit(ctx, flowText(facts, proposal));
+
+      let roles = [...proposal.core, ...proposal.optional.map((o) => o.role)];
+      if (ctx.hasUI) {
+        const yes = await ctx.ui.confirm(
+          "Use this flow?",
+          `Core: ${proposal.core.join(", ")}\nOptional: ${proposal.optional.map((o) => o.role).join(", ") || "none"}`,
+        );
+        if (!yes) {
+          const picked = await ctx.ui.select(
+            "Which flow instead?",
+            proposal.alternatives.map((a) => `${a.name}: ${a.roles.join(", ")} (${a.when})`),
+          );
+          const name = String(picked ?? "").split(":")[0];
+          roles = [...(proposal.alternatives.find((a) => a.name === name)?.roles ?? proposal.core)];
         }
-      });
-      if (subdirs.length > 1 && ctx.hasUI) {
-        const picked = await ctx.ui.select("Where should agents run?", [".", ...subdirs]);
-        if (picked === undefined) return;
-        scopeDir = picked === "." ? ctx.cwd : path.join(ctx.cwd, picked);
+      } else {
+        emit(ctx, "No UI here, taking the full proposal.");
       }
+
+      const scopeDir = ctx.cwd;
       fs.mkdirSync(path.join(ctx.cwd, ".pi"), { recursive: true });
-      const config = { scopeDir, createdAt: new Date().toISOString(), agents: ["head", "builder", "verifier", "reviewer"] };
+      const optional = roles.filter((role) => !proposal.core.includes(role));
+      const config = {
+        scopeDir,
+        createdAt: new Date().toISOString(),
+        agents: ["head", ...roles],
+        flow: { roles, optional, agreedAt: new Date().toISOString() },
+      };
       fs.writeFileSync(configPath(ctx.cwd), `${JSON.stringify(config, null, 2)}\n`);
-      emit(ctx, `Factory created. Scope: ${scopeDir}. Agents: head, builder, verifier, reviewer.`);
+      emit(ctx, `Factory created. Scope: ${scopeDir}. Flow: ${roles.join(", ")}.`);
       const skillsDir = path.join(scopeDir, ".pi", "skills");
       const brief = [
         `Task zero for the new factory at ${scopeDir}.`,
@@ -739,7 +843,14 @@ export default function factory(pi: ExtensionAPI): void {
         `Report the skill path and the proof you ran. Builders stay refused until ${skillsDir}/verify-*/SKILL.md exists.`,
       ].join(" ");
       setMode(true, ctx);
-      await pi.sendUserMessage(brief);
+      if (ctx.hasUI) {
+        await pi.sendUserMessage(brief);
+      } else {
+        emit(
+          ctx,
+          `Task zero pending: send any message and the head generates the verification skill before anything else. Builders stay refused until ${skillsDir}/verify-*/SKILL.md exists.`,
+        );
+      }
     },
   });
 }

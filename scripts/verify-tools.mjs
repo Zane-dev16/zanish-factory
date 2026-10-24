@@ -49,7 +49,8 @@ function workspace() {
   return dir;
 }
 
-function harness(cwd) {
+function harness(cwd, options = {}) {
+  const ui = { hasUI: false, confirm: true, select: 0, ...options };
   const tools = new Map();
   const commands = new Map();
   const handlers = new Map();
@@ -64,10 +65,20 @@ function harness(cwd) {
   const subagentCalls = [];
   const ctx = {
     cwd,
-    hasUI: false,
+    hasUI: ui.hasUI,
     tools: [{ name: "bash" }],
     sessionManager: { getBranch: () => entries, getEntries: () => entries },
-    ui: { notify: () => {}, confirm: async () => true, select: async (_q, o) => o[0], setStatus: () => {} },
+    ui: {
+      notify: () => {},
+      confirm: async (question, body) =>
+        typeof ui.confirm === "function" ? ui.confirm(question, body) : ui.confirm,
+      select: async (question, choices) => {
+        if (typeof ui.select === "function") return ui.select(question, choices);
+        if (typeof ui.select === "string") return choices.find((c) => c.includes(ui.select)) ?? choices[0];
+        return choices[ui.select] ?? choices[0];
+      },
+      setStatus: () => {},
+    },
     executeTool: async (name, args) => {
       subagentCalls.push({ name, args });
       if (name === "subagent" && args?.task?.includes("MAKE-IT-FAIL")) {
@@ -96,7 +107,7 @@ function harness(cwd) {
     if (!handler) throw new Error(`no handler ${name}`);
     return handler(event, ctx);
   };
-  return { call, run, emit, entries, ctx, subagentCalls };
+  return { call, run, emit, entries, ctx, subagentCalls, ui };
 }
 
 function fakeVerify(dir) {
@@ -105,6 +116,24 @@ function fakeVerify(dir) {
     path.join(dir, ".pi", "skills", "verify-app", "SKILL.md"),
     "---\nname: verify-app\ndescription: fake\n---\n",
   );
+}
+
+function fakeRepo(dir) {
+  fs.writeFileSync(path.join(dir, "README.md"), "# repo\n");
+  fs.writeFileSync(path.join(dir, "app.tsx"), "export default 1;\n");
+  fs.writeFileSync(path.join(dir, "app.test.ts"), "test('x', () => {});\n");
+  fs.writeFileSync(
+    path.join(dir, "package.json"),
+    JSON.stringify({ name: "app", dependencies: { "react-native": "1" } }),
+  );
+}
+
+function readConfig(dir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, ".pi", "factory.json"), "utf8"));
+  } catch (error) {
+    throw new Error(`unreadable factory config: ${error.message}`);
+  }
 }
 
 const cases = [];
@@ -294,6 +323,72 @@ test("launch carries the role brief to a registered agent", async () => {
   record(!failed.includes("no text result"), "a failing child reports its message, not emptiness", failed);
   record(failed.includes("directly with the subagent tool"), "nested failure hands off a direct launch", failed.slice(0, 120));
   record(failed.includes("Assignment: MAKE-IT-FAIL"), "handoff carries the composed role brief", failed.slice(-120));
+});
+
+test("setup without a UI records the full flow", async () => {
+  const dir = workspace();
+  fakeRepo(dir);
+  const { run } = harness(dir);
+  await run("setup-factory");
+
+  const config = readConfig(dir);
+  record(
+    JSON.stringify(config.flow?.roles) === JSON.stringify(["builder", "verifier", "reviewer", "planner", "docs-updater", "evaluator"]),
+    "no-UI setup writes the full proposed flow",
+    JSON.stringify(config.flow?.roles),
+  );
+  record(
+    JSON.stringify(config.flow?.optional) === JSON.stringify(["planner", "docs-updater", "evaluator"]),
+    "the flow records the optional roles it opted into",
+    JSON.stringify(config.flow?.optional),
+  );
+  record(
+    config.scopeDir === dir &&
+      JSON.stringify(config.agents) === JSON.stringify(["head", "builder", "verifier", "reviewer", "planner", "docs-updater", "evaluator"]),
+    "setup keeps scopeDir and agents",
+    JSON.stringify({ scopeDir: config.scopeDir, agents: config.agents }),
+  );
+});
+
+test("declining the full flow records minimal", async () => {
+  const dir = workspace();
+  fakeRepo(dir);
+  const { run } = harness(dir, { hasUI: true, confirm: false, select: "minimal" });
+  await run("setup-factory");
+
+  const config = readConfig(dir);
+  record(
+    JSON.stringify(config.flow?.roles) === JSON.stringify(["builder", "verifier", "reviewer"]),
+    "choosing minimal writes builder, verifier, and reviewer",
+    JSON.stringify(config.flow?.roles),
+  );
+  record(
+    JSON.stringify(config.flow?.optional) === "[]",
+    "minimal opts out of optional roles",
+    JSON.stringify(config.flow?.optional),
+  );
+});
+
+test("the head section names the agreed roles", async () => {
+  const dir = workspace();
+  fakeRepo(dir);
+  const { run, emit } = harness(dir);
+  await run("setup-factory");
+  const config = readConfig(dir);
+
+  const on = { systemPromptOptions: { sections: {} } };
+  await emit("before_agent_start", on);
+  const section = String(on.systemPromptOptions.sections.factory ?? "");
+  record(
+    section.includes(`Agreed roles for this repo: ${config.flow.roles.join(", ")}`),
+    "head section names the roles written to config",
+    section.slice(0, 300),
+  );
+  record(
+    section.includes("override per request"),
+    "head section says the human can override per request",
+    section.slice(0, 300),
+  );
 });
 
 for (const { name, fn } of cases) {

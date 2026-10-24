@@ -54,6 +54,10 @@ has "$ROOT/agents/reviewer.md" 'named shape' && ok "reviewer shape check present
 has "$ROOT/agents/head.md" 'one short question' && ok "head clarify-if-unclear present" || no "head clarify-if-unclear present"
 
 [ -f "$ROOT/agents/planner.md" ] && ok "agents/planner.md exists" || no "agents/planner.md exists"
+[ -f "$ROOT/agents/docs-updater.md" ] && ok "agents/docs-updater.md exists" || no "agents/docs-updater.md exists"
+has "$EXT" 'proposeFlow' && ok "setup proposes a flow" || no "setup proposes a flow"
+has "$EXT" 'inspectRepo' && ok "setup inspects the repo" || no "setup inspects the repo"
+has "$EXT" 'flow: { roles, optional' && ok "agreed flow is recorded" || no "agreed flow is recorded"
 has "$ROOT/agents/head.md" 'planner' && ok "head planner trigger present" || no "head planner trigger present"
 has "$EXT" 'appendTaskLog' && ok "pause/resume task log present" || no "pause/resume task log present"
 has "$EXT" '.pi", "factory", "tasks"' && ok "task log path scoped" || no "task log path scoped"
