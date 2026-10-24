@@ -92,6 +92,28 @@ function configPath(cwd: string): string {
   return path.join(cwd, CONFIG_REL);
 }
 
+// Mode is a property of the directory, not of one session: every print-mode run is a new session,
+// and a factory that silently turns itself off between messages is not a mode at all.
+function persistedMode(cwd: string): boolean | null {
+  try {
+    const mode = JSON.parse(fs.readFileSync(configPath(cwd), "utf-8"))?.mode;
+    return mode === "on" ? true : mode === "off" ? false : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistMode(cwd: string, on: boolean): void {
+  try {
+    const p = configPath(cwd);
+    const config = JSON.parse(fs.readFileSync(p, "utf-8"));
+    config.mode = on ? "on" : "off";
+    fs.writeFileSync(p, `${JSON.stringify(config, null, 2)}\n`);
+  } catch {
+    // no factory here, or an unreadable config: the session entry still carries the mode
+  }
+}
+
 function factoryExists(cwd: string): boolean {
   try {
     return fs.statSync(configPath(cwd)).isFile();
@@ -452,6 +474,7 @@ export default function factory(pi: ExtensionAPI): void {
   const setMode = (on: boolean, ctx: any) => {
     modeOn = on;
     pi.appendEntry(MODE_ENTRY, { mode: on ? "on" : "off" });
+    if (ctx?.cwd) persistMode(ctx.cwd, on);
     syncStatus(ctx);
     ctx?.ui?.notify?.(on ? "Factory mode on. Every message now runs through the head." : "Factory mode off.", "info");
   };
@@ -459,12 +482,15 @@ export default function factory(pi: ExtensionAPI): void {
   const restoreMode = (ctx: any) => {
     const entries = ctx?.sessionManager?.getBranch?.() || ctx?.sessionManager?.getEntries?.() || [];
     modeOn = false;
+    let recorded = false;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i];
       if (entry?.type !== "custom" || entry?.customType !== MODE_ENTRY) continue;
       modeOn = entry?.data?.mode === "on";
+      recorded = true;
       break;
     }
+    if (!recorded && ctx?.cwd) modeOn = persistedMode(ctx.cwd) ?? false;
     syncStatus(ctx);
   };
 
@@ -971,6 +997,19 @@ export default function factory(pi: ExtensionAPI): void {
         ctx,
         `Task zero underway. The head generates the verification skill at ${skillsDir}/verify-*/SKILL.md before anything else.`,
       );
+      // Ask the head to start now without replacing the session, which is what sendUserMessage does.
+      // Print mode cannot resolve the entry this turn ends on, so there the marker below is the path:
+      // the next message carries the brief in the injected section.
+      if (ctx.hasUI) {
+        try {
+          pi.sendMessage(
+            { customType: "factory-task-zero", content: brief, display: true },
+            { triggerTurn: true },
+          );
+        } catch {
+          // a host without custom messages still gets the brief from the injected section
+        }
+      }
     },
   });
 }

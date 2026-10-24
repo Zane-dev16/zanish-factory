@@ -33,8 +33,9 @@ has "$EXT" 'task.dispatched' && ok "dispatch latch present" || no "dispatch latc
 has "$EXT" '"reviewer" | "verifier" | "docs-updater"' && ok "docs-updater joins the approval roles" || no "docs-updater joins the approval roles"
 has "$EXT" '${safeTaskId(taskId)}.json' && ok "task state persists per task as JSON" || no "task state persists per task as JSON"
 has "$EXT" 'task-zero.md' && ok "task zero travels through a file" || no "task zero travels through a file"
+has "$EXT" 'persistedMode' && ok "mode persists per directory, not per session" || no "mode persists per directory, not per session"
 has "$EXT" 'PLANNING_SHAPES' && no "planning shape heuristic removed" || ok "planning shape heuristic removed"
-has "$EXT" 'sendUserMessage' && no "setup never replaces the session" || ok "setup never replaces the session"
+has "$EXT" 'pi.sendUserMessage(' && no "setup never replaces the session" || ok "setup never replaces the session"
 
 for f in skills/reuse-first/SKILL.md skills/create-verification/SKILL.md; do
   [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
