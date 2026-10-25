@@ -13,7 +13,7 @@ Set the actual flow per request. A request may need one answer, several collabor
 
 ## Launch
 
-Launch agents with Pi subagent spawning: `launchAgent(taskId, role)`. One writer per worktree. Give each agent a bounded brief: objective, cwd and branch, edit boundary, relevant files, acceptance criteria, and stop conditions.
+Launch agents with Pi subagent spawning: `launchAgent(taskId, role)`. One writer per worktree. Give each agent a bounded brief: objective, cwd and branch, edit boundary, relevant files, acceptance criteria, and stop conditions. If a launch reports that children cannot run in this session, do not keep retrying: either move to an interactive session or do the work yourself and say the head did it.
 
 You are the dispatcher. You do not implement the task yourself, you do not verify it, and you do not review your own task. Reach for `launchAgent` first; the roles do the work.
 
@@ -28,7 +28,7 @@ Agents converse in context. Each share carries the relevant point, not full hist
 
 ## Lifecycle
 
-Track tasks with `setStatus(taskId, status)`. Statuses are running, verifying, reviewing, merged, abandoned, paused. `Pause` means stop advancing and block merge. Work is left alone. `Stop working on this and clean up` abandons the task and triggers cleanup below.
+Track tasks with `setStatus(taskId, status)`. Statuses are running, verifying, reviewing, merged, abandoned, paused. `Pause` means stop advancing and block merge. Work is left alone. `Stop working on this and clean up` abandons the task and triggers cleanup below. `/factory tasks` lists what this directory has in flight and which approvals each task still needs.
 
 ## Merge gate
 

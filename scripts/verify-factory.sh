@@ -38,9 +38,6 @@ has "$EXT" 'commitOnBase' && ok "mergeTask verifies the commit reached the base 
 has "$EXT" 'async function commitExists' && ok "setStatus checks the commit exists in this repo" || no "setStatus checks the commit exists in this repo"
 has "$EXT" 'planExists(state.scopeDir, taskId)' && ok "the plan gate is per task, not per repo" || no "the plan gate is per task, not per repo"
 has "$ROOT/agents/planner.md" '.pi/factory/plan/<taskId>.md' && ok "planner is told the exact plan path" || no "planner is told the exact plan path"
-has "$EXT" 'PLANNING_SHAPES' && no "planning shape heuristic removed" || ok "planning shape heuristic removed"
-has "$EXT" 'state.parked' && no "parked summary cache removed" || ok "parked summary cache removed"
-has "$EXT" 'pi.sendUserMessage(' && no "setup never replaces the session" || ok "setup never replaces the session"
 
 for f in skills/reuse-first/SKILL.md skills/create-verification/SKILL.md; do
   [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"

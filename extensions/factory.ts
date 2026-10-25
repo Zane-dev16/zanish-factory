@@ -221,6 +221,8 @@ function agreedRoles(config: string): string[] {
 }
 
 const states = new Map<string, FactoryState>();
+// shortcut: this record is per process, so a stale entry costs one honest message rather than a wrong artifact; make it durable only if a host ever reports launch capability directly.
+const childLaunchFails = new Set<string>();
 
 function taskJsonPath(scopeDir: string, taskId: string): string {
   return path.join(scopeDir, TASKS_REL, `${safeTaskId(taskId)}.json`);
@@ -393,6 +395,13 @@ function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: s
   if (task.blocker)
     return { ok: false, reason: `Task "${taskId}" has an unresolved blocker. Resolve it first.` };
   return { ok: true, reason: `Task "${taskId}" meets the merge gate at ${task.commit}.` };
+}
+
+function missingApprovals(task: Task): string {
+  const roles: ApprovalRole[] = ["reviewer", "verifier"];
+  if (task.size === "architecture") roles.push("docs-updater");
+  const missing = roles.filter((role) => !task.approvals.some((a) => a.role === role && a.ok && a.commit === task.commit));
+  return missing.length ? missing.join(", ") : "none";
 }
 
 function takeTaskZero(scopeDir: string): string {
@@ -643,22 +652,29 @@ export default function factory(pi: ExtensionAPI): void {
       // A handoff the head must issue itself still counts: the head issues it right after.
       if (!task.dispatched.includes(params.role)) task.dispatched.push(params.role);
       saveTask(state, params.taskId, task);
+      const agentName = subagentName(ctx.cwd);
+      const brief = roleBrief(params.role);
+      const composed = brief ? `${brief}\n\n---\n\nAssignment: ${params.task}` : params.task;
+      const missing = brief ? "" : ` (no role brief found for ${params.role})`;
+      const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, and this exact task text:\n\n${composed}`;
+      const honest = `Either run this in an interactive session where a child can spawn, or do the work yourself and record that the head did it rather than implying a child ran.`;
+      const details = { taskId: params.taskId, role: params.role, directLaunch: { agent: agentName, task: composed } };
+      // A child already failed in this process for this scope: retrying spends turns on a known wall.
+      if (childLaunchFails.has(state.scopeDir))
+        return textResult(`Children cannot run in this session. ${handoff}\n\n${honest}`, details);
       try {
-        const agentName = subagentName(ctx.cwd);
-        const brief = roleBrief(params.role);
-        const composed = brief ? `${brief}\n\n---\n\nAssignment: ${params.task}` : params.task;
         // Foreground: the head needs the verdict in hand, and background children are a host
         // capability that can be missing. A blocked launch reports the raw result instead of nothing.
         const outcome = await ctx.executeTool("subagent", { agent: agentName, task: composed, async: false });
-        const missing = brief ? "" : ` (no role brief found for ${params.role})`;
         if (outcome?.isError) {
           // pi-subagents registers `subagent` with exposure "model-only" on purpose: a nested call
           // would hide the child's progress and drop its `terminate`. So a tool cannot launch a child
           // here, and the handoff below is the design rather than a workaround. The head issues the
           // exact launch itself.
+          childLaunchFails.add(state.scopeDir);
           return textResult(
-            `Nested launch unavailable (${toolText(outcome) || "no message"}). Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, and this exact task text:\n\n${composed}`,
-            { taskId: params.taskId, role: params.role, directLaunch: { agent: agentName, task: composed } },
+            `Nested launch unavailable (${toolText(outcome) || "no message"}). ${handoff}\n\n${honest}`,
+            details,
           );
         }
         const out = toolText(outcome) || "no text result";
@@ -667,10 +683,8 @@ export default function factory(pi: ExtensionAPI): void {
           role: params.role,
         });
       } catch {
-        return textResult(`Subagent tool unavailable. Create agent "${params.role}" manually: ${params.task}`, {
-          taskId: params.taskId,
-          role: params.role,
-        });
+        childLaunchFails.add(state.scopeDir);
+        return textResult(`Nested launch unavailable. ${handoff}\n\n${honest}`, details);
       }
     },
   });
@@ -957,15 +971,32 @@ export default function factory(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("factory", {
-    description: "Toggle factory mode (on | off | status). Every message then runs through the head.",
+    description: "Toggle factory mode (on | off | status | tasks). Every message then runs through the head.",
     handler: async (args, ctx) => {
       const cmd = args.trim().toLowerCase();
       if (cmd === "status") {
-        emit(ctx, `Factory mode ${modeOn ? "on" : "off"} for ${ctx.cwd}.`);
+        emit(ctx, `Factory mode ${modeOn ? "on" : "off"} for ${ctx.cwd}. Task files: ${path.join(ctx.cwd, TASKS_REL)}.`);
         return;
       }
       if (!factoryExists(ctx.cwd)) {
         emit(ctx, NO_FACTORY);
+        return;
+      }
+      if (cmd === "tasks") {
+        // Read-only: persisted state only, so this never writes, moves a status, or starts a turn.
+        const tasks = loadTasks(ctx.cwd);
+        const ids = Object.keys(tasks);
+        if (!ids.length) {
+          emit(ctx, `No factory tasks yet. Task files live in ${path.join(ctx.cwd, TASKS_REL)}.`);
+          return;
+        }
+        for (const id of ids) {
+          const t = tasks[id];
+          emit(
+            ctx,
+            `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, missing approvals: ${missingApprovals(t)}`,
+          );
+        }
         return;
       }
       if (cmd === "off" || cmd === "stop") {

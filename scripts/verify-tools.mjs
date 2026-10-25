@@ -63,12 +63,15 @@ function harness(cwd, options = {}, m = mod) {
   const commands = new Map();
   const handlers = new Map();
   const entries = [];
+  const piCalls = { sendUserMessage: [], sendMessage: [] };
+  const notices = [];
   m.default({
     registerTool: (def) => tools.set(def.name, def),
     registerCommand: (name, def) => commands.set(name, def),
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
     on: (name, fn) => handlers.set(name, fn),
-    sendUserMessage: async () => {},
+    sendUserMessage: (text, options) => piCalls.sendUserMessage.push({ text, options }),
+    sendMessage: (message, options) => piCalls.sendMessage.push({ message, options }),
   });
   const subagentCalls = [];
   const ctx = {
@@ -77,7 +80,7 @@ function harness(cwd, options = {}, m = mod) {
     tools: [{ name: "bash" }],
     sessionManager: { getBranch: () => entries, getEntries: () => entries },
     ui: {
-      notify: () => {},
+      notify: (text) => notices.push(text),
       confirm: async (question, body) =>
         typeof ui.confirm === "function" ? ui.confirm(question, body) : ui.confirm,
       select: async (question, choices) => {
@@ -128,7 +131,7 @@ function harness(cwd, options = {}, m = mod) {
     if (!handler) throw new Error(`no handler ${name}`);
     return handler(event, ctx);
   };
-  return { call, run, emit, entries, ctx, subagentCalls, ui, tools };
+  return { call, run, emit, entries, ctx, subagentCalls, ui, tools, piCalls, notices };
 }
 
 // Answers like a repo where the fake shas exist: the default bash result parses the command, so
@@ -596,23 +599,26 @@ test("factory mode injects the head section", async () => {
   record(off.systemPromptOptions.sections.factory === undefined, "mode off clears the stale section");
 });
 
-test("mode input no longer guesses the plan obligation", async () => {
+test("no request text creates a plan obligation", async () => {
   const dir = workspace();
+  fakeVerify(dir);
   fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
   const { run, emit, call } = harness(dir);
 
   await run("factory");
-  await emit("input", { source: "user", text: "migrate zot from swift to react native" });
+  await emit("input", { source: "user", text: "migrate the app to react native" });
+  const planDir = path.join(dir, ".pi", "factory", "plan");
   record(
-    !fs.existsSync(path.join(dir, ".pi", "factory", "plan", ".required")),
-    "migration text no longer writes a plan obligation",
+    !fs.existsSync(planDir) || fs.readdirSync(planDir).length === 0,
+    "migration text writes no plan marker file",
+    String(fs.existsSync(planDir)),
   );
 
   const refused = await call("launchAgent", { taskId: "g1", role: "builder", task: "build" });
   record(
-    refused.includes("Refused: no verification skill"),
-    "migration text alone does not unblock a builder",
+    refused === 'Refused: task "g1" has no size verdict. Call planVerdict(taskId, "small" | "architecture", why) first.',
+    "the size verdict, not a plan, is what blocks the builder",
     refused,
   );
 
@@ -664,6 +670,29 @@ test("launch carries the role brief to a registered agent", async () => {
     JSON.stringify(handedOff.dispatched) === JSON.stringify(["builder"]),
     "a handoff launch still records the dispatch",
     JSON.stringify(handedOff.dispatched),
+  );
+});
+
+test("a known launch failure is reported, not retried", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call, subagentCalls } = harness(dir);
+  await call("planVerdict", { taskId: "k1", size: "small", why: "probe" });
+  const first = await call("launchAgent", { taskId: "k1", role: "builder", task: "MAKE-IT-FAIL" });
+  record(first.includes("directly with the subagent tool"), "the first failure still hands off a direct launch", first.slice(0, 120));
+  record(first.includes("rather than implying a child ran"), "the first failure names both honest options", first.slice(-160));
+
+  const attempts = subagentCalls.filter((c) => c.name === "subagent").length;
+  const second = await call("launchAgent", { taskId: "k1", role: "verifier", task: "verify" });
+  record(
+    second.startsWith("Children cannot run in this session."),
+    "a later launch in the same scope skips the doomed attempt",
+    second.slice(0, 80),
+  );
+  record(
+    subagentCalls.filter((c) => c.name === "subagent").length === attempts,
+    "the skipped launch never calls the subagent tool",
+    String(subagentCalls.length),
   );
 });
 
@@ -750,6 +779,24 @@ test("declining the full flow records minimal", async () => {
   );
 });
 
+test("setup messages the session instead of replacing it", async () => {
+  const dir = workspace();
+  fakeRepo(dir);
+  const { run, piCalls } = harness(dir, { hasUI: true, confirm: true });
+  await run("setup-factory");
+
+  record(
+    piCalls.sendUserMessage.length === 0,
+    "setup never calls pi.sendUserMessage",
+    JSON.stringify(piCalls.sendUserMessage),
+  );
+  record(
+    piCalls.sendMessage.length === 1,
+    "setup does call pi.sendMessage once",
+    JSON.stringify(piCalls.sendMessage.length),
+  );
+});
+
 test("the head section names the agreed roles", async () => {
   const dir = workspace();
   fakeRepo(dir);
@@ -791,6 +838,72 @@ test("cleanup and the head section promise nothing they do not do", async () => 
   const section = String(on.systemPromptOptions.sections.factory ?? "");
   record(!section.includes("sendMessage"), "the head section stops promising sendMessage", section.slice(0, 200));
   record(section.includes("converse in context"), "the head brief says agents converse in context", section.slice(0, 200));
+});
+
+test("doneForNow returns the summary it was given", async () => {
+  const dir = workspace();
+  const { call } = harness(dir);
+  await call("launchAgent", { taskId: "d1", role: "head", task: "seed" });
+  const out = await call("doneForNow", { taskId: "d1", summary: "wrote the parser; next is the CLI flag" });
+  record(
+    out ===
+      'Task "d1" parked at event-1. Summary: wrote the parser; next is the CLI flag Resume: setStatus running, then continue at the next step.',
+    "doneForNow echoes the summary it was given",
+    out,
+  );
+});
+
+test("factory tasks lists what each task still needs", async () => {
+  const dir = workspace();
+  fs.mkdirSync(path.join(dir, ".pi", "factory", "tasks"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  const write = (id, task) =>
+    fs.writeFileSync(path.join(dir, ".pi", "factory", "tasks", `${id}.json`), JSON.stringify(task));
+  write("empty1", { status: "running", approvals: [], blocker: null, commit: null, size: null, dispatched: [] });
+  write("arch1", {
+    status: "reviewing",
+    approvals: [
+      { role: "reviewer", commit: "abcdef1234", ok: true },
+      { role: "verifier", commit: "abcdef1234", ok: true },
+    ],
+    blocker: null,
+    commit: "abcdef1234",
+    size: "architecture",
+    dispatched: ["builder", "verifier", "reviewer"],
+  });
+  write("done1", {
+    status: "reviewing",
+    approvals: [
+      { role: "reviewer", commit: "fedcba9876", ok: true },
+      { role: "verifier", commit: "fedcba9876", ok: true },
+    ],
+    blocker: null,
+    commit: "fedcba9876",
+    size: "small",
+    dispatched: ["builder", "verifier", "reviewer"],
+  });
+
+  const emptyPath = path.join(dir, ".pi", "factory", "tasks", "empty1.json");
+  const before = fs.readFileSync(emptyPath, "utf8");
+  const { run, notices } = harness(dir, { hasUI: true });
+  await run("factory", "tasks");
+
+  record(
+    notices.includes("empty1: running, no verdict, no commit, missing approvals: reviewer, verifier"),
+    "a new task lists both missing approvals",
+    JSON.stringify(notices),
+  );
+  record(
+    notices.includes("arch1: reviewing, architecture, abcdef1, missing approvals: docs-updater"),
+    "architecture-sized work also owes the docs approval",
+    JSON.stringify(notices),
+  );
+  record(
+    notices.includes("done1: reviewing, small, fedcba9, missing approvals: none"),
+    "a task whose approvals cover the commit owes none",
+    JSON.stringify(notices),
+  );
+  record(fs.readFileSync(emptyPath, "utf8") === before, "listing tasks writes nothing", "task file changed");
 });
 
 for (const { name, fn } of cases) {
