@@ -50,9 +50,14 @@ const CORE_ROLES = ["builder", "verifier", "reviewer"];
 const CODE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".py", ".swift", ".go", ".rs", ".rb", ".java", ".kt", ".c", ".cpp", ".cs", ".vue", ".svelte"]);
 const SCAN_SKIP = new Set([".git", ".pi", "node_modules", "dist", "build", "vendor", "Pods"]);
 
-function planExists(cwd: string): boolean {
+// One plan file per task: a repo-wide *.md match would let one plan satisfy every task forever.
+function planPath(cwd: string, taskId: string): string {
+  return path.join(cwd, PLAN_REL, `${safeTaskId(taskId)}.md`);
+}
+
+function planExists(cwd: string, taskId: string): boolean {
   try {
-    return fs.readdirSync(path.join(cwd, PLAN_REL)).some((f) => f.endsWith(".md"));
+    return fs.statSync(planPath(cwd, taskId)).isFile();
   } catch {
     return false;
   }
@@ -363,10 +368,10 @@ function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: s
   if (!task.dispatched.includes("builder"))
     return { ok: false, reason: `Task "${taskId}" never dispatched a builder.` };
   if (task.size === "architecture") {
-    if (!planExists(state.scopeDir))
+    if (!planExists(state.scopeDir, taskId))
       return {
         ok: false,
-        reason: `Task "${taskId}" is architecture-sized and has no plan under ${PLAN_REL}/.`,
+        reason: `Task "${taskId}" is architecture-sized and has no plan at ${path.join(PLAN_REL, `${safeTaskId(taskId)}.md`)}.`,
       };
     const docs = task.approvals.find((a) => a.role === "docs-updater" && a.ok);
     if (!docs)
@@ -442,6 +447,19 @@ async function commitOnBase(
   }
 }
 
+// A recorded commit has to be one this repo knows, or every later gate answers about a string.
+async function commitExists(ctx: any, commit: string): Promise<boolean> {
+  const dir = safeQuote(ctx.cwd);
+  const sha = safeQuote(commit);
+  const command = `if git -C '${dir}' rev-parse --verify --quiet '${sha}^{commit}' >/dev/null 2>&1; then echo 'EXISTS:${sha}'; else echo MISSING; fi`;
+  try {
+    const text = toolText(await ctx.executeTool("bash", { command })).trim();
+    return text.split("\n").some((line) => line.startsWith("EXISTS:"));
+  } catch {
+    return false;
+  }
+}
+
 function headSection(scopeDir: string, config: string, taskZero: string): string {
   return [
     roleBrief("head"),
@@ -457,7 +475,7 @@ function headSection(scopeDir: string, config: string, taskZero: string): string
       ? `Verification skill present. Run it before any merge verdict.`
       : `Task zero. No verification skill exists yet. Generate one with the create-verification skill and prove it on one feature before doing anything else.`,
     taskZero,
-    `Planning. Record the verdict with planVerdict(taskId, "small" | "architecture", why) before any build work. An architecture verdict means launch the planner role with launchAgent and a bounded brief, do not dispatch builders, and do not substitute your own plan: the planner interviews the human then writes a plan under ${PLAN_REL}/, and builders stay refused until that file exists. A small verdict dispatches directly.`,
+    `Planning. Record the verdict with planVerdict(taskId, "small" | "architecture", why) before any build work. An architecture verdict means launch the planner role with launchAgent and a bounded brief, do not dispatch builders, and do not substitute your own plan: the planner interviews the human then writes the plan for that one task at ${PLAN_REL}/<taskId>.md, and builders stay refused until that exact file exists. A small verdict dispatches directly.`,
   ]
     .filter((line) => line.trim())
     .join("\n");
@@ -617,9 +635,9 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: task "${params.taskId}" has no size verdict. Call planVerdict(taskId, "small" | "architecture", why) first.`,
           { taskId: params.taskId, role: params.role },
         );
-      if (params.role === "builder" && task.size === "architecture" && !planExists(ctx.cwd))
+      if (params.role === "builder" && task.size === "architecture" && !planExists(ctx.cwd, params.taskId))
         return textResult(
-          `Refused: this request is architecture-sized and has no plan yet. Launch the planner first. Expected a plan under ${path.join(ctx.cwd, PLAN_REL)}/.`,
+          `Refused: this request is architecture-sized and has no plan for "${params.taskId}". Launch the planner first. Expected ${planPath(ctx.cwd, params.taskId)}.`,
           { taskId: params.taskId, role: params.role },
         );
       // A handoff the head must issue itself still counts: the head issues it right after.
@@ -685,6 +703,12 @@ export default function factory(pi: ExtensionAPI): void {
         return textResult(
           `Refused: merged comes from mergeTask, not setStatus. Call mergeTask("${params.taskId}") after the gate passes.`,
           { taskId: params.taskId },
+        );
+      // Refused before any write: a status flip carrying an unknown sha would poison the gate.
+      if (params.commit && !(await commitExists(ctx, params.commit)))
+        return textResult(
+          `Refused: commit "${params.commit}" does not exist in this repository. Task "${params.taskId}" stays at ${task.commit ?? "no commit"}.`,
+          { taskId: params.taskId, commit: task.commit },
         );
       task.status = params.status;
       if (params.commit) task.commit = params.commit;

@@ -90,7 +90,12 @@ function harness(cwd, options = {}, m = mod) {
     executeTool: async (name, args) => {
       subagentCalls.push({ name, args });
       if (name === "bash") {
-        const text = typeof ui.bashResult === "function" ? ui.bashResult(args?.command) : (ui.bashResult ?? "");
+        const text =
+          ui.bashResult === undefined
+            ? defaultBashResult(args?.command)
+            : typeof ui.bashResult === "function"
+              ? ui.bashResult(args?.command)
+              : ui.bashResult;
         return {
           toolCall: { name, arguments: args },
           result: { content: [{ type: "text", text }] },
@@ -124,6 +129,25 @@ function harness(cwd, options = {}, m = mod) {
     return handler(event, ctx);
   };
   return { call, run, emit, entries, ctx, subagentCalls, ui, tools };
+}
+
+// Answers like a repo where the fake shas exist: the default bash result parses the command, so
+// explicit per-test overrides only have to say what is special about that test.
+function defaultBashResult(command) {
+  const text = String(command ?? "");
+  if (text.includes("merge-base --is-ancestor")) return "REACHED:master";
+  const probe = text.match(/rev-parse --verify(?: --quiet)? '([A-Za-z0-9_./-]+)/);
+  if (probe) return `EXISTS:${probe[1]}`;
+  return "";
+}
+
+// A fake repo that knows exactly these commits and answers MISSING for any other.
+function repoWithCommits(...commits) {
+  return (command) => {
+    const probe = String(command ?? "").match(/rev-parse --verify(?: --quiet)? '([A-Za-z0-9_./-]+)/);
+    if (!probe) return defaultBashResult(command);
+    return commits.includes(probe[1]) ? `EXISTS:${probe[1]}` : "MISSING";
+  };
 }
 
 function fakeVerify(dir) {
@@ -223,13 +247,14 @@ test("architecture verdict refuses the builder without a plan", async () => {
 
   const refused = await call("launchAgent", { taskId: "t2", role: "builder", task: "build" });
   record(
-    refused.includes('Refused: this request is architecture-sized and has no plan yet'),
+    refused ===
+      `Refused: this request is architecture-sized and has no plan for "t2". Launch the planner first. Expected ${path.join(dir, ".pi", "factory", "plan", "t2.md")}.`,
     "builder refused on architecture without a plan",
     refused,
   );
 
   fs.mkdirSync(path.join(dir, ".pi", "factory", "plan"), { recursive: true });
-  fs.writeFileSync(path.join(dir, ".pi", "factory", "plan", "migrate.md"), "# plan\n");
+  fs.writeFileSync(path.join(dir, ".pi", "factory", "plan", "t2.md"), "# plan\n");
   const allowed = await call("launchAgent", { taskId: "t2", role: "builder", task: "build" });
   record(allowed.includes('Launched builder via delegate for "t2"'), "builder allowed once a plan exists", allowed);
 
@@ -278,7 +303,7 @@ test("a size verdict cannot shrink once build work starts", async () => {
   const { call } = harness(dir);
   const plan = path.join(dir, ".pi", "factory", "plan");
   fs.mkdirSync(plan, { recursive: true });
-  fs.writeFileSync(path.join(plan, "migrate.md"), "# plan\n");
+  fs.writeFileSync(path.join(plan, "shrink1.md"), "# plan\n");
 
   await call("planVerdict", { taskId: "shrink1", size: "architecture", why: "rewrite" });
   await call("launchAgent", { taskId: "shrink1", role: "builder", task: "build" });
@@ -321,10 +346,10 @@ test("merge needs a size verdict and a dispatched builder", async () => {
 test("architecture merges need a plan and a docs approval", async () => {
   const dir = workspace();
   fakeVerify(dir);
-  const { call } = harness(dir, { bashResult: "REACHED:master" });
+  const { call } = harness(dir);
   const plan = path.join(dir, ".pi", "factory", "plan");
   fs.mkdirSync(plan, { recursive: true });
-  fs.writeFileSync(path.join(plan, "migrate.md"), "# plan\n");
+  fs.writeFileSync(path.join(plan, "arch1.md"), "# plan\n");
 
   await call("planVerdict", { taskId: "arch1", size: "architecture", why: "rewrite" });
   await call("launchAgent", { taskId: "arch1", role: "builder", task: "build" });
@@ -334,15 +359,15 @@ test("architecture merges need a plan and a docs approval", async () => {
   await call("recordApproval", { taskId: "arch1", role: "reviewer", commit: "abcdef1", ok: true });
   await call("recordApproval", { taskId: "arch1", role: "verifier", commit: "abcdef1", ok: true });
 
-  fs.rmSync(path.join(plan, "migrate.md"));
+  fs.rmSync(path.join(plan, "arch1.md"));
   const noPlan = await call("mergeTask", { taskId: "arch1" });
   record(
-    noPlan === 'Task "arch1" is architecture-sized and has no plan under .pi/factory/plan/.',
+    noPlan === 'Task "arch1" is architecture-sized and has no plan at .pi/factory/plan/arch1.md.',
     "architecture merge refused without a plan",
     noPlan,
   );
 
-  fs.writeFileSync(path.join(plan, "migrate.md"), "# plan\n");
+  fs.writeFileSync(path.join(plan, "arch1.md"), "# plan\n");
   const noDocs = await call("mergeTask", { taskId: "arch1" });
   record(
     noDocs === 'Task "arch1" lacks docs-updater approval for the architecture-sized change.',
@@ -358,6 +383,60 @@ test("architecture merges need a plan and a docs approval", async () => {
     "architecture merge passes once every rule is satisfied",
     merged,
   );
+});
+
+test("a plan must be the plan for this task", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  const plan = path.join(dir, ".pi", "factory", "plan");
+  fs.mkdirSync(plan, { recursive: true });
+  fs.writeFileSync(path.join(plan, "other-task.md"), "# someone else's plan\n");
+  await call("planVerdict", { taskId: "p2", size: "architecture", why: "migration" });
+
+  const borrowed = await call("launchAgent", { taskId: "p2", role: "builder", task: "build" });
+  record(
+    borrowed === `Refused: this request is architecture-sized and has no plan for "p2". Launch the planner first. Expected ${path.join(plan, "p2.md")}.`,
+    "another task's plan file does not satisfy this task",
+    borrowed,
+  );
+
+  fs.writeFileSync(path.join(plan, "p2.md"), "# plan\n");
+  const own = await call("launchAgent", { taskId: "p2", role: "builder", task: "build" });
+  record(
+    own === 'Launched builder via delegate for "p2": subagent-stub',
+    "the task's own plan file unblocks the builder",
+    own,
+  );
+});
+
+test("setStatus only records a commit the repo knows", async () => {
+  const dir = workspace();
+  const { call } = harness(dir, { bashResult: repoWithCommits("abcdef1", "fedcba9") });
+  await call("planVerdict", { taskId: "c1", size: "small", why: "typo" });
+  await call("setStatus", { taskId: "c1", status: "reviewing", commit: "abcdef1" });
+
+  const refused = await call("setStatus", { taskId: "c1", status: "verifying", commit: "beef123" });
+  record(
+    refused === 'Refused: commit "beef123" does not exist in this repository. Task "c1" stays at abcdef1.',
+    "setStatus refuses a commit the repo does not know",
+    refused,
+  );
+  const unchanged = readTaskFile(dir, "c1");
+  record(
+    `${unchanged.status}@${unchanged.commit}` === "reviewing@abcdef1",
+    "a refused commit leaves the task's commit and status untouched",
+    `${unchanged.status}@${unchanged.commit}`,
+  );
+
+  const accepted = await call("setStatus", { taskId: "c1", status: "verifying", commit: "fedcba9" });
+  record(
+    accepted === 'Task "c1" is now verifying.',
+    "setStatus accepts a commit the repo knows",
+    accepted,
+  );
+  const moved = readTaskFile(dir, "c1");
+  record(moved.commit === "fedcba9", "the known commit is recorded", moved.commit);
 });
 
 test("task state survives a fresh module load", async () => {
@@ -385,7 +464,7 @@ test("task state survives a fresh module load", async () => {
 test("merge gate needs both approvals on one commit", async () => {
   const dir = workspace();
   fakeVerify(dir);
-  const { call } = harness(dir, { bashResult: "REACHED:master" });
+  const { call } = harness(dir);
   await call("planVerdict", { taskId: "m1", size: "small", why: "two file change" });
   await call("launchAgent", { taskId: "m1", role: "builder", task: "build" });
   await call("launchAgent", { taskId: "m1", role: "verifier", task: "verify" });
@@ -415,7 +494,10 @@ test("merge gate needs both approvals on one commit", async () => {
 test("a merge is refused when the commit never reached the base branch", async () => {
   const dir = workspace();
   fakeVerify(dir);
-  const { call } = harness(dir, { bashResult: "MISSING:master" });
+  const { call } = harness(dir, {
+    bashResult: (command) =>
+      command.includes("merge-base --is-ancestor") ? "MISSING:master" : defaultBashResult(command),
+  });
   await call("planVerdict", { taskId: "base1", size: "small", why: "one file" });
   await call("launchAgent", { taskId: "base1", role: "builder", task: "build" });
   await call("launchAgent", { taskId: "base1", role: "verifier", task: "verify" });

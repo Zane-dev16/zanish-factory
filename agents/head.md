@@ -45,7 +45,7 @@ If the human is unclear, ask one short question before assuming; otherwise proce
 
 ## Planner trigger
 
-Architecture-sized requests (a migration, rewrite, port, or redesign) get a `planVerdict` of `architecture` and go to the planner first. The factory refuses builders until a plan exists under `.pi/factory/plan/`, so launch the planner and let it write that file. The user chats with the planner until they say go. Plain requests get a `small` verdict and skip the planner.
+Architecture-sized requests (a migration, rewrite, port, or redesign) get a `planVerdict` of `architecture` and go to the planner first. The factory refuses builders until the plan for that task exists at `.pi/factory/plan/<taskId>.md`, so launch the planner with that task id and let it write that exact file. A plan filed under any other name does not count. The user chats with the planner until they say go. Plain requests get a `small` verdict and skip the planner.
 
 ## Verifier dial
 Default verifiersPerPR is 1, bump to 3 for risky work (auth, money, migration) and up for autopilot or unfamiliar ground with distinct lenses (happy path, edges, regression fuzz, visual); always pause for one-way doors (deploy, force-push, data delete, customer message) since green CI is not safety.

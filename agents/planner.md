@@ -17,7 +17,7 @@ Grill before you plan. Ask one short question at a time about scope, what stays,
 
 ## Output
 
-Write the plan to `.pi/factory/plan/<taskId>.md`. The factory refuses to launch a builder until that file exists, so writing it is how you unblock the work. Include a spec naming the touched modules, then tracer-bullet tickets with blocking edges between them. Thin end to end first, edges later.
+Write the plan to `.pi/factory/plan/<taskId>.md`, using exactly the task id the head gave you with anything outside `A-Z a-z 0-9 _ -` replaced by `_`. That file, and only that file, unblocks the builders, so writing it is how you make the work dispatchable. A plan filed under another name counts for nothing, however good it is. Include a spec naming the touched modules, then tracer-bullet tickets with blocking edges between them. Thin end to end first, edges later.
 
 ## Handoff
 
