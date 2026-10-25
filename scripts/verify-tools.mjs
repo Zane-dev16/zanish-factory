@@ -102,7 +102,7 @@ function harness(cwd, options = {}, m = mod) {
         return {
           toolCall: { name, arguments: args },
           result: { content: [{ type: "text", text }] },
-          isError: false,
+          isError: ui.bashError === true,
         };
       }
       if (name === "subagent" && args?.task?.includes("MAKE-IT-FAIL")) {
@@ -632,6 +632,25 @@ test("the task listing names the missing check", async () => {
     notices.includes("ls1: reviewing, small, abcdef1, missing: verifier, check"),
     "the listing agrees with the gate about a missing check",
     JSON.stringify(notices),
+  );
+});
+
+test("a host without the bash tool says the check did not run", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: "Tool bash not found", bashError: true });
+  await call("planVerdict", { taskId: "nb1", size: "small", why: "no bash tool" });
+  const out = await call("runCheck", { taskId: "nb1" });
+  record(
+    out === "Check did not run: Tool bash not found. Nothing recorded.",
+    "a missing bash tool is reported as a check that did not run",
+    out,
+  );
+  record(
+    readTaskFile(dir, "nb1").check == null,
+    "nothing is recorded when the check could not run",
+    JSON.stringify(readTaskFile(dir, "nb1").check),
   );
 });
 

@@ -857,7 +857,15 @@ export default function factory(pi: ExtensionAPI): void {
       ].join("\n");
       let text: string;
       try {
-        text = toolText(await ctx.executeTool("bash", { command: script }));
+        const outcome = await ctx.executeTool("bash", { command: script });
+        // A host without the bash tool answers with an error result rather than throwing, so the
+        // check never ran and must not be reported as one that ran and printed nothing.
+        if (outcome?.isError)
+          return textResult(
+            `Check did not run: ${toolText(outcome) || "bash is unavailable in this session"}. Nothing recorded.`,
+            { taskId: params.taskId },
+          );
+        text = toolText(outcome);
       } catch (error: any) {
         return textResult(`Check did not run: ${error?.message ?? "bash failed"}. Nothing recorded.`, {
           taskId: params.taskId,
