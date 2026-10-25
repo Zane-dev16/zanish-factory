@@ -18,6 +18,15 @@ type HumanRequest = {
   attempts: number;
 };
 const MAX_HUMAN_RETRIES = 3;
+type CheckRun = {
+  command: string;
+  cwd: string;
+  commit: string;
+  exitCode: number;
+  ok: boolean;
+  at: string;
+  summary: string;
+};
 type Task = {
   status: TaskStatus;
   approvals: Approval[];
@@ -25,6 +34,7 @@ type Task = {
   commit: string | null;
   size: Size | null;
   dispatched: string[];
+  check: CheckRun | null;
 };
 type FactoryState = { scopeDir: string; tasks: Record<string, Task>; human: Record<string, HumanRequest> };
 
@@ -125,12 +135,22 @@ function factoryExists(cwd: string): boolean {
   }
 }
 
+function checkCommand(scopeDir: string): string | null {
+  try {
+    const command = JSON.parse(fs.readFileSync(configPath(scopeDir), "utf-8"))?.check?.command;
+    return typeof command === "string" && command.trim() ? command.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 type RepoFacts = {
   files: number;
   languages: { ext: string; files: number }[];
   docs: boolean;
   tests: boolean;
   ui: boolean;
+  check: string | null;
 };
 
 type FlowProposal = {
@@ -168,12 +188,24 @@ function inspectRepo(cwd: string): RepoFacts {
   } catch {
     // a repo without package.json has no react-native marker
   }
+  let packageTest = false;
+  try {
+    const script = JSON.parse(fs.readFileSync(path.join(cwd, "package.json"), "utf-8"))?.scripts?.test;
+    packageTest = typeof script === "string" && script.trim() !== "";
+  } catch {
+    // a repo without a readable package.json has no npm test
+  }
+  const check = fs.existsSync(path.join(cwd, "scripts", "prove.sh"))
+    ? "bash scripts/prove.sh"
+    : packageTest
+      ? "npm test"
+      : null;
   const languages = [...counts.entries()]
     .filter(([ext]) => CODE_EXTS.has(ext))
     .sort((a, b) => b[1] - a[1])
     .slice(0, 3)
     .map(([ext, n]) => ({ ext, files: n }));
-  return { files, languages, docs, tests, ui };
+  return { files, languages, docs, tests, ui, check };
 }
 
 function proposeFlow(facts: RepoFacts): FlowProposal {
@@ -280,6 +312,7 @@ function getOrCreateTask(state: FactoryState, taskId: string): Task {
       commit: null,
       size: null,
       dispatched: [],
+      check: null,
     };
     state.tasks[taskId] = task;
   }
@@ -476,7 +509,7 @@ function headSection(scopeDir: string, config: string, taskZero: string): string
     `Factory config: ${config}`,
     `Agreed roles for this repo: ${agreedRoles(config).join(", ")}. Optional roles are opted in for consequential requests; the human can override per request.`,
     `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work: builders and verifiers are refused until that verdict is recorded. Then dispatch each role with launchAgent. A role's approval only counts after you dispatched that role.`,
-    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
+    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. runCheck(taskId, cwd?) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean; pass cwd when the task's work lives in a worktree. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary. When this repo has a check, a verifier approval needs a passing check at that exact commit, run in the tree where that commit is checked out.`,
     `Code tasks open PRs and merge with gh without routine permission prompts.`,
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals, and architecture-sized work also needs a docs-updater approval. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop abandons the task and runs cleanup: release worktrees, preserve work still needed, surface incomplete work. Never report completion falsely.`,
@@ -759,6 +792,98 @@ export default function factory(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    name: "runCheck",
+    label: "Run check",
+    description:
+      "Run the scope's configured check in one bash call and record the commit it measured, the exit code, and whether the tree was clean. A dirty tree cannot prove a commit.",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
+      cwd: Type.Optional(
+        Type.String({ minLength: 1, description: "Directory to run in, e.g. the task worktree. Defaults to the scope dir." }),
+      ),
+    }),
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
+      const state = getState(ctx.cwd);
+      const task = requireTask(state, params.taskId);
+      if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
+      if (task.status === "paused" || task.status === "abandoned")
+        return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
+      const command = checkCommand(state.scopeDir);
+      if (!command)
+        return textResult(
+          `No check configured for ${state.scopeDir}. The verifier gate therefore rests on the dispatch latch alone. Add {"check": {"command": "npm test"}} to ${configPath(state.scopeDir)} to require a passing check at the approved commit.`,
+          { taskId: params.taskId, configured: false },
+        );
+      const cwd = params.cwd ?? state.scopeDir;
+      if (/[\n\r]/.test(cwd)) return textResult(`Refused: invalid cwd "${cwd}".`, { taskId: params.taskId });
+      let isDir = false;
+      try {
+        isDir = fs.statSync(cwd).isDirectory();
+      } catch {
+        // a cwd that does not exist cannot be measured
+      }
+      if (!isDir)
+        return textResult(`Refused: cwd "${cwd}" is not an existing directory.`, { taskId: params.taskId });
+      // One bash call, so the recorded commit cannot drift from the work the check measured.
+      const script = [
+        `cd '${safeQuote(cwd)}' || { echo 'CHECK:no-cwd:-1:dirty'; exit 0; }`,
+        `SHA=$(git rev-parse HEAD 2>/dev/null) || SHA=no-commit`,
+        // Untracked files are not in the commit under test, so an unrelated scratch file must not
+        // make every commit unprovable. Tracked edits are what would falsify the result.
+        `DIRTY=$(git status --porcelain --untracked-files=no -- . ':(exclude).pi' 2>/dev/null | head -1)`,
+        // Not a login shell: a profile that writes to stdout would land in the summary as noise.
+        `OUT=$(timeout 900 bash -c '${safeQuote(command)}' 2>&1); CODE=$?`,
+        `printf 'CHECK:%s:%s:%s\\n' "$SHA" "$CODE" "\${DIRTY:+dirty}"`,
+        `printf '%s\\n' "$OUT" | tail -6`,
+      ].join("\n");
+      let text: string;
+      try {
+        text = toolText(await ctx.executeTool("bash", { command: script }));
+      } catch (error: any) {
+        return textResult(`Check did not run: ${error?.message ?? "bash failed"}. Nothing recorded.`, {
+          taskId: params.taskId,
+        });
+      }
+      const lines = text.split("\n").map((line) => line.trim());
+      let marker = -1;
+      let parsed: RegExpExecArray | null = null;
+      for (let i = 0; i < lines.length; i += 1) {
+        const m = /^CHECK:([^:]*):(-?\d*):(dirty)?$/.exec(lines[i]);
+        if (m) {
+          marker = i;
+          parsed = m;
+          break;
+        }
+      }
+      if (!parsed)
+        return textResult(
+          `Check ran but printed no CHECK line, so nothing was recorded. Last output:\n${text.slice(-300) || "(no output)"}`,
+          { taskId: params.taskId },
+        );
+      const commit = parsed[1] || "no-commit";
+      const parsedCode = Number(parsed[2]);
+      const exitCode = Number.isFinite(parsedCode) ? parsedCode : -1;
+      const dirty = parsed[3] === "dirty";
+      const run: CheckRun = {
+        command,
+        cwd,
+        commit,
+        exitCode,
+        ok: exitCode === 0 && !dirty,
+        at: new Date().toISOString(),
+        summary: lines.slice(marker + 1).join("\n").trim().slice(0, 300),
+      };
+      task.check = run;
+      saveTask(state, params.taskId, task);
+      const short = commit === "no-commit" ? commit : commit.slice(0, 7);
+      return textResult(
+        `Check ${run.ok ? "passed" : "failed"} for "${params.taskId}": "${command}" in ${cwd} on ${short}, exit ${exitCode}, tree ${dirty ? "dirty" : "clean"}.${run.summary ? `\n${run.summary}` : ""}`,
+        { taskId: params.taskId, check: run },
+      );
+    },
+  });
+
+  pi.registerTool({
     name: "recordApproval",
     label: "Record approval",
     description:
@@ -787,11 +912,26 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: role "${params.role}" was never dispatched for task "${params.taskId}". Dispatch it with launchAgent before approving its work.`,
           { taskId: params.taskId, role: params.role },
         );
+      // The merge gate's input is the approval itself: a self-reported verifier green is not proof
+      // when this scope names a check, so require the check to have passed on the approved commit.
+      const configuredCheck = checkCommand(state.scopeDir);
+      if (params.role === "verifier" && params.ok === true && configuredCheck) {
+        const run = task.check;
+        if (!run || run.ok !== true || run.commit !== params.commit)
+          return textResult(
+            `Refused: ${state.scopeDir} configures check "${configuredCheck}" and task "${params.taskId}" has no passing check at ${params.commit}. Run runCheck("${params.taskId}") in the tree where ${params.commit} is checked out (pass cwd for a worktree), then record the approval.`,
+            { taskId: params.taskId, role: params.role, commit: params.commit },
+          );
+      }
       task.approvals = task.approvals.filter((a) => a.role !== params.role);
       task.approvals.push({ role: params.role, commit: params.commit, ok: params.ok });
       saveTask(state, params.taskId, task);
+      const latchNote =
+        params.role === "verifier" && params.ok === true && !configuredCheck
+          ? ` This approval rests on the dispatch latch because no check is configured for this scope.`
+          : "";
       return textResult(
-        `Recorded ${params.role} approval for "${params.taskId}" at ${params.commit}: ok=${params.ok}.`,
+        `Recorded ${params.role} approval for "${params.taskId}" at ${params.commit}: ok=${params.ok}.${latchNote}`,
         { taskId: params.taskId, role: params.role, commit: params.commit, ok: params.ok },
       );
     },
@@ -1050,9 +1190,16 @@ export default function factory(pi: ExtensionAPI): void {
         createdAt: new Date().toISOString(),
         agents: ["head", ...roles],
         flow: { roles, optional, agreedAt: new Date().toISOString() },
+        ...(facts.check ? { check: { command: facts.check } } : {}),
       };
       fs.writeFileSync(configPath(ctx.cwd), `${JSON.stringify(config, null, 2)}\n`);
       emit(ctx, `Factory created. Scope: ${scopeDir}. Flow: ${roles.join(", ")}.`);
+      emit(
+        ctx,
+        facts.check
+          ? `Check recorded: ${facts.check}. A verifier approval now needs a passing runCheck at that exact commit.`
+          : `No check found (no scripts/prove.sh, no package.json test script), so the verifier gate stays on the dispatch latch.`,
+      );
       const skillsDir = path.join(scopeDir, ".pi", "skills");
       const brief = [
         `Task zero for the new factory at ${scopeDir}.`,

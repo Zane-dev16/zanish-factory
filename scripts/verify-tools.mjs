@@ -139,9 +139,27 @@ function harness(cwd, options = {}, m = mod) {
 function defaultBashResult(command) {
   const text = String(command ?? "");
   if (text.includes("merge-base --is-ancestor")) return "REACHED:master";
+  if (text.includes("printf 'CHECK:")) return "CHECK:abcdef1:0:\ndefault check output";
   const probe = text.match(/rev-parse --verify(?: --quiet)? '([A-Za-z0-9_./-]+)/);
   if (probe) return `EXISTS:${probe[1]}`;
   return "";
+}
+
+// Answers the CHECK marker with whatever that test needs, and behaves like a normal repo otherwise.
+function checkStub({ commit = "abcdef1", code = 0, dirty = false, summary = "stub check output" } = {}) {
+  return (command) => {
+    if (String(command ?? "").includes("printf 'CHECK:"))
+      return `CHECK:${commit}:${code}:${dirty ? "dirty" : ""}\n${summary}`;
+    return defaultBashResult(command);
+  };
+}
+
+function withCheck(dir, command = "npm test") {
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, ".pi", "factory.json"),
+    `${JSON.stringify({ scopeDir: dir, check: { command } }, null, 2)}\n`,
+  );
 }
 
 // A fake repo that knows exactly these commits and answers MISSING for any other.
@@ -904,6 +922,142 @@ test("factory tasks lists what each task still needs", async () => {
     JSON.stringify(notices),
   );
   record(fs.readFileSync(emptyPath, "utf8") === before, "listing tasks writes nothing", "task file changed");
+});
+
+test("runCheck says when no check is configured", async () => {
+  const dir = workspace();
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "rc0", size: "small", why: "probe" });
+  const out = await call("runCheck", { taskId: "rc0" });
+  record(
+    out.includes("No check configured") && out.includes("rests on the dispatch latch alone"),
+    "runCheck says the gate rests on the dispatch latch",
+    out,
+  );
+  record(out.includes('{"check": {"command": "npm test"}}'), "runCheck shows the exact JSON to add", out);
+  const saved = readTaskFile(dir, "rc0");
+  record(saved.check === null, "a scope with no check records nothing", JSON.stringify(saved.check));
+});
+
+test("a passing check records the commit it measured", async () => {
+  const dir = workspace();
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: checkStub({ commit: "abcdef1", code: 0 }) });
+  await call("planVerdict", { taskId: "rc1", size: "small", why: "probe" });
+  const out = await call("runCheck", { taskId: "rc1" });
+  const saved = readTaskFile(dir, "rc1");
+  record(
+    saved.check?.ok === true && saved.check?.commit === "abcdef1" && saved.check?.exitCode === 0,
+    "a passing run stores ok, the commit, and the exit code",
+    JSON.stringify(saved.check),
+  );
+  record(
+    out.includes('"npm test"') && out.includes("abcdef1") && out.includes("passed"),
+    "the result names the command, the short commit, and the pass",
+    out,
+  );
+});
+
+test("a failing check stores ok false", async () => {
+  const dir = workspace();
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: checkStub({ code: 3, summary: "boom" }) });
+  await call("planVerdict", { taskId: "rc2", size: "small", why: "probe" });
+  const out = await call("runCheck", { taskId: "rc2" });
+  const saved = readTaskFile(dir, "rc2");
+  record(
+    saved.check?.ok === false && saved.check?.exitCode === 3,
+    "a non-zero exit stores ok false with that exit code",
+    JSON.stringify(saved.check),
+  );
+  record(out.includes("failed") && out.includes("exit 3"), "a failing run is reported as failed", out);
+});
+
+test("a dirty tree cannot prove a commit", async () => {
+  const dir = workspace();
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: checkStub({ code: 0, dirty: true, summary: "green" }) });
+  await call("planVerdict", { taskId: "rc3", size: "small", why: "probe" });
+  const out = await call("runCheck", { taskId: "rc3" });
+  const saved = readTaskFile(dir, "rc3");
+  record(
+    saved.check?.ok === false && saved.check?.exitCode === 0,
+    "an exit 0 run whose marker says dirty stores ok false",
+    JSON.stringify(saved.check),
+  );
+  record(out.includes("tree dirty"), "a dirty run says the tree was dirty", out);
+});
+
+test("verifier approval is refused until a check passes", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: checkStub() });
+  await call("planVerdict", { taskId: "gv1", size: "small", why: "probe" });
+  await call("launchAgent", { taskId: "gv1", role: "verifier", task: "verify" });
+  const refused = await call("recordApproval", { taskId: "gv1", role: "verifier", commit: "abcdef1", ok: true });
+  record(
+    refused.includes("no passing check at abcdef1") && refused.includes('runCheck("gv1")'),
+    "verifier approval refused when a check is configured and nothing ran",
+    refused,
+  );
+  const saved = readTaskFile(dir, "gv1");
+  record(saved.approvals.length === 0, "a refused verifier approval records nothing", JSON.stringify(saved.approvals));
+});
+
+test("a check on another commit does not approve this one", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: checkStub({ commit: "1234567" }) });
+  await call("planVerdict", { taskId: "gv2", size: "small", why: "probe" });
+  await call("launchAgent", { taskId: "gv2", role: "verifier", task: "verify" });
+  await call("runCheck", { taskId: "gv2" });
+  const refused = await call("recordApproval", { taskId: "gv2", role: "verifier", commit: "abcdef1", ok: true });
+  record(refused.includes("no passing check at abcdef1"), "a passing run on another commit is not this commit", refused);
+});
+
+test("a passing check at the commit allows the verifier approval", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: checkStub({ commit: "abcdef1" }) });
+  await call("planVerdict", { taskId: "gv3", size: "small", why: "probe" });
+  await call("launchAgent", { taskId: "gv3", role: "verifier", task: "verify" });
+  await call("runCheck", { taskId: "gv3" });
+  const ok = await call("recordApproval", { taskId: "gv3", role: "verifier", commit: "abcdef1", ok: true });
+  record(
+    ok === 'Recorded verifier approval for "gv3" at abcdef1: ok=true.',
+    "a passing check at the same commit allows the approval",
+    ok,
+  );
+});
+
+test("no configured check leaves the verifier gate on the dispatch latch", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "gv4", size: "small", why: "probe" });
+  await call("launchAgent", { taskId: "gv4", role: "verifier", task: "verify" });
+  const ok = await call("recordApproval", { taskId: "gv4", role: "verifier", commit: "abcdef1", ok: true });
+  record(
+    ok.includes("Recorded verifier approval") && ok.includes("rests on the dispatch latch"),
+    "an unchecked scope allows the approval and says it rests on the dispatch latch",
+    ok,
+  );
+});
+
+test("a docs-updater approval ignores the check gate", async () => {
+  const dir = workspace();
+  withCheck(dir);
+  const { call } = harness(dir);
+  await call("launchAgent", { taskId: "gd1", role: "docs-updater", task: "document" });
+  const docs = await call("recordApproval", { taskId: "gd1", role: "docs-updater", commit: "abcdef1", ok: true });
+  record(
+    docs === 'Recorded docs-updater approval for "gd1" at abcdef1: ok=true.',
+    "a docs-updater approval is unaffected by a configured check that never ran",
+    docs,
+  );
 });
 
 for (const { name, fn } of cases) {
