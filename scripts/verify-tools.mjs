@@ -617,6 +617,17 @@ test("the task listing names the missing check", async () => {
   await call("recordApproval", { taskId: "ls1", role: "reviewer", commit: "abcdef1", ok: true });
 
   await run("factory", "tasks");
+  fs.writeFileSync(
+    path.join(dir, ".pi", "factory", "tasks", "ls0.json"),
+    JSON.stringify({ status: "merged", approvals: [], blocker: null, commit: null, size: null, dispatched: [] }),
+  );
+  const relisted = harness(dir, { bashResult: checkStub(), hasUI: true }, await freshModule());
+  await relisted.run("factory", "tasks");
+  record(
+    relisted.notices.includes("ls0: merged, no verdict, no commit, closed"),
+    "a merged task advertises nothing missing",
+    JSON.stringify(relisted.notices),
+  );
   record(
     notices.includes("ls1: reviewing, small, abcdef1, missing: verifier, check"),
     "the listing agrees with the gate about a missing check",

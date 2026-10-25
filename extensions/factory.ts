@@ -1153,7 +1153,11 @@ export default function factory(pi: ExtensionAPI): void {
           const t = tasks[id];
           emit(
             ctx,
-            `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, missing: ${missingApprovals(t, ctx.cwd).join(", ") || "none"}`,
+            `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, ${
+              t.status === "merged" || t.status === "abandoned"
+                ? "closed"
+                : `missing: ${missingApprovals(t, ctx.cwd).join(", ") || "none"}`
+            }`,
           );
         }
         return;
