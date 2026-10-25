@@ -144,6 +144,15 @@ function checkCommand(scopeDir: string): string | null {
   }
 }
 
+// One rule, three readers: the gate, the approval and the task listing must agree about it.
+// Returns why the check is not satisfied, or null when the scope has no check to satisfy.
+function checkRequirement(task: Task, scopeDir: string, commit: string | null): string | null {
+  if (!checkCommand(scopeDir)) return null;
+  const run = task.check;
+  if (run && run.ok === true && run.commit === commit && commit) return null;
+  return `no passing check at ${commit ?? "no commit"}`;
+}
+
 type RepoFacts = {
   files: number;
   languages: { ext: string; files: number }[];
@@ -425,16 +434,26 @@ function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: s
   if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval.` };
   if (verify.commit !== task.commit)
     return { ok: false, reason: `Verifier approval is stale. New commits invalidate it.` };
+  const gap = checkRequirement(task, state.scopeDir, task.commit);
+  if (gap)
+    return {
+      ok: false,
+      reason: `Task "${taskId}" has ${gap}. Run runCheck("${taskId}") in the tree where ${task.commit} is checked out, then record the verifier approval again.`,
+    };
   if (task.blocker)
     return { ok: false, reason: `Task "${taskId}" has an unresolved blocker. Resolve it first.` };
   return { ok: true, reason: `Task "${taskId}" meets the merge gate at ${task.commit}.` };
 }
 
-function missingApprovals(task: Task): string {
+function missingApprovals(task: Task, scopeDir: string): string[] {
   const roles: ApprovalRole[] = ["reviewer", "verifier"];
   if (task.size === "architecture") roles.push("docs-updater");
-  const missing = roles.filter((role) => !task.approvals.some((a) => a.role === role && a.ok && a.commit === task.commit));
-  return missing.length ? missing.join(", ") : "none";
+  const missing: string[] = roles.filter(
+    (role) => !task.approvals.some((a) => a.role === role && a.ok && a.commit === task.commit),
+  );
+  // The listing has to agree with the gate, or it sends a head at a merge that will be refused.
+  if (checkRequirement(task, scopeDir, task.commit)) missing.push("check");
+  return missing;
 }
 
 function takeTaskZero(scopeDir: string): string {
@@ -915,11 +934,11 @@ export default function factory(pi: ExtensionAPI): void {
       // The merge gate's input is the approval itself: a self-reported verifier green is not proof
       // when this scope names a check, so require the check to have passed on the approved commit.
       const configuredCheck = checkCommand(state.scopeDir);
-      if (params.role === "verifier" && params.ok === true && configuredCheck) {
-        const run = task.check;
-        if (!run || run.ok !== true || run.commit !== params.commit)
+      if (params.role === "verifier" && params.ok === true) {
+        const gap = checkRequirement(task, state.scopeDir, params.commit);
+        if (gap)
           return textResult(
-            `Refused: ${state.scopeDir} configures check "${configuredCheck}" and task "${params.taskId}" has no passing check at ${params.commit}. Run runCheck("${params.taskId}") in the tree where ${params.commit} is checked out (pass cwd for a worktree), then record the approval.`,
+            `Refused: ${state.scopeDir} configures check "${configuredCheck}" and task "${params.taskId}" has ${gap}. Run runCheck("${params.taskId}") in the tree where ${params.commit} is checked out (pass cwd for a worktree), then record the approval.`,
             { taskId: params.taskId, role: params.role, commit: params.commit },
           );
       }
@@ -1134,7 +1153,7 @@ export default function factory(pi: ExtensionAPI): void {
           const t = tasks[id];
           emit(
             ctx,
-            `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, missing approvals: ${missingApprovals(t)}`,
+            `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, missing: ${missingApprovals(t, ctx.cwd).join(", ") || "none"}`,
           );
         }
         return;

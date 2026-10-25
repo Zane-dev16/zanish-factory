@@ -577,6 +577,53 @@ test("a task file written before checks existed loads and is refused, not crashe
   );
 });
 
+test("the merge gate itself re-reads the check, so an old approval cannot bypass it", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  withCheck(dir);
+  const seeded = harness(dir, { bashResult: checkStub() });
+  await seeded.call("planVerdict", { taskId: "bk1", size: "small", why: "predates the check" });
+  await seeded.call("launchAgent", { taskId: "bk1", role: "builder", task: "build" });
+  await seeded.call("launchAgent", { taskId: "bk1", role: "verifier", task: "verify" });
+  await seeded.call("launchAgent", { taskId: "bk1", role: "reviewer", task: "review" });
+  await seeded.call("setStatus", { taskId: "bk1", status: "reviewing", commit: "abcdef1" });
+
+  const task = readTaskFile(dir, "bk1");
+  task.approvals = [
+    { role: "reviewer", commit: "abcdef1", ok: true },
+    { role: "verifier", commit: "abcdef1", ok: true },
+  ];
+  fs.writeFileSync(path.join(dir, ".pi", "factory", "tasks", "bk1.json"), JSON.stringify(task));
+
+  const reloaded = harness(dir, { bashResult: checkStub() }, await freshModule());
+  const listed = await reloaded.call("canMerge", { taskId: "bk1" });
+  record(
+    listed === 'Task "bk1" has no passing check at abcdef1. Run runCheck("bk1") in the tree where abcdef1 is checked out, then record the verifier approval again.',
+    "a task whose approvals predate the check is refused by the gate itself",
+    listed,
+  );
+});
+
+test("the task listing names the missing check", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  withCheck(dir);
+  const { call, run, notices } = harness(dir, { bashResult: checkStub(), hasUI: true });
+  await call("planVerdict", { taskId: "ls1", size: "small", why: "listing" });
+  await call("launchAgent", { taskId: "ls1", role: "builder", task: "build" });
+  await call("launchAgent", { taskId: "ls1", role: "verifier", task: "verify" });
+  await call("launchAgent", { taskId: "ls1", role: "reviewer", task: "review" });
+  await call("setStatus", { taskId: "ls1", status: "reviewing", commit: "abcdef1" });
+  await call("recordApproval", { taskId: "ls1", role: "reviewer", commit: "abcdef1", ok: true });
+
+  await run("factory", "tasks");
+  record(
+    notices.includes("ls1: reviewing, small, abcdef1, missing: verifier, check"),
+    "the listing agrees with the gate about a missing check",
+    JSON.stringify(notices),
+  );
+});
+
 test("merged only comes from mergeTask", async () => {
   const dir = workspace();
   const { call } = harness(dir);
@@ -943,17 +990,17 @@ test("factory tasks lists what each task still needs", async () => {
   await run("factory", "tasks");
 
   record(
-    notices.includes("empty1: running, no verdict, no commit, missing approvals: reviewer, verifier"),
+    notices.includes("empty1: running, no verdict, no commit, missing: reviewer, verifier"),
     "a new task lists both missing approvals",
     JSON.stringify(notices),
   );
   record(
-    notices.includes("arch1: reviewing, architecture, abcdef1, missing approvals: docs-updater"),
+    notices.includes("arch1: reviewing, architecture, abcdef1, missing: docs-updater"),
     "architecture-sized work also owes the docs approval",
     JSON.stringify(notices),
   );
   record(
-    notices.includes("done1: reviewing, small, fedcba9, missing approvals: none"),
+    notices.includes("done1: reviewing, small, fedcba9, missing: none"),
     "a task whose approvals cover the commit owes none",
     JSON.stringify(notices),
   );
