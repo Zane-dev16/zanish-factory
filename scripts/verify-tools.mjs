@@ -541,6 +541,42 @@ test("a merge is refused when the commit never reached the base branch", async (
   );
 });
 
+test("a task file written before checks existed loads and is refused, not crashed", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  fs.mkdirSync(path.join(dir, ".pi", "factory", "tasks"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, ".pi", "factory", "tasks", "legacy.json"),
+    JSON.stringify({
+      status: "reviewing",
+      approvals: [],
+      blocker: null,
+      commit: "abcdef1",
+      size: "small",
+      dispatched: ["builder", "verifier"],
+    }),
+  );
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"check":{"command":"echo ok"}}');
+
+  const { call } = harness(dir, {}, await freshModule());
+  const refused = await call("recordApproval", {
+    taskId: "legacy",
+    role: "verifier",
+    commit: "abcdef1",
+    ok: true,
+  });
+  record(
+    refused.startsWith('Refused: ') && refused.includes('has no passing check at abcdef1'),
+    "a legacy task with no check field is refused for the check, not crashed",
+    refused,
+  );
+  record(
+    JSON.stringify(readTaskFile(dir, "legacy").approvals) === "[]",
+    "the refused legacy approval records nothing",
+    JSON.stringify(readTaskFile(dir, "legacy").approvals),
+  );
+});
+
 test("merged only comes from mergeTask", async () => {
   const dir = workspace();
   const { call } = harness(dir);
