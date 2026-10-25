@@ -36,6 +36,7 @@ has "$EXT" 'task-zero.md' && ok "task zero travels through a file" || no "task z
 has "$EXT" 'persistedMode' && ok "mode persists per directory, not per session" || no "mode persists per directory, not per session"
 has "$EXT" 'commitOnBase' && ok "mergeTask verifies the commit reached the base branch" || no "mergeTask verifies the commit reached the base branch"
 has "$EXT" 'PLANNING_SHAPES' && no "planning shape heuristic removed" || ok "planning shape heuristic removed"
+has "$EXT" 'state.parked' && no "parked summary cache removed" || ok "parked summary cache removed"
 has "$EXT" 'pi.sendUserMessage(' && no "setup never replaces the session" || ok "setup never replaces the session"
 
 for f in skills/reuse-first/SKILL.md skills/create-verification/SKILL.md; do

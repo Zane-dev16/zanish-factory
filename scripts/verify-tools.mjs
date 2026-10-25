@@ -123,7 +123,7 @@ function harness(cwd, options = {}, m = mod) {
     if (!handler) throw new Error(`no handler ${name}`);
     return handler(event, ctx);
   };
-  return { call, run, emit, entries, ctx, subagentCalls, ui };
+  return { call, run, emit, entries, ctx, subagentCalls, ui, tools };
 }
 
 function fakeVerify(dir) {
@@ -688,6 +688,27 @@ test("the head section names the agreed roles", async () => {
     "head section says the human can override per request",
     section.slice(0, 300),
   );
+});
+
+test("cleanup and the head section promise nothing they do not do", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call, run, emit, tools } = harness(dir);
+  record(!tools.has("sendMessage"), "sendMessage is not a registered tool", [...tools.keys()].join(","));
+
+  await call("planVerdict", { taskId: "c1", size: "small", why: "cleanup" });
+  await call("launchAgent", { taskId: "c1", role: "builder", task: "build" });
+  const cleaned = await call("cleanupTask", { taskId: "c1", worktree: "/tmp/wt-c1" });
+  record(!cleaned.includes("Released agent"), "cleanup releases no agent handle", cleaned);
+  record(cleaned.includes('Task "c1" abandoned.'), "cleanup still records the abandonment", cleaned);
+
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  await run("factory");
+  const on = { systemPromptOptions: { sections: {} } };
+  await emit("before_agent_start", on);
+  const section = String(on.systemPromptOptions.sections.factory ?? "");
+  record(!section.includes("sendMessage"), "the head section stops promising sendMessage", section.slice(0, 200));
+  record(section.includes("converse in context"), "the head brief says agents converse in context", section.slice(0, 200));
 });
 
 for (const { name, fn } of cases) {

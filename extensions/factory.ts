@@ -23,12 +23,10 @@ type Task = {
   approvals: Approval[];
   blocker: Blocker;
   commit: string | null;
-  needsVerification: boolean;
   size: Size | null;
   dispatched: string[];
 };
-type Agent = { role: string; taskId: string | null };
-type FactoryState = { scopeDir: string; tasks: Record<string, Task>; agents: Record<string, Agent>; human: Record<string, HumanRequest>; parked: Record<string, string> };
+type FactoryState = { scopeDir: string; tasks: Record<string, Task>; human: Record<string, HumanRequest> };
 
 function safeQuote(s: string): string {
   return s.replace(/'/g, `'\\''`);
@@ -259,7 +257,7 @@ function saveTask(state: FactoryState, taskId: string, task: Task): void {
 function getState(scopeDir: string): FactoryState {
   let state = states.get(scopeDir);
   if (!state) {
-    state = { scopeDir, tasks: loadTasks(scopeDir), agents: {}, human: {}, parked: {} };
+    state = { scopeDir, tasks: loadTasks(scopeDir), human: {} };
     states.set(scopeDir, state);
   }
   return state;
@@ -273,7 +271,6 @@ function getOrCreateTask(state: FactoryState, taskId: string): Task {
       approvals: [],
       blocker: null,
       commit: null,
-      needsVerification: true,
       size: null,
       dispatched: [],
     };
@@ -384,12 +381,10 @@ function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: s
   if (!review) return { ok: false, reason: `Task "${taskId}" lacks reviewer approval.` };
   if (review.commit !== task.commit)
     return { ok: false, reason: `Reviewer approval is stale. New commits invalidate it.` };
-  if (task.needsVerification) {
-    const verify = task.approvals.find((a) => a.role === "verifier" && a.ok);
-    if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval.` };
-    if (verify.commit !== task.commit)
-      return { ok: false, reason: `Verifier approval is stale. New commits invalidate it.` };
-  }
+  const verify = task.approvals.find((a) => a.role === "verifier" && a.ok);
+  if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval.` };
+  if (verify.commit !== task.commit)
+    return { ok: false, reason: `Verifier approval is stale. New commits invalidate it.` };
   if (task.blocker)
     return { ok: false, reason: `Task "${taskId}" has an unresolved blocker. Resolve it first.` };
   return { ok: true, reason: `Task "${taskId}" meets the merge gate at ${task.commit}.` };
@@ -454,10 +449,10 @@ function headSection(scopeDir: string, config: string, taskZero: string): string
     `Factory config: ${config}`,
     `Agreed roles for this repo: ${agreedRoles(config).join(", ")}. Optional roles are opted in for consequential requests; the human can override per request.`,
     `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work: builders and verifiers are refused until that verdict is recorded. Then dispatch each role with launchAgent. A role's approval only counts after you dispatched that role.`,
-    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. sendMessage(from, to, body) passes the relevant point between agents, not full histories. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
+    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary.`,
     `Code tasks open PRs and merge with gh without routine permission prompts.`,
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals, and architecture-sized work also needs a docs-updater approval. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
-    `Pause sets status paused and blocks merge, leaving work alone. Stop abandons the task and runs cleanup: release worktrees and agents, preserve work still needed, surface incomplete work. Never report completion falsely.`,
+    `Pause sets status paused and blocks merge, leaving work alone. Stop abandons the task and runs cleanup: release worktrees, preserve work still needed, surface incomplete work. Never report completion falsely.`,
     hasVerificationSkill(scopeDir)
       ? `Verification skill present. Run it before any merge verdict.`
       : `Task zero. No verification skill exists yet. Generate one with the create-verification skill and prove it on one feature before doing anything else.`,
@@ -637,7 +632,6 @@ export default function factory(pi: ExtensionAPI): void {
         // Foreground: the head needs the verdict in hand, and background children are a host
         // capability that can be missing. A blocked launch reports the raw result instead of nothing.
         const outcome = await ctx.executeTool("subagent", { agent: agentName, task: composed, async: false });
-        state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
         const missing = brief ? "" : ` (no role brief found for ${params.role})`;
         if (outcome?.isError) {
           // pi-subagents registers `subagent` with exposure "model-only" on purpose: a nested call
@@ -655,26 +649,11 @@ export default function factory(pi: ExtensionAPI): void {
           role: params.role,
         });
       } catch {
-        state.agents[`${params.taskId}:${params.role}`] = { role: params.role, taskId: params.taskId };
         return textResult(`Subagent tool unavailable. Create agent "${params.role}" manually: ${params.task}`, {
           taskId: params.taskId,
           role: params.role,
         });
       }
-    },
-  });
-
-  pi.registerTool({
-    name: "sendMessage",
-    label: "Send message",
-    description: "Pass a message between factory agents. Carry the relevant point, not full histories.",
-    parameters: Type.Object({
-      from: Type.String({ minLength: 1, description: "Sending agent" }),
-      to: Type.String({ minLength: 1, description: "Receiving agent" }),
-      body: Type.String({ minLength: 1, description: "The relevant point to convey" }),
-    }),
-    async execute(_id: string, params: any) {
-      return textResult(`Message from ${params.from} to ${params.to}: ${params.body}`);
     },
   });
 
@@ -834,12 +813,6 @@ export default function factory(pi: ExtensionAPI): void {
           notes.push(`Remove worktree manually: git worktree remove --force '${safeQuote(params.worktree)}'`);
         }
       }
-      for (const [key, agent] of Object.entries(state.agents)) {
-        if (key.startsWith(`${params.taskId}:`)) {
-          delete state.agents[key];
-          notes.push(`Released agent ${agent.role}.`);
-        }
-      }
       if (task && task.status !== "merged") {
         task.status = "abandoned";
         saveTask(state, params.taskId, task);
@@ -847,7 +820,7 @@ export default function factory(pi: ExtensionAPI): void {
       } else if (task) {
         notes.push(`Task "${params.taskId}" merged. Resources released.`);
       } else {
-        notes.push(`Unknown task "${params.taskId}". Released matching agents only.`);
+        notes.push(`Unknown task "${params.taskId}".`);
       }
       return textResult(notes.join(" "), { taskId: params.taskId });
     },
@@ -950,7 +923,6 @@ export default function factory(pi: ExtensionAPI): void {
       const task = requireTask(state, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
       task.status = "paused";
-      state.parked[params.taskId] = params.summary;
       saveTask(state, params.taskId, task);
       const n = appendTaskLog(ctx.cwd, params.taskId, "paused", task.commit);
       return textResult(
