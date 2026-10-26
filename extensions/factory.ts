@@ -801,12 +801,12 @@ export default function factory(pi: ExtensionAPI): void {
       const dir = safeQuote(state.scopeDir);
       const wt = safeQuote(lane);
       const br = safeQuote(branch);
-      // Same default-branch probes as the merge gate: origin HEAD, then main, then master.
       const resolve = baseResolveScript(dir, params.base);
+      // No list pre-check: a stale registration must surface as a real add failure,
+      // not as a false "already has a lane" for a directory that is gone.
       const script = [
         resolve,
         `[ -n "$BASE" ] || { echo 'WT:no-base'; exit 0; }`,
-        `if git -C '${dir}' worktree list --porcelain 2>/dev/null | grep -qF "worktree ${wt}"; then echo "WT:exists:$BASE"; exit 0; fi`,
         `OUT=$(git -C '${dir}' worktree add '${wt}' -B '${br}' "$BASE" 2>&1); CODE=$?`,
         `printf 'WT:%s:%s\\n' "$CODE" "$BASE"`,
         `printf '%s\\n' "$OUT" | tail -3`,
