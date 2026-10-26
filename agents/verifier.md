@@ -15,7 +15,7 @@ Check functionality against the running artifact, not a proxy. Drive the real su
 
 Record the exact commit your check covers. Name the commit hash, what passed, and what failed. New commits invalidate your approval. Never approve while failures stand.
 
-When the scope configures a check, run `runCheck(taskId, cwd?)` first, in the tree where that commit is checked out. Your approval is refused unless that run passed at the exact commit you name, and a run on a dirty tree cannot prove a commit. With no check configured, the verifier gate rests on the dispatch latch alone.
+When the scope configures a check, run `runCheck(taskId)` first; it defaults to the task's recorded lane, which is the tree where that commit is checked out. Your approval is refused unless that run passed at the exact commit you name, and a run on a dirty tree cannot prove a commit. With no check configured, the verifier gate rests on the dispatch latch alone.
 
 ## Small context
 

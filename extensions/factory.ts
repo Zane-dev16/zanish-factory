@@ -35,6 +35,7 @@ type Task = {
   size: Size | null;
   dispatched: string[];
   check: CheckRun | null;
+  worktreePath: string | null;
 };
 type FactoryState = { scopeDir: string; tasks: Record<string, Task>; human: Record<string, HumanRequest> };
 
@@ -322,6 +323,7 @@ function getOrCreateTask(state: FactoryState, taskId: string): Task {
       size: null,
       dispatched: [],
       check: null,
+      worktreePath: null,
     };
     state.tasks[taskId] = task;
   }
@@ -335,6 +337,16 @@ function requireTask(state: FactoryState, taskId: string): Task | null {
 // Pause/resume log. LogLine: "- <time> | <event> | <commit>". Git branch and worktree stay the source of truth. The log is only a bookmark.
 function safeTaskId(taskId: string): string {
   return taskId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80) || "task";
+}
+
+// One lane per task, owned by the factory: the path and branch derive from the task id alone,
+// so the head never invents a location and two tasks can never share a tree.
+function worktreePathFor(scopeDir: string, taskId: string): string {
+  return path.join(scopeDir, ".pi", "factory", "worktrees", safeTaskId(taskId));
+}
+
+function worktreeBranchFor(taskId: string): string {
+  return `factory/${safeTaskId(taskId)}`;
 }
 
 function taskLogPath(cwd: string, taskId: string): string {
@@ -438,7 +450,7 @@ function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: s
   if (gap)
     return {
       ok: false,
-      reason: `Task "${taskId}" has ${gap}. Run runCheck("${taskId}") in the tree where ${task.commit} is checked out, then record the verifier approval again.`,
+      reason: `Task "${taskId}" has ${gap}. Run runCheck("${taskId}") for the recorded lane, then record the verifier approval again.`,
     };
   if (task.blocker)
     return { ok: false, reason: `Task "${taskId}" has an unresolved blocker. Resolve it first.` };
@@ -528,7 +540,7 @@ function headSection(scopeDir: string, config: string, taskZero: string): string
     `Factory config: ${config}`,
     `Agreed roles for this repo: ${agreedRoles(config).join(", ")}. Optional roles are opted in for consequential requests; the human can override per request.`,
     `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work: builders and verifiers are refused until that verdict is recorded. Then dispatch each role with launchAgent. A role's approval only counts after you dispatched that role.`,
-    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. runCheck(taskId, cwd?) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean; pass cwd when the task's work lives in a worktree. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) releases resources. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary. When this repo has a check, a verifier approval needs a passing check at that exact commit, run in the tree where that commit is checked out.`,
+    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): launchAgent briefs carry that path and runCheck defaults to it, so never run git worktree add yourself and rarely pass cwd. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary. When this repo has a check, a verifier approval needs a passing check at that exact commit, run in the task's recorded lane (runCheck's default).`,
     `Code tasks open PRs and merge with gh without routine permission prompts.`,
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals, and architecture-sized work also needs a docs-updater approval. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop abandons the task and runs cleanup: release worktrees, preserve work still needed, surface incomplete work. Never report completion falsely.`,
@@ -706,7 +718,11 @@ export default function factory(pi: ExtensionAPI): void {
       saveTask(state, params.taskId, task);
       const agentName = subagentName(ctx.cwd);
       const brief = roleBrief(params.role);
-      const composed = brief ? `${brief}\n\n---\n\nAssignment: ${params.task}` : params.task;
+      // The lane travels with the brief, so a role never invents its own worktree.
+      const lane = task.worktreePath
+        ? `Task lane: do all file work inside ${task.worktreePath} (branch ${worktreeBranchFor(params.taskId)}). Do not create your own worktree.\n\n`
+        : "";
+      const composed = brief ? `${lane}${brief}\n\n---\n\nAssignment: ${params.task}` : `${lane}${params.task}`;
       const missing = brief ? "" : ` (no role brief found for ${params.role})`;
       const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, and this exact task text:\n\n${composed}`;
       const honest = `Either run this in an interactive session where a child can spawn, or do the work yourself and record that the head did it rather than implying a child ran.`;
@@ -738,6 +754,104 @@ export default function factory(pi: ExtensionAPI): void {
         childLaunchFails.add(state.scopeDir);
         return textResult(`Nested launch unavailable. ${handoff}\n\n${honest}`, details);
       }
+    },
+  });
+
+  pi.registerTool({
+    name: "ensureWorktree",
+    label: "Ensure task worktree",
+    description:
+      "Open the factory-owned lane for a task at .pi/factory/worktrees/<taskId> from the base branch and record it on the task. One lane per task; idempotent. Call before dispatching builders.",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
+      base: Type.Optional(
+        Type.String({ minLength: 1, description: "Base ref to open the lane from. Defaults to the repo default branch." }),
+      ),
+    }),
+    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
+      const state = getState(ctx.cwd);
+      const task = getOrCreateTask(state, params.taskId);
+      if (task.status === "paused" || task.status === "abandoned")
+        return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
+      if (params.base && /[\n\r]/.test(params.base))
+        return textResult(`Refused: invalid base "${params.base}".`, { taskId: params.taskId });
+      const lane = worktreePathFor(state.scopeDir, params.taskId);
+      const branch = worktreeBranchFor(params.taskId);
+      try {
+        if (fs.statSync(lane).isDirectory()) {
+          task.worktreePath = lane;
+          saveTask(state, params.taskId, task);
+          return textResult(`Task "${params.taskId}" already has a lane at ${lane}.`, {
+            taskId: params.taskId,
+            worktree: lane,
+          });
+        }
+      } catch {
+        // no lane directory yet: create it below
+      }
+      if (!ctx.tools.map((t) => t.name).includes("bash"))
+        return textResult(
+          `No bash tool in this session. Open the lane manually: git worktree add '${safeQuote(lane)}' -B '${safeQuote(branch)}' <base>. Nothing recorded.`,
+          { taskId: params.taskId },
+        );
+      const dir = safeQuote(state.scopeDir);
+      const wt = safeQuote(lane);
+      const br = safeQuote(branch);
+      // Same default-branch probes as the merge gate: origin HEAD, then main, then master.
+      const resolve = params.base
+        ? `BASE='${safeQuote(params.base)}'`
+        : [
+            `BASE=$(git -C '${dir}' symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null)`,
+            `[ -n "$BASE" ] || { git -C '${dir}' rev-parse --verify --quiet refs/heads/main >/dev/null && BASE=main; }`,
+            `[ -n "$BASE" ] || { git -C '${dir}' rev-parse --verify --quiet refs/heads/master >/dev/null && BASE=master; }`,
+          ].join("\n");
+      const script = [
+        resolve,
+        `[ -n "$BASE" ] || { echo 'WT:no-base'; exit 0; }`,
+        `if git -C '${dir}' worktree list --porcelain 2>/dev/null | grep -qF "worktree ${wt}"; then echo "WT:exists:$BASE"; exit 0; fi`,
+        `OUT=$(git -C '${dir}' worktree add '${wt}' -B '${br}' "$BASE" 2>&1); CODE=$?`,
+        `printf 'WT:%s:%s\\n' "$CODE" "$BASE"`,
+        `printf '%s\\n' "$OUT" | tail -3`,
+      ].join("\n");
+      let text: string;
+      try {
+        const outcome = await ctx.executeTool("bash", { command: script });
+        // A host without the bash tool answers with an error result rather than throwing, so the
+        // lane was never opened and must not be reported as one that was.
+        if (outcome?.isError)
+          return textResult(
+            `Lane not created: ${toolText(outcome) || "bash is unavailable in this session"}. Nothing recorded.`,
+            { taskId: params.taskId },
+          );
+        text = toolText(outcome);
+      } catch (error: any) {
+        return textResult(`Lane not created: ${error?.message ?? "bash failed"}. Nothing recorded.`, {
+          taskId: params.taskId,
+        });
+      }
+      const line = text
+        .split("\n")
+        .map((l) => l.trim())
+        .find((l) => l.startsWith("WT:"));
+      const m = line ? /^WT:(exists|\d+):(.*)$/.exec(line) : null;
+      if (!m)
+        return textResult(`Lane not created: no WT line. Last output:\n${text.slice(-300) || "(no output)"}`, {
+          taskId: params.taskId,
+        });
+      if (m[1] !== "exists" && m[1] !== "0")
+        return textResult(
+          `Lane not created at ${lane} from ${m[2] || "no base"}: exit ${m[1]}.\n${text.split("\n").slice(-3).join("\n").trim()}`,
+          { taskId: params.taskId },
+        );
+      task.worktreePath = lane;
+      saveTask(state, params.taskId, task);
+      const n = appendTaskLog(ctx.cwd, params.taskId, task.status, task.commit, `lane=${lane} from ${m[2]}`);
+      return textResult(
+        m[1] === "exists"
+          ? `Task "${params.taskId}" already has a lane at ${lane} (from ${m[2]}, event-${n}).`
+          : `Lane created for "${params.taskId}" at ${lane} from ${m[2]} on branch ${branch} (event-${n}). Work there; runCheck defaults to it.`,
+        { taskId: params.taskId, worktree: lane },
+      );
     },
   });
 
@@ -833,7 +947,7 @@ export default function factory(pi: ExtensionAPI): void {
           `No check configured for ${state.scopeDir}. The verifier gate therefore rests on the dispatch latch alone. Add {"check": {"command": "npm test"}} to ${configPath(state.scopeDir)} to require a passing check at the approved commit.`,
           { taskId: params.taskId, configured: false },
         );
-      const cwd = params.cwd ?? state.scopeDir;
+      const cwd = params.cwd ?? task.worktreePath ?? state.scopeDir;
       if (/[\n\r]/.test(cwd)) return textResult(`Refused: invalid cwd "${cwd}".`, { taskId: params.taskId });
       let isDir = false;
       try {
@@ -841,6 +955,11 @@ export default function factory(pi: ExtensionAPI): void {
       } catch {
         // a cwd that does not exist cannot be measured
       }
+      if (!isDir && task.worktreePath && cwd === task.worktreePath)
+        return textResult(
+          `Refused: the recorded lane for "${params.taskId}" is gone at ${cwd}. Re-create it with ensureWorktree("${params.taskId}"), then run the check again.`,
+          { taskId: params.taskId },
+        );
       if (!isDir)
         return textResult(`Refused: cwd "${cwd}" is not an existing directory.`, { taskId: params.taskId });
       // One bash call, so the recorded commit cannot drift from the work the check measured.
@@ -946,7 +1065,7 @@ export default function factory(pi: ExtensionAPI): void {
         const gap = checkRequirement(task, state.scopeDir, params.commit);
         if (gap)
           return textResult(
-            `Refused: ${state.scopeDir} configures check "${configuredCheck}" and task "${params.taskId}" has ${gap}. Run runCheck("${params.taskId}") in the tree where ${params.commit} is checked out (pass cwd for a worktree), then record the approval.`,
+            `Refused: ${state.scopeDir} configures check "${configuredCheck}" and task "${params.taskId}" has ${gap}. Run runCheck("${params.taskId}") in the tree where ${params.commit} is checked out (runCheck defaults to the recorded lane), then record the approval.`,
             { taskId: params.taskId, role: params.role, commit: params.commit },
           );
       }
@@ -1006,17 +1125,20 @@ export default function factory(pi: ExtensionAPI): void {
       const state = getState(ctx.cwd);
       const task = requireTask(state, params.taskId);
       const notes: string[] = [];
-      if (params.worktree) {
-        if (!isWorktreePathSafe(params.worktree, ctx.cwd))
-          return textResult(`Refused: invalid worktree path "${params.worktree}".`, { taskId: params.taskId });
+      const target = params.worktree ?? task?.worktreePath ?? null;
+      if (target) {
+        if (!isWorktreePathSafe(target, ctx.cwd))
+          return textResult(`Refused: invalid worktree path "${target}".`, { taskId: params.taskId });
         if (ctx.tools.map((t) => t.name).includes("bash")) {
           const outcome = await ctx.executeTool("bash", {
-            command: `git worktree remove --force '${safeQuote(params.worktree)}' || git worktree prune`,
+            command: `git worktree remove --force '${safeQuote(target)}' || git worktree prune`,
           });
           notes.push(toolText(outcome) || "worktree removal attempted");
         } else {
-          notes.push(`Remove worktree manually: git worktree remove --force '${safeQuote(params.worktree)}'`);
+          notes.push(`Remove worktree manually: git worktree remove --force '${safeQuote(target)}'`);
         }
+      } else if (task) {
+        notes.push(`No lane recorded for "${params.taskId}"; nothing to remove.`);
       }
       if (task && task.status !== "merged") {
         task.status = "abandoned";
@@ -1159,13 +1281,24 @@ export default function factory(pi: ExtensionAPI): void {
         }
         for (const id of ids) {
           const t = tasks[id];
+          // Lane activity is listed, so a leaked worktree cannot hide behind a task line.
+          let lane = "";
+          if (t.worktreePath) {
+            let present = false;
+            try {
+              present = fs.statSync(t.worktreePath).isDirectory();
+            } catch {
+              present = false;
+            }
+            lane = present ? `, lane present at ${t.worktreePath}` : `, lane missing at ${t.worktreePath}`;
+          }
           emit(
             ctx,
             `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, ${
               t.status === "merged" || t.status === "abandoned"
                 ? "closed"
                 : `missing: ${missingApprovals(t, ctx.cwd).join(", ") || "none"}`
-            }`,
+            }${lane}`,
           );
         }
         return;

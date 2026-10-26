@@ -598,7 +598,7 @@ test("the merge gate itself re-reads the check, so an old approval cannot bypass
   const reloaded = harness(dir, { bashResult: checkStub() }, await freshModule());
   const listed = await reloaded.call("canMerge", { taskId: "bk1" });
   record(
-    listed === 'Task "bk1" has no passing check at abcdef1. Run runCheck("bk1") in the tree where abcdef1 is checked out, then record the verifier approval again.',
+    listed === 'Task "bk1" has no passing check at abcdef1. Run runCheck("bk1") for the recorded lane, then record the verifier approval again.',
     "a task whose approvals predate the check is refused by the gate itself",
     listed,
   );
@@ -1172,6 +1172,196 @@ test("a docs-updater approval ignores the check gate", async () => {
     docs,
   );
 });
+
+test("ensureWorktree opens a lane and records it", async () => {
+  const dir = workspace();
+  const lanes = new Set();
+  const { call, subagentCalls } = harness(dir, { bashResult: laneStub(lanes) });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "wt1");
+
+  const out = await call("ensureWorktree", { taskId: "wt1" });
+  record(
+    out === `Lane created for "wt1" at ${lane} from master on branch factory/wt1 (event-1). Work there; runCheck defaults to it.`,
+    "ensureWorktree opens the lane from the base branch",
+    out,
+  );
+  record(
+    readTaskFile(dir, "wt1").worktreePath === lane,
+    "the lane path is recorded on the task",
+    String(readTaskFile(dir, "wt1").worktreePath),
+  );
+  record(lanes.has(lane), "the lane is registered with git", [...lanes].join(",") || "(no lanes)");
+
+  const before = lanes.size;
+  const again = await call("ensureWorktree", { taskId: "wt1" });
+  record(
+    again === `Task "wt1" already has a lane at ${lane} (from master, event-2).`,
+    "opening the same lane twice is idempotent",
+    again,
+  );
+  record(lanes.size === 1 && lanes.size === before, "the second open registers nothing new", String(lanes.size));
+});
+
+test("role briefs carry the recorded lane", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call, subagentCalls } = harness(dir, { bashResult: laneStub(new Set()) });
+  await call("ensureWorktree", { taskId: "lane1" });
+  await call("planVerdict", { taskId: "lane1", size: "small", why: "lane probe" });
+  await call("launchAgent", { taskId: "lane1", role: "builder", task: "build it" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "lane1");
+  const sent = subagentCalls.filter((c) => c.name === "subagent").at(-1);
+  record(
+    sent.args.task.includes(`Task lane: do all file work inside ${lane} (branch factory/lane1).`),
+    "the builder brief names the recorded lane",
+    sent.args.task.slice(0, 160),
+  );
+  record(
+    sent.args.task.includes("Do not create your own worktree."),
+    "the brief forbids a second worktree",
+    sent.args.task.slice(0, 160),
+  );
+});
+
+test("runCheck defaults to the recorded lane", async () => {
+  const dir = workspace();
+  withCheck(dir);
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "rcw1");
+  const { call } = harness(dir, { bashResult: laneStub(new Set(), { check: checkStub({ commit: "abcdef1" }) }) });
+  await call("planVerdict", { taskId: "rcw1", size: "small", why: "lane default" });
+  await call("ensureWorktree", { taskId: "rcw1" });
+  fs.mkdirSync(lane, { recursive: true });
+
+  const out = await call("runCheck", { taskId: "rcw1" });
+  const saved = readTaskFile(dir, "rcw1");
+  record(
+    saved.check?.cwd === lane && saved.check?.ok === true,
+    "runCheck measures the recorded lane with no cwd argument",
+    JSON.stringify(saved.check),
+  );
+  record(out.includes(`in ${lane} on`), "the result names the lane it measured", out);
+
+  await call("runCheck", { taskId: "rcw1", cwd: dir });
+  record(
+    readTaskFile(dir, "rcw1").check?.cwd === dir,
+    "an explicit cwd still overrides the lane",
+    String(readTaskFile(dir, "rcw1").check?.cwd),
+  );
+});
+
+test("a lane that was removed externally fails honestly", async () => {
+  const dir = workspace();
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: laneStub(new Set(), { check: checkStub() }) });
+  await call("planVerdict", { taskId: "gone1", size: "small", why: "gone probe" });
+  await call("ensureWorktree", { taskId: "gone1" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "gone1");
+
+  const out = await call("runCheck", { taskId: "gone1" });
+  record(
+    out === `Refused: the recorded lane for "gone1" is gone at ${lane}. Re-create it with ensureWorktree("gone1"), then run the check again.`,
+    "runCheck refuses instead of measuring the scope dir",
+    out,
+  );
+  record(
+    readTaskFile(dir, "gone1").check == null,
+    "a refused run records no check",
+    JSON.stringify(readTaskFile(dir, "gone1").check),
+  );
+});
+
+test("cleanupTask removes the recorded lane with no argument", async () => {
+  const dir = workspace();
+  const lanes = new Set();
+  fakeVerify(dir);
+  const { call, subagentCalls } = harness(dir, { bashResult: laneStub(lanes) });
+  await call("ensureWorktree", { taskId: "cl1" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "cl1");
+
+  const out = await call("cleanupTask", { taskId: "cl1" });
+  const removals = subagentCalls.filter(
+    (c) => c.name === "bash" && String(c.args.command).includes("worktree remove"),
+  );
+  record(
+    removals.length === 1 && String(removals[0].args.command).includes(`worktree remove --force '${lane}'`),
+    "cleanup removes the recorded lane with no path argument",
+    JSON.stringify(removals.map((c) => c.args.command)),
+  );
+  record(!lanes.has(lane), "the lane is gone from git worktree list afterwards", [...lanes].join(",") || "(no lanes)");
+  record(out.includes('Task "cl1" abandoned.'), "cleanup still records the abandonment", out);
+
+  await call("cleanupTask", { taskId: "cl2", worktree: "/tmp/legacy-wt" });
+  const legacy = subagentCalls.filter(
+    (c) => c.name === "bash" && String(c.args.command).includes("/tmp/legacy-wt"),
+  );
+  record(legacy.length === 1, "an explicit path still removes that path for a legacy task", String(legacy.length));
+});
+
+test("factory tasks shows lane presence", async () => {
+  const dir = workspace();
+  fs.mkdirSync(path.join(dir, ".pi", "factory", "tasks"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "t1");
+  fs.mkdirSync(lane, { recursive: true });
+  const write = (id, task) =>
+    fs.writeFileSync(path.join(dir, ".pi", "factory", "tasks", `${id}.json`), JSON.stringify(task));
+  write("t1", { status: "running", approvals: [], blocker: null, commit: null, size: "small", dispatched: [], check: null, worktreePath: lane });
+  write("t2", { status: "running", approvals: [], blocker: null, commit: null, size: "small", dispatched: [], check: null, worktreePath: path.join(dir, ".pi", "factory", "worktrees", "t2") });
+
+  const { run, notices } = harness(dir, { hasUI: true });
+  await run("factory", "tasks");
+  record(
+    notices.some((n) => n.includes(`t1: running, small, no commit, missing: reviewer, verifier, lane present at ${lane}`)),
+    "a live lane is listed as present",
+    JSON.stringify(notices),
+  );
+  record(
+    notices.some((n) => n.includes("t2: running, small, no commit, missing: reviewer, verifier, lane missing at")),
+    "a removed lane is listed as missing",
+    JSON.stringify(notices),
+  );
+});
+
+test("ensureWorktree refuses a hostile base", async () => {
+  const dir = workspace();
+  const { call } = harness(dir);
+  const out = await call("ensureWorktree", { taskId: "hb1", base: "main\nrm -rf /" });
+  record(out === 'Refused: invalid base "main\nrm -rf /".', "a base with a newline is refused", out);
+  record(
+    !fs.existsSync(path.join(dir, ".pi", "factory", "tasks", "hb1.json")),
+    "a refused lane records nothing",
+    "task file exists",
+  );
+});
+
+// A fake git that owns a set of worktree lanes. Answers the WT marker the factory script
+// prints, registers lanes on add, and drops them on remove. CHECK scripts fall through to
+// the given check stub; anything else behaves like a normal repo.
+function laneStub(lanes = new Set(), { base = "master", check = null } = {}) {
+  const runCheck = check || ((command) => defaultBashResult(command));
+  return (command) => {
+    const text = String(command ?? "");
+    if (text.includes("printf 'CHECK:")) return runCheck(command);
+    if (!text.includes("worktree")) return defaultBashResult(command);
+    // The open-lane script contains both list and add: emulate the script in order,
+    // so match add before list.
+    const add = text.match(/worktree add '([^']+)' -B '([^']+)'/);
+    if (add) {
+      const explicit = text.match(/BASE='([^']*)'/);
+      const resolved = explicit ? explicit[1] : base;
+      if (!resolved) return "WT:no-base";
+      if (lanes.has(add[1])) return `WT:exists:${resolved}`;
+      lanes.add(add[1]);
+      return `WT:0:${resolved}\nPreparing worktree (new branch '${add[2]}')`;
+    }
+    const remove = text.match(/worktree remove --force '([^']+)'/);
+    if (remove) {
+      lanes.delete(remove[1]);
+      return `Removing ${remove[1]}`;
+    }
+    return defaultBashResult(command);
+  };
+}
 
 for (const { name, fn } of cases) {
   console.log(`# case: ${name}`);

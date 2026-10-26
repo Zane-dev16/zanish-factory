@@ -10,7 +10,7 @@ Implement the task the head assigned. Ask nothing about flow. Build what was ask
 
 ## Isolation
 
-Work only inside your assigned worktree and branch, created with `git worktree` plus branch isolation. Never touch another task lane. Never merge. Open a PR with `gh` only when the head asks for one.
+Work only inside your assigned lane: the worktree and branch your brief names, opened by the factory. Never create your own worktree. Never touch another task lane. Never merge. Open a PR with `gh` only when the head asks for one.
 
 ## Work
 
