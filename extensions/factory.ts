@@ -1130,8 +1130,10 @@ export default function factory(pi: ExtensionAPI): void {
         if (!isWorktreePathSafe(target, ctx.cwd))
           return textResult(`Refused: invalid worktree path "${target}".`, { taskId: params.taskId });
         if (ctx.tools.map((t) => t.name).includes("bash")) {
+          const dir = safeQuote(state.scopeDir);
+          const wt = safeQuote(target);
           const outcome = await ctx.executeTool("bash", {
-            command: `git worktree remove --force '${safeQuote(target)}' || git worktree prune`,
+            command: `git -C '${dir}' worktree remove --force '${wt}' || git -C '${dir}' worktree prune`,
           });
           notes.push(toolText(outcome) || "worktree removal attempted");
         } else {

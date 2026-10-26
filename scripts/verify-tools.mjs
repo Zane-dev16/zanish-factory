@@ -1176,7 +1176,7 @@ test("a docs-updater approval ignores the check gate", async () => {
 test("ensureWorktree opens a lane and records it", async () => {
   const dir = workspace();
   const lanes = new Set();
-  const { call, subagentCalls } = harness(dir, { bashResult: laneStub(lanes) });
+  const { call } = harness(dir, { bashResult: laneStub(lanes) });
   const lane = path.join(dir, ".pi", "factory", "worktrees", "wt1");
 
   const out = await call("ensureWorktree", { taskId: "wt1" });
@@ -1283,7 +1283,8 @@ test("cleanupTask removes the recorded lane with no argument", async () => {
     (c) => c.name === "bash" && String(c.args.command).includes("worktree remove"),
   );
   record(
-    removals.length === 1 && String(removals[0].args.command).includes(`worktree remove --force '${lane}'`),
+    removals.length === 1 && String(removals[0].args.command).includes(`worktree remove --force '${lane}'`) &&
+      String(removals[0].args.command).includes(`git -C '${dir}' worktree remove`),
     "cleanup removes the recorded lane with no path argument",
     JSON.stringify(removals.map((c) => c.args.command)),
   );
