@@ -487,8 +487,19 @@ function takeTaskZero(scopeDir: string): string {
   return brief;
 }
 
+// One default-branch probe shared by the merge gate and the lane opener, so the two
+// can never disagree on what the base is. Takes an already-quoted dir.
+function baseResolveScript(quotedDir: string, explicitBase?: string): string {
+  if (explicitBase) return `BASE='${safeQuote(explicitBase)}'`;
+  return [
+    // --abbrev-ref alone echoes the input name on failure, so every probe verifies first.
+    `BASE=$(git -C '${quotedDir}' symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null)`,
+    `[ -n "$BASE" ] || { git -C '${quotedDir}' rev-parse --verify --quiet refs/heads/main >/dev/null && BASE=main; }`,
+    `[ -n "$BASE" ] || { git -C '${quotedDir}' rev-parse --verify --quiet refs/heads/master >/dev/null && BASE=master; }`,
+  ].join("\n");
+}
+
 // The tool confirms the merge rather than performing it: the head owns git and gh. One bash call
-// resolves the base and tests reachability, so a status flip can never outrun the actual merge.
 async function commitOnBase(
   ctx: any,
   commit: string | null,
@@ -496,14 +507,7 @@ async function commitOnBase(
 ): Promise<{ on: boolean; base: string }> {
   if (!commit) return { on: false, base: "" };
   const dir = safeQuote(ctx.cwd);
-  const resolve = explicitBase
-    ? `BASE='${safeQuote(explicitBase)}'`
-    : [
-        // --abbrev-ref alone echoes the input name on failure, so every probe verifies first.
-        `BASE=$(git -C '${dir}' symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null)`,
-        `[ -n "$BASE" ] || { git -C '${dir}' rev-parse --verify --quiet refs/heads/main >/dev/null && BASE=main; }`,
-        `[ -n "$BASE" ] || { git -C '${dir}' rev-parse --verify --quiet refs/heads/master >/dev/null && BASE=master; }`,
-      ].join("\n");
+  const resolve = baseResolveScript(dir, explicitBase);
   const command = [
     resolve,
     `if git -C '${dir}' merge-base --is-ancestor ${commit} "$BASE" 2>/dev/null; then echo "REACHED:$BASE"; else echo "MISSING:$BASE"; fi`,
@@ -798,13 +802,7 @@ export default function factory(pi: ExtensionAPI): void {
       const wt = safeQuote(lane);
       const br = safeQuote(branch);
       // Same default-branch probes as the merge gate: origin HEAD, then main, then master.
-      const resolve = params.base
-        ? `BASE='${safeQuote(params.base)}'`
-        : [
-            `BASE=$(git -C '${dir}' symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null)`,
-            `[ -n "$BASE" ] || { git -C '${dir}' rev-parse --verify --quiet refs/heads/main >/dev/null && BASE=main; }`,
-            `[ -n "$BASE" ] || { git -C '${dir}' rev-parse --verify --quiet refs/heads/master >/dev/null && BASE=master; }`,
-          ].join("\n");
+      const resolve = baseResolveScript(dir, params.base);
       const script = [
         resolve,
         `[ -n "$BASE" ] || { echo 'WT:no-base'; exit 0; }`,
