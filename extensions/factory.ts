@@ -43,7 +43,7 @@ function safeQuote(s: string): string {
   return s.replace(/'/g, `'\\''`);
 }
 
-function isWorktreePathSafe(worktree: string, _cwd: string): boolean {
+function isWorktreePathSafe(worktree: string): boolean {
   if (!worktree || !worktree.trim()) return false;
   if (/[\n\r]/.test(worktree)) return false;
   return true;
@@ -1125,7 +1125,7 @@ export default function factory(pi: ExtensionAPI): void {
       const notes: string[] = [];
       const target = params.worktree ?? task?.worktreePath ?? null;
       if (target) {
-        if (!isWorktreePathSafe(target, ctx.cwd))
+        if (!isWorktreePathSafe(target))
           return textResult(`Refused: invalid worktree path "${target}".`, { taskId: params.taskId });
         if (ctx.tools.map((t) => t.name).includes("bash")) {
           const dir = safeQuote(state.scopeDir);
