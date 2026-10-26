@@ -1344,8 +1344,7 @@ function laneStub(lanes = new Set(), { base = "master", check = null } = {}) {
     const text = String(command ?? "");
     if (text.includes("printf 'CHECK:")) return runCheck(command);
     if (!text.includes("worktree")) return defaultBashResult(command);
-    // The open-lane script contains both list and add: emulate the script in order,
-    // so match add before list.
+    // Match add before remove: both commands contain "worktree".
     const add = text.match(/worktree add '([^']+)' -B '([^']+)'/);
     if (add) {
       const explicit = text.match(/BASE='([^']*)'/);
