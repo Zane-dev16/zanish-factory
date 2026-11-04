@@ -819,13 +819,18 @@ test("a known launch failure is reported, not retried", async () => {
   const attempts = subagentCalls.filter((c) => c.name === "subagent").length;
   const second = await call("launchAgent", { taskId: "k1", role: "verifier", task: "verify" });
   record(
-    second.startsWith("Children cannot run in this session."),
-    "a later launch in the same scope skips the doomed attempt",
+    second.includes("Dispatch LATCHED for verifier"),
+    "a later launch in the same scope still latches the dispatch",
     second.slice(0, 80),
   );
   record(
+    second.includes("directly with the subagent tool"),
+    "a later launch still hands off a direct launch",
+    second.slice(0, 120),
+  );
+  record(
     subagentCalls.filter((c) => c.name === "subagent").length === attempts,
-    "the skipped launch never calls the subagent tool",
+    "the latched launch never retries the nested path",
     String(subagentCalls.length),
   );
 });
@@ -1342,12 +1347,19 @@ test("a nested-spawn failure still latches the dispatch", async () => {
   const dir = workspace();
   fakeVerify(dir);
   withCheck(dir);
-  const { call } = harness(dir, { bashResult: checkStub({ commit: "abcdef1" }), subagentFails: true });
+  const { call, subagentCalls } = harness(dir, { bashResult: checkStub({ commit: "abcdef1" }), subagentFails: true });
   await call("planVerdict", { taskId: "lat1", size: "small", why: "latch probe" });
   const first = await call("launchAgent", { taskId: "lat1", role: "builder", task: "build" });
   record(first.includes("Dispatch LATCHED for builder"), "builder latch survives a nested-spawn failure", first.slice(0, 200));
+  const attempts = subagentCalls.filter((c) => c.name === "subagent").length;
   const second = await call("launchAgent", { taskId: "lat1", role: "verifier", task: "verify" });
-  record(second.startsWith("Children cannot run in this session."), "second launch hits the known-failure early return", second.slice(0, 80));
+  record(second.includes("Dispatch LATCHED for verifier"), "second launch still latches the dispatch", second.slice(0, 80));
+  record(second.includes("directly with the subagent tool"), "second launch still hands off a direct launch", second.slice(0, 120));
+  record(
+    subagentCalls.filter((c) => c.name === "subagent").length === attempts,
+    "the latched launch never retries the nested path",
+    String(subagentCalls.length),
+  );
   const latched = readTaskFile(dir, "lat1");
   record(JSON.stringify(latched.dispatched) === JSON.stringify(["builder", "verifier"]), "both roles stay latched", JSON.stringify(latched.dispatched));
   await call("setStatus", { taskId: "lat1", status: "reviewing", commit: "abcdef1" });

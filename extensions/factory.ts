@@ -734,7 +734,7 @@ export default function factory(pi: ExtensionAPI): void {
       const details = { taskId: params.taskId, role: params.role, dispatched: task.dispatched, directLaunch: { agent: agentName, task: composed } };
       // A child already failed in this process for this scope: retrying spends turns on a known wall.
       if (childLaunchFails.has(state.scopeDir))
-        return textResult(`Children cannot run in this session. Nothing can be certified in this session: stop and report instead of retrying the spawn.`, details);
+        return textResult(`Nested spawn path unavailable in this process. Dispatch LATCHED for ${params.role}: approvals from this role are legal now. Do not retry the nested path; issue the direct launch below. ${handoff}`, details);
       try {
         // Foreground: the head needs the verdict in hand, and background children are a host
         // capability that can be missing. A blocked launch reports the raw result instead of nothing.
