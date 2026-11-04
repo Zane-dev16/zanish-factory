@@ -9,7 +9,7 @@ Verification asks if it works. Review asks if it is mergeable. The two may overl
 
 ## Work
 
-Check functionality against the running artifact, not a proxy. Drive the real surface by hand and report what you ran and what you observed. Follow the flow the head chose for how verification is done.
+Check functionality against the running artifact, not a proxy. Drive the real surface by hand and report what you ran and what you observed. Follow the flow the head chose for how verification is done. A passing check is not verification by itself. Read the project verification skill named in your brief, drive the artifact it names, and state which steps you could not run.
 
 ## Approval
 

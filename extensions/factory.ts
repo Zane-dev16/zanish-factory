@@ -392,20 +392,28 @@ function humanPrompt(req: HumanRequest): string {
 
 const COMMIT_RE = /^[0-9a-f]{7,40}$/i;
 
-function hasVerificationSkill(scopeDir: string): boolean {
+function verificationSkillPath(scopeDir: string): string | null {
   const skillsDir = path.join(scopeDir, ".pi", "skills");
+  let names: string[];
   try {
-    return fs
-      .readdirSync(skillsDir, { withFileTypes: true })
-      .some(
-        (entry) =>
-          entry.isDirectory() &&
-          entry.name.startsWith("verify-") &&
-          fs.existsSync(path.join(skillsDir, entry.name, "SKILL.md")),
-      );
+    names = fs.readdirSync(skillsDir);
   } catch {
-    return false;
+    return null;
   }
+  for (const name of names.sort()) {
+    if (!name.startsWith("verify-")) continue;
+    const candidate = path.join(skillsDir, name, "SKILL.md");
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+function hasVerificationSkill(scopeDir: string): boolean {
+  return verificationSkillPath(scopeDir) !== null;
 }
 
 function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: string } {
@@ -551,7 +559,7 @@ function headSection(scopeDir: string, config: string, taskZero: string): string
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals, and architecture-sized work also needs a docs-updater approval. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop means setStatus(taskId,"abandoned") first, then cleanup: release worktrees, preserve work still needed, surface incomplete work. Never report completion falsely.`,
     hasVerificationSkill(scopeDir)
-      ? `Verification skill present. Run it before any merge verdict.`
+      ? `Verification skill present. Pass its path to the verifier; the head does not verify.`
       : `Task zero. No verification skill exists yet. Generate one with the create-verification skill and prove it on one feature before doing anything else.`,
     taskZero,
     `Planning. Record the verdict with planVerdict(taskId, "small" | "architecture", why) before any build work. An architecture verdict means launch the planner role with launchAgent and a bounded brief, do not dispatch builders, and do not substitute your own plan: the planner interviews the human then writes the plan for that one task at ${PLAN_REL}/<taskId>.md, and builders stay refused until that exact file exists. A small verdict dispatches directly.`,
@@ -728,7 +736,11 @@ export default function factory(pi: ExtensionAPI): void {
       const lane = task.worktreePath
         ? `Task lane: do all file work inside ${task.worktreePath} (branch ${worktreeBranchFor(params.taskId)}). Do not create your own worktree.\n\n`
         : "";
-      const composed = brief ? `${lane}${brief}\n\n---\n\nAssignment: ${params.task}` : `${lane}${params.task}`;
+      const verifierSkill = params.role === "verifier" ? verificationSkillPath(state.scopeDir) : null;
+      const verifierLine = verifierSkill
+        ? `Verification skill: ${verifierSkill}. Read it and follow its Launch, Doctor, Drive, Evidence, and Cleanup steps against this task. A passing configured check is not verification by itself.\n\n`
+        : "";
+      const composed = brief ? `${lane}${verifierLine}${brief}\n\n---\n\nAssignment: ${params.task}` : `${lane}${verifierLine}${params.task}`;
       const missing = brief ? "" : ` (no role brief found for ${params.role})`;
       const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, and this exact task text:\n\n${composed}`;
       const details = { taskId: params.taskId, role: params.role, dispatched: task.dispatched, directLaunch: { agent: agentName, task: composed } };

@@ -1399,6 +1399,21 @@ test("canMerge refusals name the repair call and dispatched roles", async () => 
   record(gate.includes('recordApproval("rep1","reviewer",abcdef1,true)'), "refusal names the repair approval with the commit", gate);
 });
 
+test("verifier launch carries the verification skill path", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call, subagentCalls } = harness(dir);
+  await call("planVerdict", { taskId: "vs1", size: "small", why: "probe" });
+  const skillPath = path.join(dir, ".pi", "skills", "verify-app", "SKILL.md");
+  await call("launchAgent", { taskId: "vs1", role: "verifier", task: "verify it" });
+  const verifierSent = subagentCalls.filter((c) => c.name === "subagent").at(-1).args.task;
+  record(verifierSent.includes(`Verification skill: ${skillPath}.`), "verifier brief includes the skill path", verifierSent.slice(0, 200));
+  record(verifierSent.includes("A passing configured check is not verification by itself."), "verifier brief says a passing check is not verification", verifierSent.slice(-200));
+  await call("launchAgent", { taskId: "vs1", role: "builder", task: "build it" });
+  const builderSent = subagentCalls.filter((c) => c.name === "subagent").at(-1).args.task;
+  record(!builderSent.includes("Verification skill:"), "builder brief carries no verification skill line", builderSent.slice(0, 200));
+});
+
 // A fake git that owns a set of worktree lanes. Answers the WT marker the factory script
 // prints, registers lanes on add, and drops them on remove. CHECK scripts fall through to
 // the given check stub; anything else behaves like a normal repo.
