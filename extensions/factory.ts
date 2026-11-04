@@ -410,50 +410,52 @@ function hasVerificationSkill(scopeDir: string): boolean {
 
 function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: string } {
   const task = state.tasks[taskId];
-  if (!task) return { ok: false, reason: `Unknown task "${taskId}".` };
-  if (task.status === "paused") return { ok: false, reason: `Task "${taskId}" is paused. Resume before merging.` };
+  const dispatchedLabel = task ? (task.dispatched.length ? task.dispatched.join(", ") : "none") : "none";
+  const disp = `(dispatched: ${dispatchedLabel})`;
+  if (!task) return { ok: false, reason: `Unknown task "${taskId}" ${disp}. Next: ensureWorktree("${taskId}"), then planVerdict("${taskId}","small"|"architecture",why).` };
+  if (task.status === "paused") return { ok: false, reason: `Task "${taskId}" is paused ${disp}. Next: setStatus("${taskId}","running"), then canMerge("${taskId}").` };
   if (task.status === "abandoned")
-    return { ok: false, reason: `Task "${taskId}" was abandoned. It cannot merge.` };
-  if (task.status === "merged") return { ok: false, reason: `Task "${taskId}" already merged.` };
-  if (!task.commit) return { ok: false, reason: `Task "${taskId}" has no commit. Nothing to merge.` };
+    return { ok: false, reason: `Task "${taskId}" was abandoned ${disp}. Terminal. Next: open a new task.` };
+  if (task.status === "merged") return { ok: false, reason: `Task "${taskId}" already merged ${disp}. Terminal. Next: open a new task.` };
+  if (!task.commit) return { ok: false, reason: `Task "${taskId}" has no commit ${disp}. Next: setStatus("${taskId}","reviewing",<lane-commit>), then canMerge("${taskId}").` };
   if (!task.size)
     return {
       ok: false,
-      reason: `Task "${taskId}" has no size verdict. Call planVerdict before merging.`,
+      reason: `Task "${taskId}" has no size verdict ${disp}. Next: planVerdict("${taskId}","small"|"architecture",why).`,
     };
   if (!task.dispatched.includes("builder"))
-    return { ok: false, reason: `Task "${taskId}" never dispatched a builder.` };
+    return { ok: false, reason: `Task "${taskId}" never dispatched a builder ${disp}. Next: launchAgent("${taskId}","builder").` };
   if (task.size === "architecture") {
     if (!planExists(state.scopeDir, taskId))
       return {
         ok: false,
-        reason: `Task "${taskId}" is architecture-sized and has no plan at ${path.join(PLAN_REL, `${safeTaskId(taskId)}.md`)}.`,
+        reason: `Task "${taskId}" is architecture-sized and has no plan at ${path.join(PLAN_REL, `${safeTaskId(taskId)}.md`)} ${disp}. Next: launchAgent("${taskId}","planner").`,
       };
     const docs = task.approvals.find((a) => a.role === "docs-updater" && a.ok);
     if (!docs)
       return {
         ok: false,
-        reason: `Task "${taskId}" lacks docs-updater approval for the architecture-sized change.`,
+        reason: `Task "${taskId}" lacks docs-updater approval for the architecture-sized change ${disp}. Next: launchAgent("${taskId}","docs-updater"), then recordApproval("${taskId}","docs-updater",${task.commit},true).`,
       };
     if (docs.commit !== task.commit)
-      return { ok: false, reason: `Docs approval is stale. New commits invalidate it.` };
+      return { ok: false, reason: `Task "${taskId}" docs approval is stale at ${docs.commit} vs ${task.commit} ${disp}. Next: recordApproval("${taskId}","docs-updater",${task.commit},true).` };
   }
   const review = task.approvals.find((a) => a.role === "reviewer" && a.ok);
-  if (!review) return { ok: false, reason: `Task "${taskId}" lacks reviewer approval.` };
+  if (!review) return { ok: false, reason: `Task "${taskId}" lacks reviewer approval ${disp}. Next: launchAgent("${taskId}","reviewer"), then recordApproval("${taskId}","reviewer",${task.commit},true).` };
   if (review.commit !== task.commit)
-    return { ok: false, reason: `Reviewer approval is stale. New commits invalidate it.` };
+    return { ok: false, reason: `Task "${taskId}" reviewer approval is stale at ${review.commit} vs ${task.commit} ${disp}. Next: recordApproval("${taskId}","reviewer",${task.commit},true).` };
   const verify = task.approvals.find((a) => a.role === "verifier" && a.ok);
-  if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval.` };
+  if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval ${disp}. Next: launchAgent("${taskId}","verifier"), then runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
   if (verify.commit !== task.commit)
-    return { ok: false, reason: `Verifier approval is stale. New commits invalidate it.` };
+    return { ok: false, reason: `Task "${taskId}" verifier approval is stale at ${verify.commit} vs ${task.commit} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
   const gap = checkRequirement(task, state.scopeDir, task.commit);
   if (gap)
     return {
       ok: false,
-      reason: `Task "${taskId}" has ${gap}. Run runCheck("${taskId}") for the recorded lane, then record the verifier approval again.`,
+      reason: `Task "${taskId}" has ${gap} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).`,
     };
   if (task.blocker)
-    return { ok: false, reason: `Task "${taskId}" has an unresolved blocker. Resolve it first.` };
+    return { ok: false, reason: `Task "${taskId}" has an unresolved blocker ${disp}. Next: resolve it, then canMerge("${taskId}").` };
   return { ok: true, reason: `Task "${taskId}" meets the merge gate at ${task.commit}.` };
 }
 
@@ -544,10 +546,10 @@ function headSection(scopeDir: string, config: string, taskZero: string): string
     `Factory config: ${config}`,
     `Agreed roles for this repo: ${agreedRoles(config).join(", ")}. Optional roles are opted in for consequential requests; the human can override per request.`,
     `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work: builders and verifiers are refused until that verdict is recorded. Then dispatch each role with launchAgent. A role's approval only counts after you dispatched that role.`,
-    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent(taskId, role) spawns a Pi subagent with isolated context; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): launchAgent briefs carry that path and runCheck defaults to it, so never run git worktree add yourself and rarely pass cwd. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary. When this repo has a check, a verifier approval needs a passing check at that exact commit, run in the task's recorded lane (runCheck's default).`,
+    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent records the role dispatch and returns the child launch; a failed spawn does not undo the dispatch; call it once per gated role, then issue the child launch it returns; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): launchAgent briefs carry that path and runCheck defaults to it, so never run git worktree add yourself and rarely pass cwd. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary. When this repo has a check, a verifier approval needs a passing check at that exact commit, run in the task's recorded lane (runCheck's default).`,
     `Code tasks open PRs and merge with gh without routine permission prompts.`,
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals, and architecture-sized work also needs a docs-updater approval. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
-    `Pause sets status paused and blocks merge, leaving work alone. Stop abandons the task and runs cleanup: release worktrees, preserve work still needed, surface incomplete work. Never report completion falsely.`,
+    `Pause sets status paused and blocks merge, leaving work alone. Stop means setStatus(taskId,"abandoned") first, then cleanup: release worktrees, preserve work still needed, surface incomplete work. Never report completion falsely.`,
     hasVerificationSkill(scopeDir)
       ? `Verification skill present. Run it before any merge verdict.`
       : `Task zero. No verification skill exists yet. Generate one with the create-verification skill and prove it on one feature before doing anything else.`,
@@ -729,11 +731,10 @@ export default function factory(pi: ExtensionAPI): void {
       const composed = brief ? `${lane}${brief}\n\n---\n\nAssignment: ${params.task}` : `${lane}${params.task}`;
       const missing = brief ? "" : ` (no role brief found for ${params.role})`;
       const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, and this exact task text:\n\n${composed}`;
-      const honest = `Either run this in an interactive session where a child can spawn, or do the work yourself and record that the head did it rather than implying a child ran.`;
-      const details = { taskId: params.taskId, role: params.role, directLaunch: { agent: agentName, task: composed } };
+      const details = { taskId: params.taskId, role: params.role, dispatched: task.dispatched, directLaunch: { agent: agentName, task: composed } };
       // A child already failed in this process for this scope: retrying spends turns on a known wall.
       if (childLaunchFails.has(state.scopeDir))
-        return textResult(`Children cannot run in this session. ${handoff}\n\n${honest}`, details);
+        return textResult(`Children cannot run in this session. Nothing can be certified in this session: stop and report instead of retrying the spawn.`, details);
       try {
         // Foreground: the head needs the verdict in hand, and background children are a host
         // capability that can be missing. A blocked launch reports the raw result instead of nothing.
@@ -745,7 +746,7 @@ export default function factory(pi: ExtensionAPI): void {
           // exact launch itself.
           childLaunchFails.add(state.scopeDir);
           return textResult(
-            `Nested launch unavailable (${toolText(outcome) || "no message"}). ${handoff}\n\n${honest}`,
+            `Nested launch unavailable (${toolText(outcome) || "no message"}). Dispatch LATCHED for ${params.role}: the dispatch is recorded before the spawn attempt, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`,
             details,
           );
         }
@@ -754,9 +755,9 @@ export default function factory(pi: ExtensionAPI): void {
           taskId: params.taskId,
           role: params.role,
         });
-      } catch {
+      } catch (e: any) {
         childLaunchFails.add(state.scopeDir);
-        return textResult(`Nested launch unavailable. ${handoff}\n\n${honest}`, details);
+        return textResult(`Nested launch unavailable (${e?.message ?? "no message"}). Dispatch LATCHED for ${params.role}: the dispatch is recorded before the spawn attempt, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`, details);
       }
     },
   });
@@ -1141,9 +1142,7 @@ export default function factory(pi: ExtensionAPI): void {
         notes.push(`No lane recorded for "${params.taskId}"; nothing to remove.`);
       }
       if (task && task.status !== "merged") {
-        task.status = "abandoned";
-        saveTask(state, params.taskId, task);
-        notes.push(`Task "${params.taskId}" abandoned. Incomplete work stays in its branch and worktree.`);
+        notes.push(`Task "${params.taskId}" resources released; it is still ${task.status}. Abandonment is explicit: setStatus(taskId, "abandoned").`);
       } else if (task) {
         notes.push(`Task "${params.taskId}" merged. Resources released.`);
       } else {
@@ -1294,7 +1293,7 @@ export default function factory(pi: ExtensionAPI): void {
           }
           emit(
             ctx,
-            `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, ${
+            `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, dispatched: ${t.dispatched.length ? t.dispatched.join(", ") : "none"}, ${
               t.status === "merged" || t.status === "abandoned"
                 ? "closed"
                 : `missing: ${missingApprovals(t, ctx.cwd).join(", ") || "none"}`

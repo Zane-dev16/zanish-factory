@@ -105,6 +105,9 @@ function harness(cwd, options = {}, m = mod) {
           isError: ui.bashError === true,
         };
       }
+      if (name === "subagent" && ui.subagentFails === true) {
+        return { toolCall: { name, arguments: args }, result: { content: [{ type: "text", text: "nested spawn unavailable" }] }, isError: true };
+      }
       if (name === "subagent" && args?.task?.includes("MAKE-IT-FAIL")) {
         return { toolCall: { name, arguments: args }, result: { content: [{ type: "text", text: "child refused" }] }, isError: true };
       }
@@ -351,7 +354,7 @@ test("merge needs a size verdict and a dispatched builder", async () => {
   await call("setStatus", { taskId: "nb2", status: "reviewing", commit: "abcdef1" });
   const unsized = await call("canMerge", { taskId: "nb2" });
   record(
-    unsized === 'Task "nb2" has no size verdict. Call planVerdict before merging.',
+    unsized === 'Task "nb2" has no size verdict (dispatched: head). Next: planVerdict("nb2","small"|"architecture",why).',
     "merge refused without a size verdict",
     unsized,
   );
@@ -361,7 +364,7 @@ test("merge needs a size verdict and a dispatched builder", async () => {
   await call("launchAgent", { taskId: "nb1", role: "reviewer", task: "review" });
   await call("recordApproval", { taskId: "nb1", role: "reviewer", commit: "abcdef1", ok: true });
   const noBuilder = await call("mergeTask", { taskId: "nb1" });
-  record(noBuilder === 'Task "nb1" never dispatched a builder.', "merge refused when no builder was dispatched", noBuilder);
+  record(noBuilder === 'Task "nb1" never dispatched a builder (dispatched: reviewer). Next: launchAgent("nb1","builder").', "merge refused when no builder was dispatched", noBuilder);
 });
 
 test("architecture merges need a plan and a docs approval", async () => {
@@ -383,7 +386,7 @@ test("architecture merges need a plan and a docs approval", async () => {
   fs.rmSync(path.join(plan, "arch1.md"));
   const noPlan = await call("mergeTask", { taskId: "arch1" });
   record(
-    noPlan === 'Task "arch1" is architecture-sized and has no plan at .pi/factory/plan/arch1.md.',
+    noPlan === 'Task "arch1" is architecture-sized and has no plan at .pi/factory/plan/arch1.md (dispatched: builder, verifier, reviewer). Next: launchAgent("arch1","planner").',
     "architecture merge refused without a plan",
     noPlan,
   );
@@ -391,7 +394,7 @@ test("architecture merges need a plan and a docs approval", async () => {
   fs.writeFileSync(path.join(plan, "arch1.md"), "# plan\n");
   const noDocs = await call("mergeTask", { taskId: "arch1" });
   record(
-    noDocs === 'Task "arch1" lacks docs-updater approval for the architecture-sized change.',
+    noDocs === 'Task "arch1" lacks docs-updater approval for the architecture-sized change (dispatched: builder, verifier, reviewer). Next: launchAgent("arch1","docs-updater"), then recordApproval("arch1","docs-updater",abcdef1,true).',
     "architecture merge refused without a docs-updater approval",
     noDocs,
   );
@@ -477,9 +480,9 @@ test("task state survives a fresh module load", async () => {
   fs.writeFileSync(path.join(dir, ".pi", "factory", "tasks", "corrupt.json"), "{not json");
   const second = harness(dir, {}, await freshModule());
   const gate = await second.call("canMerge", { taskId: "per1" });
-  record(gate === 'Task "per1" never dispatched a builder.', "a fresh module load reads the task back", gate);
+  record(gate === 'Task "per1" never dispatched a builder (dispatched: none). Next: launchAgent("per1","builder").', "a fresh module load reads the task back", gate);
   const bad = await second.call("canMerge", { taskId: "corrupt" });
-  record(bad === 'Unknown task "corrupt".', "a corrupt task file is skipped, not fatal", bad);
+  record(bad === 'Unknown task "corrupt" (dispatched: none). Next: ensureWorktree("corrupt"), then planVerdict("corrupt","small"|"architecture",why).', "a corrupt task file is skipped, not fatal", bad);
 });
 
 test("merge gate needs both approvals on one commit", async () => {
@@ -502,7 +505,7 @@ test("merge gate needs both approvals on one commit", async () => {
   record(stale.includes("Recorded verifier approval"), "verifier approval recorded on another commit", stale);
 
   const refused = await call("mergeTask", { taskId: "m1" });
-  record(refused.includes("Verifier approval is stale"), "stale verifier approval blocks the merge", refused);
+  record(refused.includes("verifier approval is stale"), "stale verifier approval blocks the merge", refused);
 
   await call("recordApproval", { taskId: "m1", role: "verifier", commit: "abcdef1", ok: true });
   const merged = await call("mergeTask", { taskId: "m1" });
@@ -598,7 +601,7 @@ test("the merge gate itself re-reads the check, so an old approval cannot bypass
   const reloaded = harness(dir, { bashResult: checkStub() }, await freshModule());
   const listed = await reloaded.call("canMerge", { taskId: "bk1" });
   record(
-    listed === 'Task "bk1" has no passing check at abcdef1. Run runCheck("bk1") for the recorded lane, then record the verifier approval again.',
+    listed === 'Task "bk1" has no passing check at abcdef1 (dispatched: builder, verifier, reviewer). Next: runCheck("bk1"), then recordApproval("bk1","verifier",abcdef1,true).',
     "a task whose approvals predate the check is refused by the gate itself",
     listed,
   );
@@ -624,12 +627,12 @@ test("the task listing names the missing check", async () => {
   const relisted = harness(dir, { bashResult: checkStub(), hasUI: true }, await freshModule());
   await relisted.run("factory", "tasks");
   record(
-    relisted.notices.includes("ls0: merged, no verdict, no commit, closed"),
+    relisted.notices.includes("ls0: merged, no verdict, no commit, dispatched: none, closed"),
     "a merged task advertises nothing missing",
     JSON.stringify(relisted.notices),
   );
   record(
-    notices.includes("ls1: reviewing, small, abcdef1, missing: verifier, check"),
+    notices.includes("ls1: reviewing, small, abcdef1, dispatched: builder, verifier, reviewer, missing: verifier, check"),
     "the listing agrees with the gate about a missing check",
     JSON.stringify(notices),
   );
@@ -811,7 +814,7 @@ test("a known launch failure is reported, not retried", async () => {
   await call("planVerdict", { taskId: "k1", size: "small", why: "probe" });
   const first = await call("launchAgent", { taskId: "k1", role: "builder", task: "MAKE-IT-FAIL" });
   record(first.includes("directly with the subagent tool"), "the first failure still hands off a direct launch", first.slice(0, 120));
-  record(first.includes("rather than implying a child ran"), "the first failure names both honest options", first.slice(-160));
+  record(first.includes("Dispatch LATCHED for builder"), "the first failure latches the dispatch", first.slice(-260));
 
   const attempts = subagentCalls.filter((c) => c.name === "subagent").length;
   const second = await call("launchAgent", { taskId: "k1", role: "verifier", task: "verify" });
@@ -960,7 +963,7 @@ test("cleanup and the head section promise nothing they do not do", async () => 
   await call("launchAgent", { taskId: "c1", role: "builder", task: "build" });
   const cleaned = await call("cleanupTask", { taskId: "c1", worktree: "/tmp/wt-c1" });
   record(!cleaned.includes("Released agent"), "cleanup releases no agent handle", cleaned);
-  record(cleaned.includes('Task "c1" abandoned.'), "cleanup still records the abandonment", cleaned);
+  record(cleaned.includes('Task "c1" resources released; it is still running.'), "cleanup is resource-only and keeps the status", cleaned);
 
   fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
   await run("factory");
@@ -1020,17 +1023,17 @@ test("factory tasks lists what each task still needs", async () => {
   await run("factory", "tasks");
 
   record(
-    notices.includes("empty1: running, no verdict, no commit, missing: reviewer, verifier"),
+    notices.includes("empty1: running, no verdict, no commit, dispatched: none, missing: reviewer, verifier"),
     "a new task lists both missing approvals",
     JSON.stringify(notices),
   );
   record(
-    notices.includes("arch1: reviewing, architecture, abcdef1, missing: docs-updater"),
+    notices.includes("arch1: reviewing, architecture, abcdef1, dispatched: builder, verifier, reviewer, missing: docs-updater"),
     "architecture-sized work also owes the docs approval",
     JSON.stringify(notices),
   );
   record(
-    notices.includes("done1: reviewing, small, fedcba9, missing: none"),
+    notices.includes("done1: reviewing, small, fedcba9, dispatched: builder, verifier, reviewer, missing: none"),
     "a task whose approvals cover the commit owes none",
     JSON.stringify(notices),
   );
@@ -1289,7 +1292,7 @@ test("cleanupTask removes the recorded lane with no argument", async () => {
     JSON.stringify(removals.map((c) => c.args.command)),
   );
   record(!lanes.has(lane), "the lane is gone from git worktree list afterwards", [...lanes].join(",") || "(no lanes)");
-  record(out.includes('Task "cl1" abandoned.'), "cleanup still records the abandonment", out);
+  record(out.includes('Task "cl1" resources released; it is still running.'), "cleanup is resource-only and keeps the status", out);
 
   await call("cleanupTask", { taskId: "cl2", worktree: "/tmp/legacy-wt" });
   const legacy = subagentCalls.filter(
@@ -1312,12 +1315,12 @@ test("factory tasks shows lane presence", async () => {
   const { run, notices } = harness(dir, { hasUI: true });
   await run("factory", "tasks");
   record(
-    notices.some((n) => n.includes(`t1: running, small, no commit, missing: reviewer, verifier, lane present at ${lane}`)),
+    notices.some((n) => n.includes(`t1: running, small, no commit, dispatched: none, missing: reviewer, verifier, lane present at ${lane}`)),
     "a live lane is listed as present",
     JSON.stringify(notices),
   );
   record(
-    notices.some((n) => n.includes("t2: running, small, no commit, missing: reviewer, verifier, lane missing at")),
+    notices.some((n) => n.includes("t2: running, small, no commit, dispatched: none, missing: reviewer, verifier, lane missing at")),
     "a removed lane is listed as missing",
     JSON.stringify(notices),
   );
@@ -1333,6 +1336,55 @@ test("ensureWorktree refuses a hostile base", async () => {
     "a refused lane records nothing",
     "task file exists",
   );
+});
+
+test("a nested-spawn failure still latches the dispatch", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: checkStub({ commit: "abcdef1" }), subagentFails: true });
+  await call("planVerdict", { taskId: "lat1", size: "small", why: "latch probe" });
+  const first = await call("launchAgent", { taskId: "lat1", role: "builder", task: "build" });
+  record(first.includes("Dispatch LATCHED for builder"), "builder latch survives a nested-spawn failure", first.slice(0, 200));
+  const second = await call("launchAgent", { taskId: "lat1", role: "verifier", task: "verify" });
+  record(second.startsWith("Children cannot run in this session."), "second launch hits the known-failure early return", second.slice(0, 80));
+  const latched = readTaskFile(dir, "lat1");
+  record(JSON.stringify(latched.dispatched) === JSON.stringify(["builder", "verifier"]), "both roles stay latched", JSON.stringify(latched.dispatched));
+  await call("setStatus", { taskId: "lat1", status: "reviewing", commit: "abcdef1" });
+  await call("launchAgent", { taskId: "lat1", role: "reviewer", task: "review" });
+  await call("runCheck", { taskId: "lat1" });
+  const ok = await call("recordApproval", { taskId: "lat1", role: "verifier", commit: "abcdef1", ok: true });
+  record(ok === 'Recorded verifier approval for "lat1" at abcdef1: ok=true.', "verifier approval accepted after a latched dispatch and passing check", ok);
+});
+
+test("cleanupTask is resource-only and keeps the status", async () => {
+  const dir = workspace();
+  const lanes = new Set();
+  fakeVerify(dir);
+  const { call } = harness(dir, { bashResult: laneStub(lanes) });
+  await call("planVerdict", { taskId: "rclean1", size: "small", why: "cleanup probe" });
+  await call("launchAgent", { taskId: "rclean1", role: "builder", task: "build" });
+  await call("ensureWorktree", { taskId: "rclean1" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "rclean1");
+  await call("setStatus", { taskId: "rclean1", status: "reviewing", commit: "abcdef1" });
+  const out = await call("cleanupTask", { taskId: "rclean1" });
+  const after = readTaskFile(dir, "rclean1");
+  record(after.status === "reviewing", "cleanup leaves a reviewing task reviewing", after.status);
+  record(!lanes.has(lane), "the lane is still removed", [...lanes].join(",") || "(no lanes)");
+  record(out.includes("resources released; it is still reviewing."), "cleanup note names the surviving status", out);
+});
+
+test("canMerge refusals name the repair call and dispatched roles", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "rep1", size: "small", why: "repair probe" });
+  await call("launchAgent", { taskId: "rep1", role: "builder", task: "build" });
+  await call("setStatus", { taskId: "rep1", status: "reviewing", commit: "abcdef1" });
+  const gate = await call("canMerge", { taskId: "rep1" });
+  record(gate.includes("(dispatched: builder)"), "refusal names the dispatched roles", gate);
+  record(gate.includes('Next: launchAgent("rep1","reviewer")'), "refusal names the repair launch", gate);
+  record(gate.includes('recordApproval("rep1","reviewer",abcdef1,true)'), "refusal names the repair approval with the commit", gate);
 });
 
 // A fake git that owns a set of worktree lanes. Answers the WT marker the factory script
