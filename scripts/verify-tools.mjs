@@ -1635,6 +1635,79 @@ test("the hook wiring check fails when the hook is missing or not executable", a
   record(wired.status === 0, "the hook check passes when wired to the tracked hooks dir", wired.stdout);
 });
 
+// A complete package copy inside a temp enclosing repo. The copied gate resolves the
+// enclosing repo from its own location, so the spawned gate inspects the copy, never the
+// real checkout. Temp repos are created with git init -b and cleaned with the workspace dir.
+function tempPackageCopy(outer, name) {
+  const pkg = path.join(outer, name);
+  fs.cpSync(fileURLToPath(new URL("..", import.meta.url)), pkg, {
+    recursive: true,
+    filter: (src) => path.basename(src) !== ".git",
+  });
+  runGit(pkg, ["init", "-q", "-b", "main"]);
+  runGit(pkg, ["config", "user.name", "Test Dev"]);
+  runGit(pkg, ["config", "user.email", "dev@example.com"]);
+  runGit(pkg, ["config", "core.hooksPath", path.join(pkg, "scripts", "hooks")]);
+  runGit(pkg, ["add", "-A"]);
+  runGit(pkg, ["commit", "-q", "-m", "feat(factory): seed the package"]);
+  return pkg;
+}
+
+test("the gate checks the enclosing repo and names a bypassed commit there", async () => {
+  if (process.env.FACTORY_GATE_NESTED) return; // the gate's nested tool run must not respawn the gate
+  const roleEnv = {
+    GIT_AUTHOR_NAME: "factory-head",
+    GIT_AUTHOR_EMAIL: "head@factory.local",
+    GIT_COMMITTER_NAME: "factory-head",
+    GIT_COMMITTER_EMAIL: "head@factory.local",
+  };
+  const gate = (pkg) => path.join(pkg, "scripts", "verify-factory.sh");
+  const spawnGate = (pkg) =>
+    spawnSync("bash", [gate(pkg)], {
+      encoding: "utf8",
+      cwd: pkg,
+      env: { ...cleanEnv(), FACTORY_GATE_NESTED: "1" },
+    });
+
+  // Bad sibling: the enclosing repo's branch carries a --no-verify role commit.
+  const badOuter = workspace();
+  runGit(badOuter, ["init", "-q", "-b", "main"]);
+  runGit(badOuter, ["config", "user.name", "Test Dev"]);
+  runGit(badOuter, ["config", "user.email", "dev@example.com"]);
+  const badPkg = tempPackageCopy(badOuter, "pkg");
+  runGit(badOuter, ["config", "core.hooksPath", path.join(badPkg, "scripts", "hooks")]);
+  fs.writeFileSync(path.join(badOuter, "seed.txt"), "s\n");
+  runGit(badOuter, ["add", "seed.txt"]);
+  runGit(badOuter, ["commit", "-q", "-m", "feat(factory): seed"]);
+  runGit(badOuter, ["checkout", "-q", "-b", "lane"]);
+  fs.writeFileSync(path.join(badOuter, "sneak.txt"), "x\n");
+  runGit(badOuter, ["add", "sneak.txt"]);
+  runGit(badOuter, ["commit", "-q", "--no-verify", "-m", "feat(factory): sneak a commit"], roleEnv);
+  const badGate = spawnGate(badPkg);
+  record(badGate.status !== 0, "the gate fails when the enclosing repo carries a bypassed commit", `status ${badGate.status}`);
+  record(
+    badGate.stdout.includes("FAIL: enclosing pre-merge range check"),
+    "the gate fails the enclosing range check",
+    badGate.stdout.slice(-400),
+  );
+  record(badGate.stdout.includes("factory-head"), "the gate names the enclosing repo's offending identity", badGate.stdout.slice(-400));
+
+  // Clean sibling: the enclosing repo's branch holds only hook-passing commits.
+  const cleanOuter = workspace();
+  runGit(cleanOuter, ["init", "-q", "-b", "main"]);
+  runGit(cleanOuter, ["config", "user.name", "Test Dev"]);
+  runGit(cleanOuter, ["config", "user.email", "dev@example.com"]);
+  const cleanPkg = tempPackageCopy(cleanOuter, "pkg");
+  runGit(cleanOuter, ["config", "core.hooksPath", path.join(cleanPkg, "scripts", "hooks")]);
+  fs.writeFileSync(path.join(cleanOuter, "seed.txt"), "s\n");
+  runGit(cleanOuter, ["add", "seed.txt"]);
+  runGit(cleanOuter, ["commit", "-q", "-m", "feat(factory): seed"]);
+  const cleanGate = spawnGate(cleanPkg);
+  record(cleanGate.status === 0, "the gate passes when the enclosing repo is clean", `status ${cleanGate.status}`);
+  record(cleanGate.stdout.includes("PASS: enclosing hook wiring check"), "the clean sibling passes the enclosing hook check", cleanGate.stdout.slice(-300));
+  record(cleanGate.stdout.includes("PASS: enclosing pre-merge range check"), "the clean sibling passes the enclosing range check", cleanGate.stdout.slice(-300));
+});
+
 // A fake git that owns a set of worktree lanes. Answers the WT marker the factory script
 // prints, registers lanes on add, and drops them on remove. CHECK scripts fall through to
 // the given check stub; anything else behaves like a normal repo.

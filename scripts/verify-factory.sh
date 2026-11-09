@@ -125,6 +125,36 @@ if command -v node >/dev/null 2>&1; then
   else
     ok "pre-merge range check skipped: repository has no commits"
   fi
+  # The factory's base branch is the enclosing repo (where gitlink bumps and docs commits
+  # land), not the package repo. Range-check it too so a --no-verify bypass there cannot
+  # reach the base branch. Skip silently for a standalone clone (same toplevel or none).
+  ENCLOSING="$(git -C "$ROOT/.." rev-parse --show-toplevel 2>/dev/null || echo "")"
+  if [ -n "$ENCLOSING" ] && [ "$ENCLOSING" != "$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || echo "")" ]; then
+    if node "$GUARD" --hooks "$ENCLOSING" >/tmp/factory-enclosing-hooks.log 2>&1; then
+      ok "enclosing hook wiring check ($(cat /tmp/factory-enclosing-hooks.log))"
+    else
+      no "enclosing hook wiring check ($(head -n 1 /tmp/factory-enclosing-hooks.log))"
+    fi
+    # Resolve the enclosing base independently: the package's base must not be reused.
+    # With no remote, fall back to local main/master; HEAD when neither exists.
+    EBASE="$(git -C "$ENCLOSING" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo "")"
+    if [ -z "$EBASE" ] || ! git -C "$ENCLOSING" rev-parse --verify --quiet "$EBASE^{commit}" >/dev/null 2>&1; then
+      if git -C "$ENCLOSING" rev-parse --verify --quiet "origin/main^{commit}" >/dev/null 2>&1; then EBASE="origin/main";
+      elif git -C "$ENCLOSING" rev-parse --verify --quiet "origin/master^{commit}" >/dev/null 2>&1; then EBASE="origin/master";
+      elif git -C "$ENCLOSING" rev-parse --verify --quiet "main^{commit}" >/dev/null 2>&1; then EBASE="main";
+      elif git -C "$ENCLOSING" rev-parse --verify --quiet "master^{commit}" >/dev/null 2>&1; then EBASE="master";
+      else EBASE="HEAD"; fi
+    fi
+    if git -C "$ENCLOSING" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null 2>&1; then
+      if node "$GUARD" --range "$EBASE..HEAD" "$ENCLOSING" >/tmp/factory-enclosing-range.log 2>&1; then
+        ok "enclosing pre-merge range check ($(tail -n 1 /tmp/factory-enclosing-range.log))"
+      else
+        no "enclosing pre-merge range check ($(head -n 1 /tmp/factory-enclosing-range.log))"
+      fi
+    else
+      ok "enclosing pre-merge range check skipped: repository has no commits"
+    fi
+  fi
   printf '%s\n' "$(node "$GUARD" --example)" >/tmp/factory-example-msg.txt
   if node "$GUARD" --message-file /tmp/factory-example-msg.txt >/tmp/factory-example.log 2>&1; then
     ok "the printed example passes the guard ($(cat /tmp/factory-example.log))"
