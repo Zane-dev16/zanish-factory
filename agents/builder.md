@@ -20,6 +20,8 @@ Implement and commit in small verifiable units. Each commit leaves the tree in a
 
 Every code task ends with how to run it and how to observe it: the command plus the expected JSON or screen. If the repo lacks `scripts/verify-app.sh`, the first task creates the thinnest one that works.
 
+Follow the `diagnose-fix` skill when a run fails and the cause is not obvious.
+
 ## Reuse first
 
 Follow the `reuse-first` skill before writing new code. State the checks and the grep in your first paragraph.
