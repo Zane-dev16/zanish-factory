@@ -1828,6 +1828,11 @@ test("the gate checks the enclosing repo and names a bypassed commit there", asy
   record(cleanGate.status === 0, "the gate passes when the enclosing repo is clean", `status ${cleanGate.status}`);
   record(cleanGate.stdout.includes("PASS: enclosing hook wiring check"), "the clean sibling passes the enclosing hook check", cleanGate.stdout.slice(-300));
   record(cleanGate.stdout.includes("PASS: enclosing pre-merge range check"), "the clean sibling passes the enclosing range check", cleanGate.stdout.slice(-300));
+  record(
+    cleanGate.stdout.includes("PASS: pre-merge range check (range clean: no commits in range)"),
+    "a resolved base with zero commits stays a pass",
+    cleanGate.stdout.slice(-300),
+  );
 });
 
 test("the gate counts commits against a resolved local base when no remote exists", async () => {

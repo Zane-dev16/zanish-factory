@@ -6,6 +6,7 @@ pass=0
 fail=0
 ok() { pass=$((pass + 1)); echo "PASS: $1"; }
 no() { fail=$((fail + 1)); echo "FAIL: $1"; }
+skip() { echo "SKIP: $1"; }
 has() { grep -qF "$2" "$1" 2>/dev/null; }
 
 EXT="$ROOT/extensions/factory.ts"
@@ -104,6 +105,12 @@ has "$ROOT/agents/builder.md" 'commit-protocol' && ok "builder references the co
 has "$ROOT/agents/head.md" 'commit-protocol' && ok "head references the commit protocol" || no "head references the commit protocol"
 has "$ROOT/agents/head.md" 'Catalog isolation' && ok "head states the catalog isolation limit" || no "head states the catalog isolation limit"
 
+has "$GUARD" '.pi/factory.json' && ok "guard resolves the recorded identity config" || no "guard resolves the recorded identity config"
+! has "$GUARD" 'ROLE_RE' && ok "guard has no role/bot blocklist" || no "guard has no role/bot blocklist"
+has "$GUARD" 'recorded factory identity' && ok "guard compares against the recorded identity" || no "guard compares against the recorded identity"
+has "$ROOT/scripts/verify-factory.sh" 'no base branch' && ok "an unresolvable base skips instead of passing" || no "an unresolvable base skips instead of passing"
+has "$EXT" 'user.name' && ok "/setup-factory reads the repo identity from git config" || no "/setup-factory reads the repo identity from git config"
+
 if command -v node >/dev/null 2>&1; then
   if node "$GUARD" --hooks >/tmp/factory-hooks.log 2>&1; then
     ok "hook wiring check ($(cat /tmp/factory-hooks.log))"
@@ -114,10 +121,14 @@ if command -v node >/dev/null 2>&1; then
   if [ -z "$BASE" ] || ! git -C "$ROOT" rev-parse --verify --quiet "$BASE^{commit}" >/dev/null 2>&1; then
     if git -C "$ROOT" rev-parse --verify --quiet "origin/main^{commit}" >/dev/null 2>&1; then BASE="origin/main";
     elif git -C "$ROOT" rev-parse --verify --quiet "origin/master^{commit}" >/dev/null 2>&1; then BASE="origin/master";
-    else BASE="HEAD"; fi
+    elif git -C "$ROOT" rev-parse --verify --quiet "main^{commit}" >/dev/null 2>&1; then BASE="main";
+    elif git -C "$ROOT" rev-parse --verify --quiet "master^{commit}" >/dev/null 2>&1; then BASE="master";
+    else BASE=""; fi
   fi
   if git -C "$ROOT" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null 2>&1; then
-    if node "$GUARD" --range "$BASE..HEAD" >/tmp/factory-range.log 2>&1; then
+    if [ -z "$BASE" ]; then
+      skip "pre-merge range check: no base branch (origin/HEAD, origin/main, origin/master, main, master) to measure"
+    elif node "$GUARD" --range "$BASE..HEAD" >/tmp/factory-range.log 2>&1; then
       ok "pre-merge range check ($(tail -n 1 /tmp/factory-range.log))"
     else
       no "pre-merge range check ($(tail -n 1 /tmp/factory-range.log))"
@@ -143,10 +154,12 @@ if command -v node >/dev/null 2>&1; then
       elif git -C "$ENCLOSING" rev-parse --verify --quiet "origin/master^{commit}" >/dev/null 2>&1; then EBASE="origin/master";
       elif git -C "$ENCLOSING" rev-parse --verify --quiet "main^{commit}" >/dev/null 2>&1; then EBASE="main";
       elif git -C "$ENCLOSING" rev-parse --verify --quiet "master^{commit}" >/dev/null 2>&1; then EBASE="master";
-      else EBASE="HEAD"; fi
+      else EBASE=""; fi
     fi
     if git -C "$ENCLOSING" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null 2>&1; then
-      if node "$GUARD" --range "$EBASE..HEAD" "$ENCLOSING" >/tmp/factory-enclosing-range.log 2>&1; then
+      if [ -z "$EBASE" ]; then
+        skip "enclosing pre-merge range check: no base branch (origin/HEAD, origin/main, origin/master, main, master) to measure"
+      elif node "$GUARD" --range "$EBASE..HEAD" "$ENCLOSING" >/tmp/factory-enclosing-range.log 2>&1; then
         ok "enclosing pre-merge range check ($(tail -n 1 /tmp/factory-enclosing-range.log))"
       else
         no "enclosing pre-merge range check ($(head -n 1 /tmp/factory-enclosing-range.log))"
