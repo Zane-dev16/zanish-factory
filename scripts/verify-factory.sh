@@ -112,10 +112,9 @@ if command -v node >/dev/null 2>&1; then
   fi
   BASE="$(git -C "$ROOT" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo "")"
   if [ -z "$BASE" ] || ! git -C "$ROOT" rev-parse --verify --quiet "$BASE^{commit}" >/dev/null 2>&1; then
-    BASE="$(git -C "$ROOT" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo "")"
-  fi
-  if [ -z "$BASE" ] || ! git -C "$ROOT" rev-parse --verify --quiet "$BASE^{commit}" >/dev/null 2>&1; then
-    if git -C "$ROOT" rev-parse --verify --quiet "origin/main^{commit}" >/dev/null 2>&1; then BASE="origin/main"; else BASE="HEAD"; fi
+    if git -C "$ROOT" rev-parse --verify --quiet "origin/main^{commit}" >/dev/null 2>&1; then BASE="origin/main";
+    elif git -C "$ROOT" rev-parse --verify --quiet "origin/master^{commit}" >/dev/null 2>&1; then BASE="origin/master";
+    else BASE="HEAD"; fi
   fi
   if git -C "$ROOT" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null 2>&1; then
     if node "$GUARD" --range "$BASE..HEAD" >/tmp/factory-range.log 2>&1; then
