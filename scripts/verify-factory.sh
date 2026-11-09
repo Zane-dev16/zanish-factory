@@ -147,7 +147,7 @@ if command -v node >/dev/null 2>&1; then
       no "enclosing hook wiring check ($(head -n 1 /tmp/factory-enclosing-hooks.log))"
     fi
     # Resolve the enclosing base independently: the package's base must not be reused.
-    # With no remote, fall back to local main/master; HEAD when neither exists.
+    # With no remote, fall back to local main/master; when none resolves, the tail emits SKIP.
     EBASE="$(git -C "$ENCLOSING" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo "")"
     if [ -z "$EBASE" ] || ! git -C "$ENCLOSING" rev-parse --verify --quiet "$EBASE^{commit}" >/dev/null 2>&1; then
       if git -C "$ENCLOSING" rev-parse --verify --quiet "origin/main^{commit}" >/dev/null 2>&1; then EBASE="origin/main";

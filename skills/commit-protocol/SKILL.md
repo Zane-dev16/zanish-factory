@@ -1,6 +1,6 @@
 ---
 name: commit-protocol
-description: Factory commit protocol: identity from git config, conventional messages with a closed scope list, the tracked local hook, and the pre-merge range check.
+description: Factory commit protocol: the recorded factory identity in .pi/factory.json that git config must match, conventional messages with a closed scope list, the tracked local hook, and the pre-merge range check.
 ---
 
 # Commit protocol

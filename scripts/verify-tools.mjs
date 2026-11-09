@@ -1574,6 +1574,35 @@ test("the guard accepts the recorded identity in hook and range mode", async () 
   record(range.status === 0, "range mode passes when author and committer equal the recorded identity", range.stdout);
 });
 
+test("the guard resolves a relative repo argument before the ancestor walk", async () => {
+  const repo = tempGitRepo();
+  const rel = path.basename(repo);
+  const parent = path.dirname(repo);
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  fs.writeFileSync(path.join(repo, "file.txt"), "x\n");
+  runGit(repo, ["add", "file.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): second"]);
+  const range = runGuard(["--range", "HEAD~1..HEAD", rel], parent);
+  record(range.status === 0, "range mode walks a relative repo to the recorded identity", range.stdout);
+
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  const missing = runGuard(["--range", "HEAD..HEAD", rel], parent);
+  record(missing.status !== 0, "a relative repo without a config fails closed", `status ${missing.status}`);
+  record(
+    missing.stdout.includes(`no factory identity in ${path.join(repo, ".pi", "factory.json")}`),
+    "the rejection names the resolved absolute config path",
+    missing.stdout,
+  );
+  const reported = missing.stdout.match(/no factory identity in (\S+);/)?.[1] ?? "";
+  record(
+    !!reported && path.isAbsolute(reported),
+    "the rejection reports an absolute config path, never the relative input",
+    missing.stdout,
+  );
+});
+
 test("a missing, incomplete, or unreadable factory identity fails closed with a repair line", async () => {
   const repo = tempGitRepo();
   fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
@@ -1581,9 +1610,10 @@ test("a missing, incomplete, or unreadable factory identity fails closed with a 
   const noConfig = runGuard(["--message-file", path.join(repo, "MSG")], repo);
   record(noConfig.status !== 0, "hook mode refuses when no .pi/factory.json exists in the walk", `status ${noConfig.status}`);
   record(
-    noConfig.stdout.includes(`no factory identity in ${path.join(repo, ".pi", "factory.json")}`) &&
-      noConfig.stdout.includes('run /setup-factory or add {"identity":{"name":"...","email":"..."}} to .pi/factory.json'),
-    "the rejection carries the repair line and the missing path",
+    noConfig.stdout.includes(
+      `no factory identity in ${path.join(repo, ".pi", "factory.json")}; add {"identity":{"name":"...","email":"..."}} to .pi/factory.json, or run /setup-factory in a new workspace`,
+    ),
+    "the rejection carries the full repair line with the missing path",
     noConfig.stdout,
   );
   record(noConfig.stdout.includes("Valid example:"), "rejection prints a valid example", noConfig.stdout);
@@ -1597,7 +1627,11 @@ test("a missing, incomplete, or unreadable factory identity fails closed with a 
   fs.writeFileSync(path.join(repo, ".pi", "factory.json"), "{not json");
   const unreadable = runGuard(["--message-file", path.join(repo, "MSG")], repo);
   record(unreadable.status !== 0, "an unreadable config fails closed, not skipped", `status ${unreadable.status}`);
-  record(unreadable.stdout.includes("run /setup-factory"), "the unreadable rejection carries the repair line", unreadable.stdout);
+  record(
+    unreadable.stdout.includes('add {"identity":{"name":"...","email":"..."}} to .pi/factory.json, or run /setup-factory in a new workspace'),
+    "the unreadable rejection carries the repair line",
+    unreadable.stdout,
+  );
 
   fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
   const range = runGuard(["--range", "HEAD..HEAD", repo], repo);

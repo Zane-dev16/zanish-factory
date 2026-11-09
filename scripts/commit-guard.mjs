@@ -44,16 +44,19 @@ function configValue(repo, key) {
   }
 }
 
-const IDENTITY_REPAIR = `run /setup-factory or add {"identity":{"name":"...","email":"..."}} to .pi/factory.json`;
+const IDENTITY_REPAIR = `add {"identity":{"name":"...","email":"..."}} to .pi/factory.json, or run /setup-factory in a new workspace`;
 
 /**
  * Resolve the recorded factory identity for the repo: the nearest .pi/factory.json at the repo
  * toplevel or in an ancestor directory. A bounded walk (WALK_DEPTH ancestors), no filesystem
- * scan. Missing config, unreadable config, and an incomplete identity all fail closed.
+ * scan. The repo path is resolved to an absolute directory first, so a relative argument walks
+ * from the caller's cwd and every reported path is absolute. Missing config, unreadable
+ * config, and an incomplete identity all fail closed.
  * @param {string} repo @returns {{ identity: {name: string, email: string}, configPath: string } | { error: string }}
  */
 function recordedIdentity(repo) {
-  let dir = repo;
+  const start = path.resolve(repo);
+  let dir = start;
   for (let depth = 0; depth <= WALK_DEPTH; depth++) {
     const candidate = path.join(dir, CONFIG_REL);
     let config = null;
@@ -72,7 +75,7 @@ function recordedIdentity(repo) {
     if (parent === dir) break;
     dir = parent;
   }
-  return { error: `no factory identity in ${path.join(repo, CONFIG_REL)}; ${IDENTITY_REPAIR}` };
+  return { error: `no factory identity in ${path.join(start, CONFIG_REL)}; ${IDENTITY_REPAIR}` };
 }
 
 /**
