@@ -45,6 +45,7 @@ configured identity. A clean range passes; a bad one fails the gate.
 
 ## Honest limit
 
-Catalog isolation is guaranteed: a role-private skill delivered by path does not appear in the
-shared skill list. That is all it is — a child with `read` can still open a file whose path a
-brief gives it. Do not claim stronger isolation.
+Catalog isolation is the guarantee: a role-private skill delivered by path never enters the
+shared skill list, so a child receives it only when a brief names it. It is not a filesystem
+boundary: a child with read or bash can still find and open the file, from a briefed path or
+by searching the checkout. Do not claim stronger isolation.
