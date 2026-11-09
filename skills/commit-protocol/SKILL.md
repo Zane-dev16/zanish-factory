@@ -40,8 +40,8 @@ the installer from that checkout so `core.hooksPath` never dangles.
 The configured gate (`scripts/verify-factory.sh`) runs
 `node scripts/commit-guard.mjs --range <base>..HEAD` and `--hooks` before any merge. The range
 check re-checks every commit in the range — including ones made with `--no-verify` or outside
-the normal path — and rejects any commit whose author or committer is not the repository's
-configured identity. A clean range passes; a bad one fails the gate.
+the normal path — and rejects any commit whose author or committer is not the recorded factory
+identity. A clean range passes; a bad one fails the gate.
 
 ## Honest limit
 

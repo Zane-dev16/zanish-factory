@@ -170,7 +170,11 @@ function withCheck(dir, command = "npm test") {
   fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
   fs.writeFileSync(
     path.join(dir, ".pi", "factory.json"),
-    `${JSON.stringify({ scopeDir: dir, check: { command } }, null, 2)}\n`,
+    `${JSON.stringify(
+      { scopeDir: dir, check: { command }, identity: { name: "Test Dev", email: "dev@example.com" } },
+      null,
+      2,
+    )}\n`,
   );
 }
 
@@ -1488,14 +1492,24 @@ test("the commit protocol is not registered in pi.skills", () => {
   record(skills.length >= 1, "pi.skills still registers the shared role skills", String(skills.length));
 });
 
-// Guard fixtures: real temp git repos checked by the real guard. Identity in these repos is a
-// neutral test identity; the guard reads whatever git config says, never a hardcoded name.
+// Guard fixtures: real temp git repos checked by the real guard. Identity in these repos is
+// the recorded factory identity: git config and the seeded .pi/factory.json carry the same
+// neutral test identity, so any other config or commit identity is a plain mismatch.
+function seedIdentity(dir, name = "Test Dev", email = "dev@example.com") {
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, ".pi", "factory.json"),
+    `${JSON.stringify({ identity: { name, email } }, null, 2)}\n`,
+  );
+}
+
 function tempGitRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-guard-"));
   dirs.push(dir);
   runGit(dir, ["init", "-q", "-b", "main"]);
   runGit(dir, ["config", "user.name", "Test Dev"]);
   runGit(dir, ["config", "user.email", "dev@example.com"]);
+  seedIdentity(dir);
   return dir;
 }
 
@@ -1519,15 +1533,121 @@ function cleanEnv() {
   return env;
 }
 
-test("the guard rejects a role identity in hook mode", async () => {
+test("a role-shaped identity is a plain mismatch against the recorded identity", async () => {
   const repo = tempGitRepo();
-  runGit(repo, ["config", "user.name", "factory-builder"]);
-  runGit(repo, ["config", "user.email", "builder@factory.local"]);
-  fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): add the thing\n");
-  const res = runGuard(["--message-file", path.join(repo, "MSG")], repo);
-  record(res.status !== 0, "guard rejects a role identity", `status ${res.status}`);
-  record(res.stdout.includes("factory-builder"), "rejection names the role identity", res.stdout);
-  record(res.stdout.includes("Valid example:"), "rejection prints a valid example", res.stdout);
+  fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): clean subject\n");
+  for (const [name, email] of [
+    ["factory.head", "head@factory.local"],
+    ["factory-head", "head@factory.local"],
+    ["Test Dev", "factory-head@factory.local"],
+    ["Alice Dev", "dev@example.com"],
+    ["Test Dev", "alice@example.com"],
+  ]) {
+    runGit(repo, ["config", "user.name", name]);
+    runGit(repo, ["config", "user.email", email]);
+    const res = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+    record(res.status !== 0, `hook mode refuses ${name} <${email}> as a plain mismatch`, `status ${res.status}`);
+    record(
+      res.stdout.includes(
+        `git config identity ${name} <${email}> is not the recorded factory identity Test Dev <dev@example.com>`,
+      ),
+      "the rejection names both the got and the recorded identities",
+      res.stdout,
+    );
+    record(res.stdout.includes("Valid example:"), "rejection prints a valid example", res.stdout);
+  }
+});
+
+test("the guard accepts the recorded identity in hook and range mode", async () => {
+  const repo = tempGitRepo();
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
+  fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): clean subject\n");
+  const hook = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(hook.status === 0, "hook mode passes when git config equals the recorded identity", hook.stdout);
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  fs.writeFileSync(path.join(repo, "file.txt"), "x\n");
+  runGit(repo, ["add", "file.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): second"]);
+  const range = runGuard(["--range", "HEAD~1..HEAD", repo], repo);
+  record(range.status === 0, "range mode passes when author and committer equal the recorded identity", range.stdout);
+});
+
+test("a missing, incomplete, or unreadable factory identity fails closed with a repair line", async () => {
+  const repo = tempGitRepo();
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): clean subject\n");
+  const noConfig = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(noConfig.status !== 0, "hook mode refuses when no .pi/factory.json exists in the walk", `status ${noConfig.status}`);
+  record(
+    noConfig.stdout.includes(`no factory identity in ${path.join(repo, ".pi", "factory.json")}`) &&
+      noConfig.stdout.includes('run /setup-factory or add {"identity":{"name":"...","email":"..."}} to .pi/factory.json'),
+    "the rejection carries the repair line and the missing path",
+    noConfig.stdout,
+  );
+  record(noConfig.stdout.includes("Valid example:"), "rejection prints a valid example", noConfig.stdout);
+
+  fs.mkdirSync(path.join(repo, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  const incomplete = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(incomplete.status !== 0, "an incomplete identity fails closed, not skipped", `status ${incomplete.status}`);
+  record(incomplete.stdout.includes("no factory identity in"), "the incomplete rejection names the config path", incomplete.stdout);
+
+  fs.writeFileSync(path.join(repo, ".pi", "factory.json"), "{not json");
+  const unreadable = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(unreadable.status !== 0, "an unreadable config fails closed, not skipped", `status ${unreadable.status}`);
+  record(unreadable.stdout.includes("run /setup-factory"), "the unreadable rejection carries the repair line", unreadable.stdout);
+
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  const range = runGuard(["--range", "HEAD..HEAD", repo], repo);
+  record(range.status !== 0, "range mode refuses too when the identity is missing", `status ${range.status}`);
+});
+
+test("/setup-factory records the repo identity and prints it", async () => {
+  const dir = tempGitRepo();
+  fs.rmSync(path.join(dir, ".pi"), { recursive: true, force: true });
+  const logs = [];
+  const orig = console.log;
+  console.log = (...a) => logs.push(a.join(" "));
+  try {
+    const { run } = harness(dir);
+    await run("setup-factory");
+  } finally {
+    console.log = orig;
+  }
+  const config = readConfig(dir);
+  record(
+    config.identity?.name === "Test Dev" && config.identity?.email === "dev@example.com",
+    "setup records the git config identity",
+    JSON.stringify(config.identity),
+  );
+  record(
+    logs.join("\n").includes("Identity: Test Dev <dev@example.com>"),
+    "setup prints the recorded identity in the summary",
+    logs.join("\n"),
+  );
+});
+
+test("/setup-factory without a git identity omits the field and says how to set it", async () => {
+  const dir = workspace();
+  fakeRepo(dir); // not a git repo, so git config has nothing to read
+  const logs = [];
+  const orig = console.log;
+  console.log = (...a) => logs.push(a.join(" "));
+  try {
+    const { run } = harness(dir);
+    await run("setup-factory");
+  } finally {
+    console.log = orig;
+  }
+  const config = readConfig(dir);
+  record(!("identity" in config), "setup omits the identity field when git config has none", JSON.stringify(Object.keys(config)));
+  record(
+    logs.join("\n").includes('git config user.name "..."'),
+    "setup prints how to set the identity",
+    logs.join("\n"),
+  );
 });
 
 test("the guard rejects a bad subject and prints a valid example", async () => {
@@ -1674,6 +1794,7 @@ test("the gate checks the enclosing repo and names a bypassed commit there", asy
   runGit(badOuter, ["init", "-q", "-b", "main"]);
   runGit(badOuter, ["config", "user.name", "Test Dev"]);
   runGit(badOuter, ["config", "user.email", "dev@example.com"]);
+  seedIdentity(badOuter);
   const badPkg = tempPackageCopy(badOuter, "pkg");
   runGit(badOuter, ["config", "core.hooksPath", path.join(badPkg, "scripts", "hooks")]);
   fs.writeFileSync(path.join(badOuter, "seed.txt"), "s\n");
@@ -1697,6 +1818,7 @@ test("the gate checks the enclosing repo and names a bypassed commit there", asy
   runGit(cleanOuter, ["init", "-q", "-b", "main"]);
   runGit(cleanOuter, ["config", "user.name", "Test Dev"]);
   runGit(cleanOuter, ["config", "user.email", "dev@example.com"]);
+  seedIdentity(cleanOuter);
   const cleanPkg = tempPackageCopy(cleanOuter, "pkg");
   runGit(cleanOuter, ["config", "core.hooksPath", path.join(cleanPkg, "scripts", "hooks")]);
   fs.writeFileSync(path.join(cleanOuter, "seed.txt"), "s\n");
@@ -1706,6 +1828,83 @@ test("the gate checks the enclosing repo and names a bypassed commit there", asy
   record(cleanGate.status === 0, "the gate passes when the enclosing repo is clean", `status ${cleanGate.status}`);
   record(cleanGate.stdout.includes("PASS: enclosing hook wiring check"), "the clean sibling passes the enclosing hook check", cleanGate.stdout.slice(-300));
   record(cleanGate.stdout.includes("PASS: enclosing pre-merge range check"), "the clean sibling passes the enclosing range check", cleanGate.stdout.slice(-300));
+});
+
+test("the gate counts commits against a resolved local base when no remote exists", async () => {
+  if (process.env.FACTORY_GATE_NESTED) return; // the gate's nested tool run must not respawn the gate
+  const outer = workspace();
+  runGit(outer, ["init", "-q", "-b", "main"]);
+  runGit(outer, ["config", "user.name", "Test Dev"]);
+  runGit(outer, ["config", "user.email", "dev@example.com"]);
+  seedIdentity(outer);
+  const pkg = tempPackageCopy(outer, "pkg");
+  runGit(outer, ["config", "core.hooksPath", path.join(pkg, "scripts", "hooks")]);
+  fs.writeFileSync(path.join(outer, "seed.txt"), "s\n");
+  runGit(outer, ["add", "seed.txt"]);
+  runGit(outer, ["commit", "-q", "-m", "feat(factory): seed"]);
+  // Package work ahead of local main with no remote at all: the base must resolve to main,
+  // so the range is main..work and the gate must count the two commits, not measure nothing.
+  runGit(pkg, ["checkout", "-q", "-b", "work"]);
+  fs.writeFileSync(path.join(pkg, "a.txt"), "a\n");
+  runGit(pkg, ["add", "a.txt"]);
+  runGit(pkg, ["commit", "-q", "-m", "feat(factory): first ahead"]);
+  fs.writeFileSync(path.join(pkg, "b.txt"), "b\n");
+  runGit(pkg, ["add", "b.txt"]);
+  runGit(pkg, ["commit", "-q", "-m", "feat(factory): second ahead"]);
+  const gate = spawnSync("bash", [path.join(pkg, "scripts", "verify-factory.sh")], {
+    encoding: "utf8",
+    cwd: pkg,
+    env: { ...cleanEnv(), FACTORY_GATE_NESTED: "1" },
+  });
+  record(gate.status === 0, "the gate passes with a resolved local base", `status ${gate.status}`);
+  record(
+    gate.stdout.includes("PASS: pre-merge range check (range clean: 2 commit(s) checked)"),
+    "the range check counts the commits ahead of local main, not an empty range",
+    gate.stdout.slice(-600),
+  );
+});
+
+test("an unresolvable base skips the range check instead of passing it", async () => {
+  if (process.env.FACTORY_GATE_NESTED) return; // the gate's nested tool run must not respawn the gate
+  const outer = workspace();
+  runGit(outer, ["init", "-q", "-b", "work"]);
+  runGit(outer, ["config", "user.name", "Test Dev"]);
+  runGit(outer, ["config", "user.email", "dev@example.com"]);
+  seedIdentity(outer);
+  const pkg = tempPackageCopy(outer, "pkg");
+  runGit(outer, ["config", "core.hooksPath", path.join(pkg, "scripts", "hooks")]);
+  fs.writeFileSync(path.join(outer, "seed.txt"), "s\n");
+  runGit(outer, ["add", "seed.txt"]);
+  runGit(outer, ["commit", "-q", "-m", "feat(factory): seed"]);
+  // Package repo with commits and no main/master and no remote: no base branch resolves.
+  runGit(pkg, ["checkout", "-q", "-b", "work"]);
+  runGit(pkg, ["branch", "-D", "main"]);
+  fs.writeFileSync(path.join(pkg, "a.txt"), "a\n");
+  runGit(pkg, ["add", "a.txt"]);
+  runGit(pkg, ["commit", "-q", "-m", "feat(factory): only ahead"]);
+  const gate = spawnSync("bash", [path.join(pkg, "scripts", "verify-factory.sh")], {
+    encoding: "utf8",
+    cwd: pkg,
+    env: { ...cleanEnv(), FACTORY_GATE_NESTED: "1" },
+  });
+  record(gate.status === 0, "the gate still passes overall when no base branch resolves", `status ${gate.status}`);
+  record(
+    gate.stdout.includes(
+      "SKIP: pre-merge range check: no base branch (origin/HEAD, origin/main, origin/master, main, master) to measure",
+    ),
+    "an unresolvable package base prints SKIP",
+    gate.stdout.slice(-800),
+  );
+  record(
+    !gate.stdout.includes("PASS: pre-merge range check"),
+    "an unresolvable package base never claims a clean range",
+    gate.stdout.slice(-800),
+  );
+  record(
+    gate.stdout.includes("SKIP: enclosing pre-merge range check: no base branch"),
+    "an unresolvable enclosing base prints SKIP too",
+    gate.stdout.slice(-800),
+  );
 });
 
 // A fake git that owns a set of worktree lanes. Answers the WT marker the factory script

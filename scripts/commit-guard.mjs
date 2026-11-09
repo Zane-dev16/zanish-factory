@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 // Factory commit guard: one validator behind the commit-msg hook and the pre-merge gate.
 //
-//   --message-file <path>   hook mode: validate the staged message against this repo's config identity
+//   --message-file <path>   hook mode: validate the staged message against the recorded identity
 //   --range <base..head>    gate mode: validate every commit in the range, identity included
 //   --hooks [repo]          wiring mode: fail unless core.hooksPath is the tracked hooks dir
 //   --example               print the valid example line (must itself pass the guard)
 //
-// Identity always comes from `git config` of the repo under test: never a hardcoded name or
-// email, never environment overrides. If identity env vars are set, the guard rejects instead
-// of honoring them. The identity and message expectations follow the standard-commit source at
-// /root/.agents/skills/standard-commit/SKILL.md; this file encodes only the checks.
+// Identity comes from the recorded factory config (the nearest .pi/factory.json at the repo
+// toplevel or in an ancestor directory): the guard compares git config and every commit against
+// that one recorded value, never a hardcoded name or email, never environment overrides. A
+// missing config or identity fails closed with a repair line. If identity env vars are set, the
+// guard rejects instead of honoring them. The message expectations follow the standard-commit
+// source at /root/.agents/skills/standard-commit/SKILL.md; this file encodes only the checks.
 
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -23,8 +25,8 @@ const TRACKED_HOOKS = path.join(HERE, "hooks");
 const EXAMPLE = "feat(factory): enforce the commit protocol";
 const TYPES = new Set(["feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"]);
 const SCOPES = new Set(["factory", "docs", "agents", "skills"]);
-const ROLE_RE = /^(factory[-_ ]?)?(head|builder|verifier|reviewer|planner|docs[-_ ]?updater|evaluator)$/i;
-const BOT_RE = /\b(bot|robot|agent|assistant|automation)\b/i;
+const CONFIG_REL = path.join(".pi", "factory.json");
+const WALK_DEPTH = 6; // repo toplevel plus up to 6 ancestors; the nested package sits ~5 levels deep
 
 /** @typedef {{ ok: boolean, reason: string }} Verdict */
 
@@ -42,20 +44,53 @@ function configValue(repo, key) {
   }
 }
 
-/** @param {string} repo @returns {{name: string, email: string}} throws when unset */
-function configuredIdentity(repo) {
+const IDENTITY_REPAIR = `run /setup-factory or add {"identity":{"name":"...","email":"..."}} to .pi/factory.json`;
+
+/**
+ * Resolve the recorded factory identity for the repo: the nearest .pi/factory.json at the repo
+ * toplevel or in an ancestor directory. A bounded walk (WALK_DEPTH ancestors), no filesystem
+ * scan. Missing config, unreadable config, and an incomplete identity all fail closed.
+ * @param {string} repo @returns {{ identity: {name: string, email: string}, configPath: string } | { error: string }}
+ */
+function recordedIdentity(repo) {
+  let dir = repo;
+  for (let depth = 0; depth <= WALK_DEPTH; depth++) {
+    const candidate = path.join(dir, CONFIG_REL);
+    let config = null;
+    try {
+      config = JSON.parse(fs.readFileSync(candidate, "utf8"));
+    } catch (e) {
+      if (e.code !== "ENOENT") return { error: `unreadable factory config at ${candidate}: ${e.message}; ${IDENTITY_REPAIR}` };
+    }
+    if (config !== null) {
+      const name = typeof config?.identity?.name === "string" ? config.identity.name.trim() : "";
+      const email = typeof config?.identity?.email === "string" ? config.identity.email.trim() : "";
+      if (!name || !email) return { error: `no factory identity in ${candidate}; ${IDENTITY_REPAIR}` };
+      return { identity: { name, email }, configPath: candidate };
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return { error: `no factory identity in ${path.join(repo, CONFIG_REL)}; ${IDENTITY_REPAIR}` };
+}
+
+/**
+ * The one identity a commit may carry: the recorded factory identity, with the repo's git
+ * config required to equal it exactly. Every other value is a plain mismatch.
+ * @param {string} repo @returns {{ name: string, email: string, configPath: string }} throws on any gap
+ */
+function checkedIdentity(repo) {
+  const recorded = recordedIdentity(repo);
+  if (recorded.error) throw new Error(recorded.error);
   const name = configValue(repo, "user.name");
   const email = configValue(repo, "user.email");
   if (!name || !email) throw new Error(`git config user.name and user.email must both be set in ${repo}`);
-  return { name, email };
-}
-
-/** @param {string} name @param {string} email @returns {string | null} reason when role/bot, else null */
-function roleIdentityReason(name, email) {
-  if (ROLE_RE.test(name.trim())) return `identity "${name}" is a factory role, not the repository identity`;
-  if (BOT_RE.test(name)) return `identity "${name}" looks like a bot`;
-  if (/no-?reply/i.test(email) || BOT_RE.test(email)) return `email "${email}" looks like a bot`;
-  return null;
+  if (name !== recorded.identity.name || email !== recorded.identity.email)
+    throw new Error(
+      `git config identity ${name} <${email}> is not the recorded factory identity ${recorded.identity.name} <${recorded.identity.email}> from ${recorded.configPath}`,
+    );
+  return { ...recorded.identity, configPath: recorded.configPath };
 }
 
 /** @param {string} line @returns {Verdict} */
@@ -86,10 +121,10 @@ function reject(reason) {
   process.exit(1);
 }
 
-/** @param {{name: string, email: string}} identity @returns {string | null} reason when env overrides config, else null */
+/** @param {{name: string, email: string}} identity @returns {string | null} reason when env overrides the recorded identity, else null */
 function envOverrideReason(identity) {
   // Git itself exports GIT_AUTHOR_* to hooks; an override is only when an env value disagrees
-  // with the configured identity. Config stays the single source of truth.
+  // with the recorded identity. The recorded identity stays the single source of truth.
   const pairs = [
     ["GIT_AUTHOR_NAME", identity.name],
     ["GIT_COMMITTER_NAME", identity.name],
@@ -121,12 +156,10 @@ function checkMessageFile(file) {
   }
   let identity;
   try {
-    identity = configuredIdentity(repo);
+    identity = checkedIdentity(repo);
   } catch (e) {
     reject(e.message);
   }
-  const roleReason = roleIdentityReason(identity.name, identity.email);
-  if (roleReason) reject(roleReason);
   const envReason = envOverrideReason(identity);
   if (envReason) reject(envReason);
   const verdict = validateSubject(text.split(/\r?\n/, 1)[0]);
@@ -145,12 +178,10 @@ function checkMessageFile(file) {
 function checkRange(range, repo) {
   let identity;
   try {
-    identity = configuredIdentity(repo);
+    identity = checkedIdentity(repo);
   } catch (e) {
     reject(e.message);
   }
-  const roleReason = roleIdentityReason(identity.name, identity.email);
-  if (roleReason) reject(roleReason);
   let shas;
   try {
     shas = git(repo, ["rev-list", "--reverse", range]).split(/\r?\n/).filter(Boolean);
@@ -167,9 +198,9 @@ function checkRange(range, repo) {
     const fields = git(repo, ["log", "-1", "--format=%an%x1f%ae%x1f%cn%x1f%ce%x1f%s", sha]).split("\x1f");
     const [an, ae, cn, ce, s] = fields;
     if (an !== identity.name || ae !== identity.email)
-      reject(`${sha} author ${an} <${ae}> is not the repository's configured identity ${identity.name} <${identity.email}>`);
+      reject(`${sha} author ${an} <${ae}> is not the recorded factory identity ${identity.name} <${identity.email}>`);
     if (cn !== identity.name || ce !== identity.email)
-      reject(`${sha} committer ${cn} <${ce}> is not the repository's configured identity ${identity.name} <${identity.email}>`);
+      reject(`${sha} committer ${cn} <${ce}> is not the recorded factory identity ${identity.name} <${identity.email}>`);
     if (isMerge) continue;
     const verdict = validateSubject(s);
     if (!verdict.ok) reject(`${sha}: ${verdict.reason}`);

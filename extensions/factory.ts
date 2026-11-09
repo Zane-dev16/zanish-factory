@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -125,6 +126,22 @@ function emit(ctx: any, text: string): void {
 
 function configPath(cwd: string): string {
   return path.join(cwd, CONFIG_REL);
+}
+
+// The recorded identity is read from the repo's git config once at setup time; the commit
+// guard later compares git config and every commit against that one recorded value.
+function gitConfigValue(cwd: string, key: string): string {
+  try {
+    return execFileSync("git", ["-C", cwd, "config", "--local", key], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function recordedIdentity(cwd: string): { name: string; email: string } | null {
+  const name = gitConfigValue(cwd, "user.name");
+  const email = gitConfigValue(cwd, "user.email");
+  return name && email ? { name, email } : null;
 }
 
 // Mode is a property of the directory, not of one session: every print-mode run is a new session,
@@ -577,7 +594,7 @@ function headSection(scopeDir: string, config: string, taskZero: string): string
     `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work: builders and verifiers are refused until that verdict is recorded. Then dispatch each role with launchAgent. A role's approval only counts after you dispatched that role.`,
     `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent records the role dispatch and returns the child launch; a failed spawn does not undo the dispatch; call it once per gated role, then issue the child launch it returns; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): launchAgent briefs carry that path and runCheck defaults to it, so never run git worktree add yourself and rarely pass cwd. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary. When this repo has a check, a verifier approval needs a passing check at that exact commit, run in the task's recorded lane (runCheck's default).`,
     `Skill scoping. launchAgent passes each role an explicit skill list and no child inherits the session's shared catalog: builder gets reuse-first, model-the-domain, diagnose-fix; head gets maintain-factory, addressing-blockers, create-verification; verifier, reviewer, planner, docs-updater, and evaluator get none. When a handoff asks you to issue the child launch yourself, pass exactly the skill value it gives you - never skill:true, never omit it. Catalog isolation is the guarantee: a role-private skill delivered by path never enters the shared skill list, so a child receives it only when a brief names it. It is not a filesystem boundary: a child with read or bash can still find and open the file, from a briefed path or by searching the checkout. Do not claim stronger isolation.`,
-    `Commit protocol: ${commitProtocolPath()}. Read it before any commit. It adds the closed scope list (factory, docs, agents, skills), the local hook, and the pre-merge range check to the identity and message standards of /root/.agents/skills/standard-commit/SKILL.md. Builders get this same path in their launch brief.`,
+    `Commit protocol: ${commitProtocolPath()}. Read it before any commit. It adds the recorded factory identity (the guard compares git config and every commit against the identity in .pi/factory.json), the closed scope list (factory, docs, agents, skills), the local hook, and the pre-merge range check to the identity and message standards of /root/.agents/skills/standard-commit/SKILL.md. Builders get this same path in their launch brief.`,
     `Code tasks open PRs and merge with gh without routine permission prompts.`,
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals, and architecture-sized work also needs a docs-updater approval. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop means setStatus(taskId,"abandoned") first, then cleanup: release worktrees, preserve work still needed, surface incomplete work. Never report completion falsely.`,
@@ -1372,6 +1389,15 @@ export default function factory(pi: ExtensionAPI): void {
       const facts = inspectRepo(ctx.cwd);
       const proposal = proposeFlow(facts);
       emit(ctx, flowText(facts, proposal));
+      const identity = recordedIdentity(ctx.cwd);
+      if (identity) {
+        emit(ctx, `Identity: ${identity.name} <${identity.email}>`);
+      } else {
+        emit(
+          ctx,
+          'No identity recorded: set git config user.name "..." and git config user.email "..." in this repo, then re-run /setup-factory to record it.',
+        );
+      }
 
       let roles = [...proposal.core, ...proposal.optional.map((o) => o.role)];
       if (ctx.hasUI) {
@@ -1400,6 +1426,7 @@ export default function factory(pi: ExtensionAPI): void {
         agents: ["head", ...roles],
         flow: { roles, optional, agreedAt: new Date().toISOString() },
         ...(facts.check ? { check: { command: facts.check } } : {}),
+        ...(identity ? { identity } : {}),
       };
       fs.writeFileSync(configPath(ctx.cwd), `${JSON.stringify(config, null, 2)}\n`);
       emit(ctx, `Factory created. Scope: ${scopeDir}. Flow: ${roles.join(", ")}.`);
