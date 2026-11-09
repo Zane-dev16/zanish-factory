@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -56,6 +57,26 @@ const TASKS_REL = path.join(".pi", "factory", "tasks");
 const TASK_ZERO_REL = ".pi/factory/task-zero.md";
 const MODE_ENTRY = "factory-mode";
 const DEFAULT_SUBAGENT = "delegate";
+
+// Per-role skill scoping: a child sees only the skills its role needs. launchAgent passes an
+// explicit list (or false for none) on every launch, so no child inherits the session's shared
+// catalog. The commit protocol is role-private, so it is delivered by path in the brief instead
+// of package.json pi.skills registration, which would publish it into the shared catalog.
+type RoleSkillPlan = { skills: string[] | false; protocol: boolean };
+const ROLE_SKILLS: Record<string, RoleSkillPlan> = {
+  builder: { skills: ["reuse-first", "model-the-domain", "diagnose-fix"], protocol: true },
+  head: { skills: ["maintain-factory", "addressing-blockers", "create-verification"], protocol: true },
+  verifier: { skills: false, protocol: false },
+  reviewer: { skills: false, protocol: false },
+  planner: { skills: false, protocol: false },
+  "docs-updater": { skills: false, protocol: false },
+  evaluator: { skills: false, protocol: false },
+};
+const PROTOCOL_SKILL_REL = "skills/commit-protocol/SKILL.md";
+
+function commitProtocolPath(): string {
+  return fileURLToPath(new URL(`../${PROTOCOL_SKILL_REL}`, import.meta.url));
+}
 const DEACTIVATING = [/^stop factory$/i, /^factory off$/i, /^exit factory$/i, /^factory stop$/i];
 const CORE_ROLES = ["builder", "verifier", "reviewer"];
 const CODE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".py", ".swift", ".go", ".rs", ".rb", ".java", ".kt", ".c", ".cpp", ".cs", ".vue", ".svelte"]);
@@ -555,6 +576,8 @@ function headSection(scopeDir: string, config: string, taskZero: string): string
     `Agreed roles for this repo: ${agreedRoles(config).join(", ")}. Optional roles are opted in for consequential requests; the human can override per request.`,
     `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work: builders and verifiers are refused until that verdict is recorded. Then dispatch each role with launchAgent. A role's approval only counts after you dispatched that role.`,
     `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent records the role dispatch and returns the child launch; a failed spawn does not undo the dispatch; call it once per gated role, then issue the child launch it returns; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): launchAgent briefs carry that path and runCheck defaults to it, so never run git worktree add yourself and rarely pass cwd. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary. When this repo has a check, a verifier approval needs a passing check at that exact commit, run in the task's recorded lane (runCheck's default).`,
+    `Skill scoping. launchAgent passes each role an explicit skill list and no child inherits the session's shared catalog: builder gets reuse-first, model-the-domain, diagnose-fix; head gets maintain-factory, addressing-blockers, create-verification; verifier, reviewer, planner, docs-updater, and evaluator get none. When a handoff asks you to issue the child launch yourself, pass exactly the skill value it gives you - never skill:true, never omit it. Catalog isolation is guaranteed; a child with read can still open a file whose path a brief gives it.`,
+    `Commit protocol: ${commitProtocolPath()}. Read it before any commit. It adds the closed scope list (factory, docs, agents, skills), the local hook, and the pre-merge range check to the identity and message standards of /root/.agents/skills/standard-commit/SKILL.md. Builders get this same path in their launch brief.`,
     `Code tasks open PRs and merge with gh without routine permission prompts.`,
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals, and architecture-sized work also needs a docs-updater approval. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop means setStatus(taskId,"abandoned") first, then cleanup: release worktrees, preserve work still needed, surface incomplete work. Never report completion falsely.`,
@@ -732,6 +755,8 @@ export default function factory(pi: ExtensionAPI): void {
       saveTask(state, params.taskId, task);
       const agentName = subagentName(ctx.cwd);
       const brief = roleBrief(params.role);
+      const plan = ROLE_SKILLS[params.role] ?? { skills: false, protocol: false };
+      const skillValue = plan.skills;
       // The lane travels with the brief, so a role never invents its own worktree.
       const lane = task.worktreePath
         ? `Task lane: do all file work inside ${task.worktreePath} (branch ${worktreeBranchFor(params.taskId)}). Do not create your own worktree.\n\n`
@@ -740,17 +765,26 @@ export default function factory(pi: ExtensionAPI): void {
       const verifierLine = verifierSkill
         ? `Verification skill: ${verifierSkill}. Read it and follow its Launch, Doctor, Drive, Evidence, and Cleanup steps against this task. A passing configured check is not verification by itself.\n\n`
         : "";
-      const composed = brief ? `${lane}${verifierLine}${brief}\n\n---\n\nAssignment: ${params.task}` : `${lane}${verifierLine}${params.task}`;
+      const protocolLine = plan.protocol
+        ? `Commit protocol: ${commitProtocolPath()}. Read it before any commit; the tracked commit-msg hook and the pre-merge range check enforce it.\n\n`
+        : "";
+      const skillLine = Array.isArray(plan.skills)
+        ? `Skills available to you: ${plan.skills.join(", ")}.\n\n`
+        : `Skills available to you: none; work from this brief and any skill delivered by path.\n\n`;
+      const composed = brief
+        ? `${lane}${protocolLine}${verifierLine}${skillLine}${brief}\n\n---\n\nAssignment: ${params.task}`
+        : `${lane}${protocolLine}${verifierLine}${skillLine}${params.task}`;
       const missing = brief ? "" : ` (no role brief found for ${params.role})`;
-      const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, and this exact task text:\n\n${composed}`;
-      const details = { taskId: params.taskId, role: params.role, dispatched: task.dispatched, directLaunch: { agent: agentName, task: composed } };
+      const skillInstruction = `skill=${JSON.stringify(skillValue)}`;
+      const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, ${skillInstruction}, and this exact task text:\n\n${composed}`;
+      const details = { taskId: params.taskId, role: params.role, dispatched: task.dispatched, directLaunch: { agent: agentName, task: composed, skill: skillValue } };
       // A child already failed in this process for this scope: retrying spends turns on a known wall.
       if (childLaunchFails.has(state.scopeDir))
         return textResult(`Nested spawn path unavailable in this process. Dispatch LATCHED for ${params.role}: approvals from this role are legal now. Do not retry the nested path; issue the direct launch below. ${handoff}`, details);
       try {
         // Foreground: the head needs the verdict in hand, and background children are a host
         // capability that can be missing. A blocked launch reports the raw result instead of nothing.
-        const outcome = await ctx.executeTool("subagent", { agent: agentName, task: composed, async: false });
+        const outcome = await ctx.executeTool("subagent", { agent: agentName, task: composed, async: false, skill: skillValue });
         if (outcome?.isError) {
           // pi-subagents registers `subagent` with exposure "model-only" on purpose: a nested call
           // would hide the child's progress and drop its `terminate`. So a tool cannot launch a child

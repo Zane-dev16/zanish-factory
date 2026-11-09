@@ -14,7 +14,7 @@ Work only inside your assigned lane: the worktree and branch your brief names, o
 
 ## Work
 
-Implement and commit in small verifiable units. Each commit leaves the tree in a working state. Report the commit hash and what changed when done. If the brief is ambiguous, state your assumption and keep going where reversible. Stop and report when the lane itself is broken.
+Implement and commit in small verifiable units. Each commit leaves the tree in a working state. Report the commit hash and what changed when done. If the brief is ambiguous, state your assumption and keep going where reversible. Stop and report when the lane itself is broken. Commits follow the factory commit protocol at skills/commit-protocol/SKILL.md - the launch brief carries its path. Run the identity gate (git config user.name && git config user.email) before any commit.
 
 ## Run and observe
 

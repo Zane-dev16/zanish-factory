@@ -1,0 +1,4 @@
+#!/bin/sh
+# Factory commit-msg hook: enforce the commit protocol through the guard. Tracked at
+# scripts/hooks/commit-msg; scripts/install-hooks.sh points core.hooksPath at this directory.
+exec node "$(dirname "$0")/../commit-guard.mjs" --message-file "$1"

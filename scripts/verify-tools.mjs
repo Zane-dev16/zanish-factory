@@ -3,14 +3,23 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const SRC_EXT = new URL("../extensions/factory.ts", import.meta.url);
+const GUARD = fileURLToPath(new URL("../scripts/commit-guard.mjs", import.meta.url));
+const TRACKED_HOOKS = fileURLToPath(new URL("../scripts/hooks", import.meta.url));
 
 function sandbox() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-mod-"));
   fs.mkdirSync(path.join(dir, "extensions"), { recursive: true });
   fs.copyFileSync(SRC_EXT, path.join(dir, "extensions", "factory.ts"));
   fs.cpSync(new URL("../agents/", import.meta.url), path.join(dir, "agents"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "skills", "commit-protocol"), { recursive: true });
+  fs.copyFileSync(
+    new URL("../skills/commit-protocol/SKILL.md", import.meta.url),
+    path.join(dir, "skills", "commit-protocol", "SKILL.md"),
+  );
   const candidates = [
     "/root/.pi/agent/npm/node_modules",
     ...String(process.env.FACTORY_HOST_MODULES || "").split(":"),
@@ -798,6 +807,8 @@ test("launch carries the role brief to a registered agent", async () => {
   record(!failed.includes("no text result"), "a failing child reports its message, not emptiness", failed);
   record(failed.includes("directly with the subagent tool"), "nested failure hands off a direct launch", failed.slice(0, 120));
   record(failed.includes("Assignment: MAKE-IT-FAIL"), "handoff carries the composed role brief", failed.slice(-120));
+  const skillNote = failed.match(/subagent tool: agent="delegate", async=false, (skill=\[[^\]]*\])/)?.[1] ?? "(missing)";
+  record(skillNote === 'skill=["reuse-first","model-the-domain","diagnose-fix"]', "handoff tells the head the exact skill value to pass", skillNote);
 
   const handedOff = readTaskFile(dir, "r2");
   record(
@@ -1412,6 +1423,216 @@ test("verifier launch carries the verification skill path", async () => {
   await call("launchAgent", { taskId: "vs1", role: "builder", task: "build it" });
   const builderSent = subagentCalls.filter((c) => c.name === "subagent").at(-1).args.task;
   record(!builderSent.includes("Verification skill:"), "builder brief carries no verification skill line", builderSent.slice(0, 200));
+});
+
+test("builder launch carries the commit protocol path and its skill list", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call, subagentCalls } = harness(dir);
+  await call("planVerdict", { taskId: "cs1", size: "small", why: "probe" });
+  await call("launchAgent", { taskId: "cs1", role: "builder", task: "build it" });
+  const sent = subagentCalls.filter((c) => c.name === "subagent").at(-1);
+  record(sent.args.task.includes("Commit protocol:"), "builder brief carries the commit protocol line", sent.args.task.slice(0, 300));
+  record(sent.args.task.includes("skills/commit-protocol/SKILL.md"), "builder brief carries the protocol path", sent.args.task.slice(0, 300));
+  record(
+    JSON.stringify(sent.args.skill) === JSON.stringify(["reuse-first", "model-the-domain", "diagnose-fix"]),
+    "builder launch passes its exact skill list",
+    JSON.stringify(sent.args.skill),
+  );
+});
+
+test("verifier launch carries no commit protocol and no catalog skills", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call, subagentCalls } = harness(dir);
+  await call("planVerdict", { taskId: "vs2", size: "small", why: "probe" });
+  await call("launchAgent", { taskId: "vs2", role: "verifier", task: "verify it" });
+  const sent = subagentCalls.filter((c) => c.name === "subagent").at(-1);
+  record(!sent.args.task.includes("Commit protocol:"), "verifier brief carries no protocol line", sent.args.task.slice(0, 300));
+  record(sent.args.skill === false, "verifier launch passes skill false", JSON.stringify(sent.args.skill));
+});
+
+test("every launch passes an explicit skill plan, never true or omitted", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call, subagentCalls } = harness(dir);
+  await call("planVerdict", { taskId: "all1", size: "small", why: "probe" });
+  const expected = {
+    builder: ["reuse-first", "model-the-domain", "diagnose-fix"],
+    verifier: false,
+    reviewer: false,
+    planner: false,
+    "docs-updater": false,
+    evaluator: false,
+    head: ["maintain-factory", "addressing-blockers", "create-verification"],
+  };
+  for (const role of Object.keys(expected)) {
+    await call("launchAgent", { taskId: "all1", role, task: "do the thing" });
+  }
+  const launches = subagentCalls.filter((c) => c.name === "subagent");
+  record(launches.length === Object.keys(expected).length, "every role was launched once", String(launches.length));
+  const bad = launches.filter(
+    (c) => !("skill" in c.args) || c.args.skill === true || (Array.isArray(c.args.skill) && c.args.skill.includes("*")),
+  );
+  record(bad.length === 0, "no launch omits skill, passes true, or uses a wildcard", JSON.stringify(bad.map((c) => c.args.skill)));
+  const mismatched = launches.filter(
+    (c, i) => JSON.stringify(c.args.skill) !== JSON.stringify(Object.values(expected)[i]),
+  );
+  record(mismatched.length === 0, "each launch passes exactly its role's skill plan", JSON.stringify(mismatched.map((c) => c.args.skill)));
+});
+
+test("the commit protocol is not registered in pi.skills", () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const skills = Array.isArray(pkg?.pi?.skills) ? pkg.pi.skills : [];
+  record(!skills.some((s) => String(s).includes("commit-protocol")), "pi.skills does not register the commit protocol", JSON.stringify(skills));
+  record(skills.length >= 1, "pi.skills still registers the shared role skills", String(skills.length));
+});
+
+// Guard fixtures: real temp git repos checked by the real guard. Identity in these repos is a
+// neutral test identity; the guard reads whatever git config says, never a hardcoded name.
+function tempGitRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-guard-"));
+  dirs.push(dir);
+  runGit(dir, ["init", "-q", "-b", "main"]);
+  runGit(dir, ["config", "user.name", "Test Dev"]);
+  runGit(dir, ["config", "user.email", "dev@example.com"]);
+  return dir;
+}
+
+function runGit(dir, args, env = {}) {
+  const res = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", env: { ...cleanEnv(), ...env } });
+  if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+  return res.stdout;
+}
+
+function runGuard(args, cwd, env = {}) {
+  return spawnSync(process.execPath, [GUARD, ...args], { encoding: "utf8", cwd, env: { ...cleanEnv(), ...env } });
+}
+
+// Identity env vars are never part of a test fixture's ambient environment: git itself exports
+// the author it is about to use to hooks, and tests re-add an override only when they mean one.
+function cleanEnv() {
+  const env = { ...process.env };
+  for (const k of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"]) {
+    delete env[k];
+  }
+  return env;
+}
+
+test("the guard rejects a role identity in hook mode", async () => {
+  const repo = tempGitRepo();
+  runGit(repo, ["config", "user.name", "factory-builder"]);
+  runGit(repo, ["config", "user.email", "builder@factory.local"]);
+  fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): add the thing\n");
+  const res = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(res.status !== 0, "guard rejects a role identity", `status ${res.status}`);
+  record(res.stdout.includes("factory-builder"), "rejection names the role identity", res.stdout);
+  record(res.stdout.includes("Valid example:"), "rejection prints a valid example", res.stdout);
+});
+
+test("the guard rejects a bad subject and prints a valid example", async () => {
+  const repo = tempGitRepo();
+  fs.writeFileSync(path.join(repo, "MSG"), "garbage message\n");
+  const res = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(res.status !== 0, "guard rejects a non-conventional subject", `status ${res.status}`);
+  record(
+    res.stdout.includes("Valid example: feat(factory): enforce the commit protocol"),
+    "bad-subject rejection prints the valid example",
+    res.stdout,
+  );
+});
+
+test("the guard rejects env identity overrides and malformed messages", async () => {
+  const repo = tempGitRepo();
+  fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): clean subject\n");
+  const envRes = runGuard(["--message-file", path.join(repo, "MSG")], repo, { GIT_AUTHOR_NAME: "Irell Zane" });
+  record(envRes.status !== 0, "hook mode rejects env identity overrides", envRes.stdout);
+  const cases = [
+    ["feat(ui): add a button\n", "a scope outside the closed set"],
+    ["feat(factory): \n", "a missing summary"],
+    [`feat(factory): ${'x'.repeat(58)}\n`, "an oversized subject"],
+    ["wip(factory): draft it\n", "a WIP marker"],
+    ["fixup! feat(factory): earlier work\n", "a fixup marker"],
+    ["Add a feature\n", "a non-conventional subject"],
+    ["feat(factory): Add a feature\n", "an uppercase summary"],
+    ["feat(factory): add a feature.\n", "a trailing period"],
+  ];
+  for (const [msg, label] of cases) {
+    fs.writeFileSync(path.join(repo, "MSG"), msg);
+    const res = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+    record(res.status !== 0, `guard rejects ${label}`, msg.trim());
+  }
+});
+
+test("a --no-verify role commit lands locally but the range check fails it", async () => {
+  const repo = tempGitRepo();
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  fs.writeFileSync(path.join(repo, "file.txt"), "x\n");
+  runGit(repo, ["add", "file.txt"]);
+  const roleEnv = {
+    GIT_AUTHOR_NAME: "factory-head",
+    GIT_AUTHOR_EMAIL: "head@factory.local",
+    GIT_COMMITTER_NAME: "factory-head",
+    GIT_COMMITTER_EMAIL: "head@factory.local",
+  };
+  runGit(repo, ["commit", "-q", "--no-verify", "-m", "feat(factory): sneak a commit"], roleEnv);
+  const landed = runGit(repo, ["log", "-1", "--format=%an <%ae>"]).trim();
+  record(landed === "factory-head <head@factory.local>", "the --no-verify commit lands locally", landed);
+  const res = runGuard(["--range", "HEAD~1..HEAD", repo], repo);
+  record(res.status !== 0, "the range check fails the bypassed commit", `status ${res.status}`);
+  record(res.stdout.includes("factory-head"), "the range rejection names the offending identity", res.stdout);
+});
+
+test("a good commit passes the tracked hook and the range check", async () => {
+  const repo = tempGitRepo();
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  fs.writeFileSync(path.join(repo, "file.txt"), "x\n");
+  runGit(repo, ["add", "file.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): add the thing"]);
+  const subject = runGit(repo, ["log", "-1", "--format=%s"]).trim();
+  record(subject === "feat(factory): add the thing", "the good commit lands through the real hook", subject);
+  const res = runGuard(["--range", "HEAD~1..HEAD", repo], repo);
+  record(res.status === 0, "the range check passes on the good commit", res.stdout);
+});
+
+test("the range check passes an empty range and merge commits", async () => {
+  const repo = tempGitRepo();
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  runGit(repo, ["add", "a.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): start"]);
+  const empty = runGuard(["--range", "HEAD..HEAD", repo], repo);
+  record(empty.status === 0, "the range check passes an empty range", empty.stdout);
+  runGit(repo, ["checkout", "-q", "-b", "side"]);
+  fs.writeFileSync(path.join(repo, "b.txt"), "b\n");
+  runGit(repo, ["add", "b.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): side work"]);
+  runGit(repo, ["checkout", "-q", "main"]);
+  runGit(repo, ["merge", "--no-ff", "-q", "-m", "Merge branch 'side'", "side"]);
+  const res = runGuard(["--range", "HEAD~1..HEAD", repo], repo);
+  record(res.status === 0, "the range check passes a merge commit", res.stdout);
+});
+
+test("the hook wiring check fails when the hook is missing or not executable", async () => {
+  const repo = tempGitRepo();
+  const unwired = runGuard(["--hooks", repo], repo);
+  record(unwired.status !== 0, "the hook check fails with no hooksPath set", unwired.stdout);
+  runGit(repo, ["config", "core.hooksPath", path.join(repo, "other-hooks")]);
+  fs.mkdirSync(path.join(repo, "other-hooks"));
+  const absent = runGuard(["--hooks", repo], repo);
+  record(absent.status !== 0, "the hook check fails when the hook file is absent", absent.stdout);
+  fs.writeFileSync(path.join(repo, "other-hooks", "commit-msg"), "#!/bin/sh\nexit 0\n");
+  const notExec = runGuard(["--hooks", repo], repo);
+  record(notExec.status !== 0, "the hook check fails when the hook is not executable", notExec.stdout);
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
+  const wired = runGuard(["--hooks", repo], repo);
+  record(wired.status === 0, "the hook check passes when wired to the tracked hooks dir", wired.stdout);
 });
 
 // A fake git that owns a set of worktree lanes. Answers the WT marker the factory script

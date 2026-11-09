@@ -1,0 +1,218 @@
+#!/usr/bin/env node
+// Factory commit guard: one validator behind the commit-msg hook and the pre-merge gate.
+//
+//   --message-file <path>   hook mode: validate the staged message against this repo's config identity
+//   --range <base..head>    gate mode: validate every commit in the range, identity included
+//   --hooks [repo]          wiring mode: fail unless core.hooksPath is the tracked hooks dir
+//   --example               print the valid example line (must itself pass the guard)
+//
+// Identity always comes from `git config` of the repo under test: never a hardcoded name or
+// email, never environment overrides. If identity env vars are set, the guard rejects instead
+// of honoring them. The identity and message expectations follow the standard-commit source at
+// /root/.agents/skills/standard-commit/SKILL.md; this file encodes only the checks.
+
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PKG = path.resolve(HERE, "..");
+const TRACKED_HOOKS = path.join(HERE, "hooks");
+
+const EXAMPLE = "feat(factory): enforce the commit protocol";
+const TYPES = new Set(["feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"]);
+const SCOPES = new Set(["factory", "docs", "agents", "skills"]);
+const ROLE_RE = /^(factory[-_ ]?)?(head|builder|verifier|reviewer|planner|docs[-_ ]?updater|evaluator)$/i;
+const BOT_RE = /\b(bot|robot|agent|assistant|automation)\b/i;
+
+/** @typedef {{ ok: boolean, reason: string }} Verdict */
+
+/** @param {string} repo @param {string[]} args @returns {string} */
+function git(repo, args) {
+  return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+/** @param {string} repo @param {string} key @returns {string} empty when unset */
+function configValue(repo, key) {
+  try {
+    return git(repo, ["config", key]);
+  } catch {
+    return "";
+  }
+}
+
+/** @param {string} repo @returns {{name: string, email: string}} throws when unset */
+function configuredIdentity(repo) {
+  const name = configValue(repo, "user.name");
+  const email = configValue(repo, "user.email");
+  if (!name || !email) throw new Error(`git config user.name and user.email must both be set in ${repo}`);
+  return { name, email };
+}
+
+/** @param {string} name @param {string} email @returns {string | null} reason when role/bot, else null */
+function roleIdentityReason(name, email) {
+  if (ROLE_RE.test(name.trim())) return `identity "${name}" is a factory role, not the repository identity`;
+  if (BOT_RE.test(name)) return `identity "${name}" looks like a bot`;
+  if (/no-?reply/i.test(email) || BOT_RE.test(email)) return `email "${email}" looks like a bot`;
+  return null;
+}
+
+/** @param {string} line @returns {Verdict} */
+function validateSubject(line) {
+  const subject = line.trim();
+  if (!subject) return { ok: false, reason: "empty commit subject" };
+  if (/^Merge /i.test(subject)) return { ok: true, reason: "" }; // git-generated merge subject
+  if (/^Revert "/i.test(subject)) return { ok: true, reason: "" }; // git-generated revert subject
+  if (/^(wip|fixup|squash)[!:]?/i.test(subject))
+    return { ok: false, reason: `"${subject.slice(0, 60)}" carries a WIP/fixup/squash marker` };
+  if (subject.length > 72) return { ok: false, reason: `subject is ${subject.length} chars, over the 72-char limit` };
+  const m = subject.match(/^([a-z]+)(?:\(([a-z-]+)\))?(!)?: (.*)$/);
+  if (!m) return { ok: false, reason: `"${subject.slice(0, 60)}" is not conventional: type(scope): summary` };
+  const [, type, scope, , summary] = m;
+  if (!TYPES.has(type)) return { ok: false, reason: `type "${type}" is outside the standard set: ${[...TYPES].join(", ")}` };
+  if (!scope) return { ok: false, reason: "scope is required" };
+  if (!SCOPES.has(scope)) return { ok: false, reason: `scope "${scope}" is outside the closed set: ${[...SCOPES].join(", ")}` };
+  if (!summary) return { ok: false, reason: "summary is missing" };
+  if (summary.endsWith(".")) return { ok: false, reason: "summary has a trailing period" };
+  if (summary[0] !== summary[0].toLowerCase()) return { ok: false, reason: `summary must start lowercase: "${summary.slice(0, 60)}"` };
+  return { ok: true, reason: "" };
+}
+
+/** @param {string} reason @returns {never} */
+function reject(reason) {
+  console.log(`FAIL: ${reason}`);
+  console.log(`Valid example: ${EXAMPLE}`);
+  process.exit(1);
+}
+
+/** @param {{name: string, email: string}} identity @returns {string | null} reason when env overrides config, else null */
+function envOverrideReason(identity) {
+  // Git itself exports GIT_AUTHOR_* to hooks; an override is only when an env value disagrees
+  // with the configured identity. Config stays the single source of truth.
+  const pairs = [
+    ["GIT_AUTHOR_NAME", identity.name],
+    ["GIT_COMMITTER_NAME", identity.name],
+    ["GIT_AUTHOR_EMAIL", identity.email],
+    ["GIT_COMMITTER_EMAIL", identity.email],
+  ];
+  const overrides = pairs.filter(([k, v]) => process.env[k] && process.env[k] !== v);
+  if (!overrides.length) return null;
+  return `identity env vars override git config (${overrides.map(([k]) => k).join(", ")}); identity must come from git config, never env overrides`;
+}
+
+/**
+ * Hook mode: validate one commit message against this repo's configured identity.
+ * @param {string} file
+ * @returns {void} exits
+ */
+function checkMessageFile(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    reject(`cannot read message file ${file}: ${e.message}`);
+  }
+  let repo;
+  try {
+    repo = git(".", ["rev-parse", "--show-toplevel"]);
+  } catch {
+    reject("not inside a git repository");
+  }
+  let identity;
+  try {
+    identity = configuredIdentity(repo);
+  } catch (e) {
+    reject(e.message);
+  }
+  const roleReason = roleIdentityReason(identity.name, identity.email);
+  if (roleReason) reject(roleReason);
+  const envReason = envOverrideReason(identity);
+  if (envReason) reject(envReason);
+  const verdict = validateSubject(text.split(/\r?\n/, 1)[0]);
+  if (!verdict.ok) reject(verdict.reason);
+  console.log("OK: commit message valid");
+  process.exit(0);
+}
+
+/**
+ * Gate mode: validate every commit in base..head. Merges skip the subject rule, never the
+ * identity rule. An empty range is clean.
+ * @param {string} range
+ * @param {string} repo
+ * @returns {void} exits
+ */
+function checkRange(range, repo) {
+  let identity;
+  try {
+    identity = configuredIdentity(repo);
+  } catch (e) {
+    reject(e.message);
+  }
+  const roleReason = roleIdentityReason(identity.name, identity.email);
+  if (roleReason) reject(roleReason);
+  let shas;
+  try {
+    shas = git(repo, ["rev-list", "--reverse", range]).split(/\r?\n/).filter(Boolean);
+  } catch (e) {
+    reject(`cannot resolve range ${range}: ${e.message}`);
+  }
+  if (!shas.length) {
+    console.log("range clean: no commits in range");
+    process.exit(0);
+  }
+  for (const sha of shas) {
+    const parents = git(repo, ["rev-list", "--parents", "-n", "1", sha]).split(/\s+/);
+    const isMerge = parents.length > 2;
+    const fields = git(repo, ["log", "-1", "--format=%an%x1f%ae%x1f%cn%x1f%ce%x1f%s", sha]).split("\x1f");
+    const [an, ae, cn, ce, s] = fields;
+    if (an !== identity.name || ae !== identity.email)
+      reject(`${sha} author ${an} <${ae}> is not the repository's configured identity ${identity.name} <${identity.email}>`);
+    if (cn !== identity.name || ce !== identity.email)
+      reject(`${sha} committer ${cn} <${ce}> is not the repository's configured identity ${identity.name} <${identity.email}>`);
+    if (isMerge) continue;
+    const verdict = validateSubject(s);
+    if (!verdict.ok) reject(`${sha}: ${verdict.reason}`);
+  }
+  console.log(`range clean: ${shas.length} commit(s) checked`);
+  process.exit(0);
+}
+
+/**
+ * Wiring mode: fail unless core.hooksPath is the tracked hooks dir with an executable
+ * commit-msg that runs this guard.
+ * @param {string} repo
+ * @returns {void} exits
+ */
+function checkHooks(repo) {
+  const hooksPath = configValue(repo, "core.hooksPath");
+  if (!hooksPath) reject(`core.hooksPath is not set in ${repo}; run scripts/install-hooks.sh`);
+  const resolved = path.isAbsolute(hooksPath) ? path.resolve(hooksPath) : path.resolve(repo, hooksPath);
+  if (resolved !== TRACKED_HOOKS)
+    reject(`core.hooksPath ${hooksPath} is not the tracked hooks dir ${TRACKED_HOOKS}`);
+  const hook = path.join(TRACKED_HOOKS, "commit-msg");
+  if (!fs.existsSync(hook)) reject(`tracked hook missing: ${hook}`);
+  try {
+    fs.accessSync(hook, fs.constants.X_OK);
+  } catch {
+    reject(`tracked hook is not executable: ${hook}`);
+  }
+  if (!fs.readFileSync(hook, "utf8").includes("commit-guard.mjs")) reject(`tracked hook does not run the guard: ${hook}`);
+  console.log(`hooks wired: ${repo} -> ${TRACKED_HOOKS}`);
+  process.exit(0);
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  if (args[0] === "--example") {
+    console.log(EXAMPLE);
+    process.exit(0);
+  }
+  if (args[0] === "--message-file" && args[1]) return checkMessageFile(args[1]);
+  if (args[0] === "--range" && args[1]) return checkRange(args[1], args[2] || PKG);
+  if (args[0] === "--hooks") return checkHooks(args[1] || PKG);
+  console.error("usage: commit-guard.mjs --message-file <path> | --range <base..head> [repo] | --hooks [repo] | --example");
+  process.exit(2);
+}
+
+main();

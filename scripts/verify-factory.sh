@@ -86,6 +86,51 @@ has "$EXT" 'requestHuman' && ok "requestHuman tool present" || no "requestHuman 
 has "$EXT" 'doneForNow' && ok "doneForNow tool present" || no "doneForNow tool present"
 has "$ROOT/skills/addressing-blockers/SKILL.md" 'requestHuman' && ok "blockers route through requestHuman" || no "blockers route through requestHuman"
 
+GUARD="$ROOT/scripts/commit-guard.mjs"
+HOOK="$ROOT/scripts/hooks/commit-msg"
+
+[ -f "$GUARD" ] && ok "commit guard exists" || no "commit guard exists"
+[ -f "$HOOK" ] && ok "tracked commit-msg hook exists" || no "tracked commit-msg hook exists"
+[ -x "$HOOK" ] && ok "tracked commit-msg hook is executable" || no "tracked commit-msg hook is executable"
+[ -f "$ROOT/scripts/install-hooks.sh" ] && ok "hook installer exists" || no "hook installer exists"
+[ -f "$ROOT/skills/commit-protocol/SKILL.md" ] && ok "commit protocol doc exists" || no "commit protocol doc exists"
+has "$ROOT/skills/commit-protocol/SKILL.md" '/root/.agents/skills/standard-commit/SKILL.md' && ok "protocol references the standard-commit source" || no "protocol references the standard-commit source"
+has "$ROOT/skills/commit-protocol/SKILL.md" 'install-hooks.sh' && ok "protocol documents the hook installer" || no "protocol documents the hook installer"
+has "$ROOT/skills/commit-protocol/SKILL.md" 'Catalog isolation' && ok "protocol states the honest limit" || no "protocol states the honest limit"
+! has "$ROOT/package.json" 'commit-protocol' && ok "protocol skill is not registered in pi.skills" || no "protocol skill is not registered in pi.skills"
+has "$EXT" 'ROLE_SKILLS' && ok "role skill table present" || no "role skill table present"
+has "$EXT" 'skill: skillValue' && ok "launch passes an explicit skill value" || no "launch passes an explicit skill value"
+has "$ROOT/agents/builder.md" 'commit-protocol' && ok "builder references the commit protocol" || no "builder references the commit protocol"
+has "$ROOT/agents/head.md" 'commit-protocol' && ok "head references the commit protocol" || no "head references the commit protocol"
+has "$ROOT/agents/head.md" 'Catalog isolation' && ok "head states the catalog isolation limit" || no "head states the catalog isolation limit"
+
+if command -v node >/dev/null 2>&1; then
+  if node "$GUARD" --hooks >/tmp/factory-hooks.log 2>&1; then
+    ok "hook wiring check ($(cat /tmp/factory-hooks.log))"
+  else
+    no "hook wiring check ($(cat /tmp/factory-hooks.log))"
+  fi
+  BASE="$(git -C "$ROOT" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo "")"
+  if [ -z "$BASE" ] || ! git -C "$ROOT" rev-parse --verify --quiet "$BASE^{commit}" >/dev/null 2>&1; then BASE="HEAD"; fi
+  if git -C "$ROOT" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null 2>&1; then
+    if node "$GUARD" --range "$BASE..HEAD" >/tmp/factory-range.log 2>&1; then
+      ok "pre-merge range check ($(tail -n 1 /tmp/factory-range.log))"
+    else
+      no "pre-merge range check ($(tail -n 1 /tmp/factory-range.log))"
+    fi
+  else
+    ok "pre-merge range check skipped: repository has no commits"
+  fi
+  printf '%s\n' "$(node "$GUARD" --example)" >/tmp/factory-example-msg.txt
+  if node "$GUARD" --message-file /tmp/factory-example-msg.txt >/tmp/factory-example.log 2>&1; then
+    ok "the printed example passes the guard ($(cat /tmp/factory-example.log))"
+  else
+    no "the printed example passes the guard ($(cat /tmp/factory-example.log))"
+  fi
+else
+  no "commit guard checks (node not found)"
+fi
+
 if command -v node >/dev/null 2>&1; then
   if node "$ROOT/scripts/verify-tools.mjs" >/tmp/factory-tools-gate.log 2>&1; then
     ok "behavioral tool gate ($(tail -n 1 /tmp/factory-tools-gate.log))"
