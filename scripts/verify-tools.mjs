@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const SRC_EXT = new URL("../extensions/factory.ts", import.meta.url);
 const GUARD = fileURLToPath(new URL("../scripts/commit-guard.mjs", import.meta.url));
+const CHECK_COMMITS = fileURLToPath(new URL("../scripts/check-commits.sh", import.meta.url));
 const TRACKED_HOOKS = fileURLToPath(new URL("../scripts/hooks", import.meta.url));
 
 function sandbox() {
@@ -2014,6 +2015,109 @@ test("an unresolvable base skips the range check instead of passing it", async (
     "an unresolvable enclosing base prints SKIP too",
     gate.stdout.slice(-800),
   );
+});
+
+test("check-commits.sh range-checks lane commits against a local base", async () => {
+  const repo = tempGitRepo(); // no remote, so the base must resolve to local main
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  runGit(repo, ["checkout", "-q", "-b", "lane"]);
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  runGit(repo, ["add", "a.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): first lane commit"]);
+  fs.writeFileSync(path.join(repo, "b.txt"), "b\n");
+  runGit(repo, ["add", "b.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): second lane commit"]);
+  const res = spawnSync("bash", [CHECK_COMMITS, repo], { encoding: "utf8", env: cleanEnv() });
+  record(res.status === 0, "check-commits.sh exits 0 over a clean lane range", `status ${res.status}`);
+  record(
+    res.stdout.includes("range clean: 2 commit(s) checked"),
+    "the range check counts the two commits ahead of local main",
+    res.stdout,
+  );
+  record(res.stdout.includes("hooks wired"), "the hook wiring check passes", res.stdout);
+});
+
+test("check-commits.sh fails a bypassed identity and names the offender", async () => {
+  const repo = tempGitRepo();
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  runGit(repo, ["checkout", "-q", "-b", "lane"]);
+  const roleEnv = {
+    GIT_AUTHOR_NAME: "factory-head",
+    GIT_AUTHOR_EMAIL: "head@factory.local",
+    GIT_COMMITTER_NAME: "factory-head",
+    GIT_COMMITTER_EMAIL: "head@factory.local",
+  };
+  fs.writeFileSync(path.join(repo, "sneak.txt"), "x\n");
+  runGit(repo, ["add", "sneak.txt"]);
+  runGit(repo, ["commit", "-q", "--no-verify", "-m", "feat(factory): sneak a commit"], roleEnv);
+  const res = spawnSync("bash", [CHECK_COMMITS, repo], { encoding: "utf8", env: cleanEnv() });
+  record(res.status !== 0, "check-commits.sh exits 1 over a bypassed identity", `status ${res.status}`);
+  record(res.stdout.includes("factory-head"), "the failure names the offending identity", res.stdout);
+});
+
+test("check-commits.sh fails an undeclared scope in a custom-scope workspace", async () => {
+  const repo = tempGitRepo();
+  const cfg = path.join(repo, ".pi", "factory.json");
+  const seeded = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  fs.writeFileSync(cfg, `${JSON.stringify({ ...seeded, commitScopes: ["api"] }, null, 2)}\n`);
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(api): seed"]);
+  runGit(repo, ["checkout", "-q", "-b", "lane"]);
+  fs.writeFileSync(path.join(repo, "sneak.txt"), "x\n");
+  runGit(repo, ["add", "sneak.txt"]);
+  runGit(repo, ["commit", "-q", "--no-verify", "-m", "feat(ui): outside the set"]);
+  const res = spawnSync("bash", [CHECK_COMMITS, repo], { encoding: "utf8", env: cleanEnv() });
+  record(res.status !== 0, "check-commits.sh exits 1 over an undeclared scope", `status ${res.status}`);
+  record(res.stdout.includes('scope "ui" is outside'), "the failure names the offending scope", res.stdout);
+  record(res.stdout.includes("api"), "the failure names the declared set", res.stdout);
+});
+
+test("check-commits.sh skips with no base and claims no clean range", async () => {
+  const repo = tempGitRepo();
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  runGit(repo, ["checkout", "-q", "-b", "work"]);
+  runGit(repo, ["branch", "-D", "main"]);
+  const res = spawnSync("bash", [CHECK_COMMITS, repo], { encoding: "utf8", env: cleanEnv() });
+  record(res.status === 0, "check-commits.sh exits 0 when no base resolves", `status ${res.status}`);
+  record(
+    res.stdout.includes("SKIP: no base branch (origin/HEAD, origin/main, origin/master, main, master) to measure"),
+    "the no-base SKIP line is exact",
+    res.stdout,
+  );
+  record(!res.stdout.includes("range clean"), "a skipped range never claims a clean range", res.stdout);
+});
+
+test("check-commits.sh skips with no HEAD commit", async () => {
+  const repo = tempGitRepo();
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  runGit(repo, ["checkout", "-q", "--orphan", "work"]);
+  const res = spawnSync("bash", [CHECK_COMMITS, repo], { encoding: "utf8", env: cleanEnv() });
+  record(res.status === 0, "check-commits.sh exits 0 when HEAD has no commit", `status ${res.status}`);
+  record(res.stdout.includes("SKIP: no HEAD commit to measure"), "the unborn-HEAD SKIP line is printed", res.stdout);
+  record(!res.stdout.includes("range clean"), "an unborn HEAD never claims a clean range", res.stdout);
+});
+
+test("check-commits.sh defaults the repo argument to the cwd", async () => {
+  const repo = tempGitRepo();
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  const res = spawnSync("bash", [CHECK_COMMITS], { encoding: "utf8", cwd: repo, env: cleanEnv() });
+  record(res.status === 0, "check-commits.sh works with no repo argument", `status ${res.status}`);
+  record(res.stdout.includes("range clean: no commits in range"), "the cwd-default run measures the repo", res.stdout);
 });
 
 // A fake git that owns a set of worktree lanes. Answers the WT marker the factory script
