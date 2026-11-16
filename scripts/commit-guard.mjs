@@ -10,8 +10,10 @@
 // toplevel or in an ancestor directory): the guard compares git config and every commit against
 // that one recorded value, never a hardcoded name or email, never environment overrides. A
 // missing config or identity fails closed with a repair line. If identity env vars are set, the
-// guard rejects instead of honoring them. The message expectations follow the standard-commit
-// source at /root/.agents/skills/standard-commit/SKILL.md; this file encodes only the checks.
+// guard rejects instead of honoring them. The scope set comes from the same config's
+// commitScopes (per workspace), falling back to the default set when absent or invalid. The
+// message expectations follow the standard-commit source at
+// /root/.agents/skills/standard-commit/SKILL.md; this file encodes only the checks.
 
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -22,9 +24,11 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PKG = path.resolve(HERE, "..");
 const TRACKED_HOOKS = path.join(HERE, "hooks");
 
-const EXAMPLE = "feat(factory): enforce the commit protocol";
+const EXAMPLE_SUMMARY = "enforce the commit protocol";
 const TYPES = new Set(["feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"]);
-const SCOPES = new Set(["factory", "docs", "agents", "skills"]);
+const DEFAULT_SCOPES = ["factory", "docs", "agents", "skills"];
+const SCOPE_GRAMMAR = /^[a-z-]+$/;
+const EXAMPLE = `feat(factory): ${EXAMPLE_SUMMARY}`;
 const CONFIG_REL = path.join(".pi", "factory.json");
 const WALK_DEPTH = 6; // repo toplevel plus up to 6 ancestors; the nested package sits ~5 levels deep
 
@@ -45,6 +49,50 @@ function configValue(repo, key) {
 }
 
 const IDENTITY_REPAIR = `add {"identity":{"name":"...","email":"..."}} to .pi/factory.json, or run /setup-factory in a new workspace`;
+
+/**
+ * Resolve the allowed scope set for the repo: the nearest .pi/factory.json's top-level
+ * commitScopes when it is a non-empty array of strings matching the scope grammar [a-z-]+, else
+ * the default set. Absent or invalid commitScopes never fails the guard; an unreadable config
+ * falls back to the default set too. The same bounded ancestor walk as recordedIdentity, so
+ * both read the same config file. The label names where the set came from for rejections.
+ * @param {string} repo @returns {{ scopes: string[], label: string }}
+ */
+function resolveScopes(repo) {
+  const start = path.resolve(repo);
+  let dir = start;
+  for (let depth = 0; depth <= WALK_DEPTH; depth++) {
+    const candidate = path.join(dir, CONFIG_REL);
+    let config = null;
+    try {
+      config = JSON.parse(fs.readFileSync(candidate, "utf8"));
+    } catch {
+      config = null;
+    }
+    if (config !== null) {
+      const raw = config?.commitScopes;
+      const valid =
+        Array.isArray(raw) &&
+        raw.length > 0 &&
+        raw.every((s) => typeof s === "string" && SCOPE_GRAMMAR.test(s));
+      if (valid) return { scopes: [...raw], label: `the workspace set declared in ${candidate}` };
+      return { scopes: [...DEFAULT_SCOPES], label: "the default set" };
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return { scopes: [...DEFAULT_SCOPES], label: "the default set" };
+}
+
+/**
+ * A valid example for the resolved set: the factory scope when declared, else the first
+ * declared scope, so the printed example itself passes the guard in this workspace.
+ * @param {string[]} scopes @returns {string}
+ */
+function exampleLine(scopes) {
+  return `feat(${scopes.includes("factory") ? "factory" : scopes[0]}): ${EXAMPLE_SUMMARY}`;
+}
 
 /**
  * Resolve the recorded factory identity for the repo: the nearest .pi/factory.json at the repo
@@ -96,8 +144,8 @@ function checkedIdentity(repo) {
   return { ...recorded.identity, configPath: recorded.configPath };
 }
 
-/** @param {string} line @returns {Verdict} */
-function validateSubject(line) {
+/** @param {string} line @param {string[]} scopes @param {string} scopeLabel @returns {Verdict} */
+function validateSubject(line, scopes, scopeLabel) {
   const subject = line.trim();
   if (!subject) return { ok: false, reason: "empty commit subject" };
   if (/^Merge /i.test(subject)) return { ok: true, reason: "" }; // git-generated merge subject
@@ -110,17 +158,18 @@ function validateSubject(line) {
   const [, type, scope, , summary] = m;
   if (!TYPES.has(type)) return { ok: false, reason: `type "${type}" is outside the standard set: ${[...TYPES].join(", ")}` };
   if (!scope) return { ok: false, reason: "scope is required" };
-  if (!SCOPES.has(scope)) return { ok: false, reason: `scope "${scope}" is outside the closed set: ${[...SCOPES].join(", ")}` };
+  if (!scopes.includes(scope))
+    return { ok: false, reason: `scope "${scope}" is outside ${scopeLabel}: ${scopes.join(", ")}` };
   if (!summary) return { ok: false, reason: "summary is missing" };
   if (summary.endsWith(".")) return { ok: false, reason: "summary has a trailing period" };
   if (summary[0] !== summary[0].toLowerCase()) return { ok: false, reason: `summary must start lowercase: "${summary.slice(0, 60)}"` };
   return { ok: true, reason: "" };
 }
 
-/** @param {string} reason @returns {never} */
-function reject(reason) {
+/** @param {string} reason @param {string[]} scopes @returns {never} */
+function reject(reason, scopes) {
   console.log(`FAIL: ${reason}`);
-  console.log(`Valid example: ${EXAMPLE}`);
+  console.log(`Valid example: ${exampleLine(scopes)}`);
   process.exit(1);
 }
 
@@ -149,24 +198,25 @@ function checkMessageFile(file) {
   try {
     text = fs.readFileSync(file, "utf8");
   } catch (e) {
-    reject(`cannot read message file ${file}: ${e.message}`);
+    reject(`cannot read message file ${file}: ${e.message}`, [...DEFAULT_SCOPES]);
   }
   let repo;
   try {
     repo = git(".", ["rev-parse", "--show-toplevel"]);
   } catch {
-    reject("not inside a git repository");
+    reject("not inside a git repository", [...DEFAULT_SCOPES]);
   }
+  const scopes = resolveScopes(repo);
   let identity;
   try {
     identity = checkedIdentity(repo);
   } catch (e) {
-    reject(e.message);
+    reject(e.message, scopes.scopes);
   }
   const envReason = envOverrideReason(identity);
-  if (envReason) reject(envReason);
-  const verdict = validateSubject(text.split(/\r?\n/, 1)[0]);
-  if (!verdict.ok) reject(verdict.reason);
+  if (envReason) reject(envReason, scopes.scopes);
+  const verdict = validateSubject(text.split(/\r?\n/, 1)[0], scopes.scopes, scopes.label);
+  if (!verdict.ok) reject(verdict.reason, scopes.scopes);
   console.log("OK: commit message valid");
   process.exit(0);
 }
@@ -183,13 +233,14 @@ function checkRange(range, repo) {
   try {
     identity = checkedIdentity(repo);
   } catch (e) {
-    reject(e.message);
+    reject(e.message, [...DEFAULT_SCOPES]);
   }
+  const scopes = resolveScopes(repo);
   let shas;
   try {
     shas = git(repo, ["rev-list", "--reverse", range]).split(/\r?\n/).filter(Boolean);
   } catch (e) {
-    reject(`cannot resolve range ${range}: ${e.message}`);
+    reject(`cannot resolve range ${range}: ${e.message}`, scopes.scopes);
   }
   if (!shas.length) {
     console.log("range clean: no commits in range");
@@ -201,12 +252,12 @@ function checkRange(range, repo) {
     const fields = git(repo, ["log", "-1", "--format=%an%x1f%ae%x1f%cn%x1f%ce%x1f%s", sha]).split("\x1f");
     const [an, ae, cn, ce, s] = fields;
     if (an !== identity.name || ae !== identity.email)
-      reject(`${sha} author ${an} <${ae}> is not the recorded factory identity ${identity.name} <${identity.email}>`);
+      reject(`${sha} author ${an} <${ae}> is not the recorded factory identity ${identity.name} <${identity.email}>`, scopes.scopes);
     if (cn !== identity.name || ce !== identity.email)
-      reject(`${sha} committer ${cn} <${ce}> is not the recorded factory identity ${identity.name} <${identity.email}>`);
+      reject(`${sha} committer ${cn} <${ce}> is not the recorded factory identity ${identity.name} <${identity.email}>`, scopes.scopes);
     if (isMerge) continue;
-    const verdict = validateSubject(s);
-    if (!verdict.ok) reject(`${sha}: ${verdict.reason}`);
+    const verdict = validateSubject(s, scopes.scopes, scopes.label);
+    if (!verdict.ok) reject(`${sha}: ${verdict.reason}`, scopes.scopes);
   }
   console.log(`range clean: ${shas.length} commit(s) checked`);
   process.exit(0);

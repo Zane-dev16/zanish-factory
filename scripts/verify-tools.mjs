@@ -1574,6 +1574,76 @@ test("the guard accepts the recorded identity in hook and range mode", async () 
   record(range.status === 0, "range mode passes when author and committer equal the recorded identity", range.stdout);
 });
 
+test("a custom commitScopes set opens its scopes and keeps others closed", async () => {
+  const repo = tempGitRepo();
+  const cfg = path.join(repo, ".pi", "factory.json");
+  const seeded = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  fs.writeFileSync(cfg, `${JSON.stringify({ ...seeded, commitScopes: ["api", "cli"] }, null, 2)}\n`);
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
+  fs.writeFileSync(path.join(repo, "MSG"), "feat(api): open the scope\n");
+  const hook = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(hook.status === 0, "hook mode passes a declared custom scope", hook.stdout);
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(api): seed"]);
+  fs.writeFileSync(path.join(repo, "file.txt"), "x\n");
+  runGit(repo, ["add", "file.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(cli): second"]);
+  const range = runGuard(["--range", "HEAD~1..HEAD", repo], repo);
+  record(range.status === 0, "range mode passes declared custom scopes", range.stdout);
+
+  fs.writeFileSync(path.join(repo, "MSG"), "feat(ui): outside the set\n");
+  const bad = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(bad.status !== 0, "an undeclared scope still fails", `status ${bad.status}`);
+  record(
+    bad.stdout.includes(`scope "ui" is outside the workspace set declared in ${cfg}: api, cli`),
+    "the rejection names the declared set",
+    bad.stdout,
+  );
+  record(
+    bad.stdout.includes("Valid example: feat(api): enforce the commit protocol"),
+    "the printed example uses a declared scope, not a global one",
+    bad.stdout,
+  );
+  const example = bad.stdout.match(/Valid example: (.+)/)?.[1] ?? "";
+  fs.writeFileSync(path.join(repo, "MSG"), `${example}\n`);
+  const examplePass = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(examplePass.status === 0, "the printed example itself passes in the custom-scope workspace", examplePass.stdout);
+});
+
+test("absent or invalid commitScopes keeps the default set", async () => {
+  const repo = tempGitRepo();
+  fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): default scope\n");
+  const absent = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(absent.status === 0, "absent commitScopes keeps the default factory scope valid", absent.stdout);
+  const invalid = [[], ["Factory"], [123], "factory", ["", "docs"], ["docs!"], ["docs", 7]];
+  for (const bad of invalid) {
+    const cfg = path.join(repo, ".pi", "factory.json");
+    const seeded = JSON.parse(fs.readFileSync(cfg, "utf8"));
+    fs.writeFileSync(cfg, `${JSON.stringify({ ...seeded, commitScopes: bad }, null, 2)}\n`);
+    fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): still default\n");
+    const res = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+    record(res.status === 0, `invalid commitScopes ${JSON.stringify(bad)} keeps the default set`, res.stdout);
+    fs.writeFileSync(path.join(repo, "MSG"), "feat(ui): still closed\n");
+    const closed = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+    record(closed.status !== 0, `the default set stays closed under ${JSON.stringify(bad)}`, `status ${closed.status}`);
+    record(
+      closed.stdout.includes("outside the default set: factory, docs, agents, skills"),
+      "the rejection names the default set",
+      closed.stdout,
+    );
+  }
+});
+
+test("the guard example keeps working with no repo at all", () => {
+  const res = runGuard(["--example"], os.tmpdir());
+  record(
+    res.status === 0 && res.stdout.trim() === "feat(factory): enforce the commit protocol",
+    "--example prints the default example without a repo",
+    res.stdout,
+  );
+});
+
 test("the guard resolves a relative repo argument before the ancestor walk", async () => {
   const repo = tempGitRepo();
   const rel = path.basename(repo);
