@@ -1,6 +1,6 @@
 ---
 name: commit-protocol
-description: Factory commit protocol: the recorded factory identity in .pi/factory.json that git config must match, conventional messages with a closed scope list, the tracked local hook, and the pre-merge range check.
+description: Factory commit protocol: the recorded factory identity in .pi/factory.json that git config must match, conventional messages with a per-workspace scope set, the tracked local hook, and the pre-merge range check.
 ---
 
 # Commit protocol
@@ -17,13 +17,18 @@ read the source when you commit:
 
 What this protocol adds on top of that source:
 
-## Closed scope list
+## Scope set
 
-The scope is required and must be exactly one of:
+The scope is required and must be one of the workspace's declared set: the top-level
+`commitScopes` array in the nearest `.pi/factory.json` (a non-empty array of strings matching
+the `[a-z-]+` grammar). When the config is absent or the array is invalid, the default set
+applies:
 
     factory | docs | agents | skills
 
-No other scope passes. `scripts/commit-guard.mjs` enforces exactly this set.
+No other scope passes. `scripts/commit-guard.mjs` enforces exactly this, and a rejection names
+the declared set plus a valid example using a declared scope. `/setup-factory` records the set
+it observes in recent conventional commit subjects; it never invents a scope.
 
 ## Local hook
 
@@ -41,7 +46,15 @@ The configured gate (`scripts/verify-factory.sh`) runs
 `node scripts/commit-guard.mjs --range <base>..HEAD` and `--hooks` before any merge. The range
 check re-checks every commit in the range — including ones made with `--no-verify` or outside
 the normal path — and rejects any commit whose author or committer is not the recorded factory
-identity. A clean range passes; a bad one fails the gate.
+identity. A clean range passes; a bad one fails the gate. A workspace whose configured check is
+a `bash <script>` file it owns wires the same check in one line:
+
+    bash '<package>/scripts/check-commits.sh' "$(git rev-parse --show-toplevel)"
+
+`scripts/check-commits.sh [repo]` resolves the base in order (origin/HEAD, origin/main,
+origin/master, main, master), runs the hook wiring check and the range check, and prints a SKIP
+line with no clean-range claim when no base resolves. `/setup-factory` appends this line to a
+check it can edit and prints it as advice otherwise.
 
 ## Honest limit
 
