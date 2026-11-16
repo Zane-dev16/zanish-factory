@@ -62,6 +62,7 @@ for f in skills/diagnose-fix/SKILL.md skills/model-the-domain/SKILL.md; do
 done
 
 has "$ROOT/agents/builder.md" 'model-the-domain' && ok "builder shape-first pointer present" || no "builder shape-first pointer present"
+has "$ROOT/agents/builder.md" 'prototype-variants' && ok "builder prototype-variants pointer present" || no "builder prototype-variants pointer present"
 has "$ROOT/agents/reviewer.md" 'named shape' && ok "reviewer shape check present" || no "reviewer shape check present"
 has "$ROOT/agents/head.md" 'one short question' && ok "head clarify-if-unclear present" || no "head clarify-if-unclear present"
 

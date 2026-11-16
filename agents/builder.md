@@ -22,6 +22,8 @@ Every code task ends with how to run it and how to observe it: the command plus 
 
 Follow the `diagnose-fix` skill when a run fails and the cause is not obvious.
 
+Follow the `prototype-variants` skill on UI-with-taste-risk tasks: build 2-3 genuinely different variants behind one route or flag; the head launches the evaluator, it never picks.
+
 ## Reuse first
 
 Follow the `reuse-first` skill before writing new code. State the checks and the grep in your first paragraph.

@@ -813,7 +813,7 @@ test("launch carries the role brief to a registered agent", async () => {
   record(failed.includes("directly with the subagent tool"), "nested failure hands off a direct launch", failed.slice(0, 120));
   record(failed.includes("Assignment: MAKE-IT-FAIL"), "handoff carries the composed role brief", failed.slice(-120));
   const skillNote = failed.match(/subagent tool: agent="delegate", async=false, (skill=\[[^\]]*\])/)?.[1] ?? "(missing)";
-  record(skillNote === 'skill=["reuse-first","model-the-domain","diagnose-fix"]', "handoff tells the head the exact skill value to pass", skillNote);
+  record(skillNote === 'skill=["reuse-first","model-the-domain","diagnose-fix","prototype-variants"]', "handoff tells the head the exact skill value to pass", skillNote);
 
   const handedOff = readTaskFile(dir, "r2");
   record(
@@ -1440,7 +1440,7 @@ test("builder launch carries the commit protocol path and its skill list", async
   record(sent.args.task.includes("Commit protocol:"), "builder brief carries the commit protocol line", sent.args.task.slice(0, 300));
   record(sent.args.task.includes("skills/commit-protocol/SKILL.md"), "builder brief carries the protocol path", sent.args.task.slice(0, 300));
   record(
-    JSON.stringify(sent.args.skill) === JSON.stringify(["reuse-first", "model-the-domain", "diagnose-fix"]),
+    JSON.stringify(sent.args.skill) === JSON.stringify(["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"]),
     "builder launch passes its exact skill list",
     JSON.stringify(sent.args.skill),
   );
@@ -1463,7 +1463,7 @@ test("every launch passes an explicit skill plan, never true or omitted", async 
   const { call, subagentCalls } = harness(dir);
   await call("planVerdict", { taskId: "all1", size: "small", why: "probe" });
   const expected = {
-    builder: ["reuse-first", "model-the-domain", "diagnose-fix"],
+    builder: ["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"],
     verifier: false,
     reviewer: false,
     planner: false,
@@ -1484,6 +1484,16 @@ test("every launch passes an explicit skill plan, never true or omitted", async 
     (c, i) => JSON.stringify(c.args.skill) !== JSON.stringify(Object.values(expected)[i]),
   );
   record(mismatched.length === 0, "each launch passes exactly its role's skill plan", JSON.stringify(mismatched.map((c) => c.args.skill)));
+});
+
+test("every granted builder skill is referenced in the builder brief", () => {
+  const brief = fs.readFileSync(new URL("../agents/builder.md", import.meta.url), "utf8");
+  const builderSkills = ["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"];
+  record(
+    builderSkills.every((s) => brief.includes(`\`${s}\``)),
+    "the builder brief references each granted skill by name",
+    builderSkills.filter((s) => !brief.includes(`\`${s}\``)).join(", ") || "(all referenced)",
+  );
 });
 
 test("the commit protocol is not registered in pi.skills", () => {
