@@ -1718,6 +1718,10 @@ async function updateFactory(ctx: any): Promise<void> {
     emit(ctx, `Factory config at ${configP} is unreadable (${e?.message ?? "parse error"}). Repair it by hand, then re-run /setup-factory.`);
     return;
   }
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    emit(ctx, `Factory config at ${configP} is not a JSON object. Repair it by hand, then re-run /setup-factory.`);
+    return;
+  }
   const before = fs.readFileSync(configP, "utf8");
   const changed: string[] = [];
   const unchanged: string[] = [];

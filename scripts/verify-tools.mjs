@@ -1914,6 +1914,29 @@ test("a second update run leaves the config byte-identical and reports nothing c
   record(text.includes("Range check: already wired (unchanged)"), "the second run reports the unchanged wiring", text);
 });
 
+test("an existing factory with a non-object config fails closed and leaves the bytes alone", async () => {
+  for (const bad of ["null", "[]", '"text"']) {
+    const repo = existingFactoryRepo();
+    const cfg = path.join(repo, ".pi", "factory.json");
+    fs.writeFileSync(cfg, bad);
+    const logs = await withLogs(async () => {
+      const { run } = harness(repo);
+      await run("setup-factory");
+    });
+    record(
+      fs.readFileSync(cfg, "utf8") === bad,
+      `a ${bad} config is left byte-identical`,
+      fs.readFileSync(cfg, "utf8"),
+    );
+    const text = logs.join("\n");
+    record(
+      text.includes(`Factory config at ${cfg} is not a JSON object. Repair it by hand, then re-run /setup-factory.`),
+      `the ${bad} config prints the repair line`,
+      text,
+    );
+  }
+});
+
 test("a stale check-commits.sh line is repaired to the running package", async () => {
   const repo = existingFactoryRepo();
   await withLogs(async () => {
