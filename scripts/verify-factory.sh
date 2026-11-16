@@ -109,6 +109,8 @@ has "$ROOT/agents/head.md" 'commit-protocol' && ok "head references the commit p
 has "$ROOT/agents/head.md" 'Catalog isolation' && ok "head states the catalog isolation limit" || no "head states the catalog isolation limit"
 
 has "$GUARD" '.pi/factory.json' && ok "guard resolves the recorded identity config" || no "guard resolves the recorded identity config"
+has "$GUARD" 'commitScopes' && ok "guard reads the per-workspace commit scopes" || no "guard reads the per-workspace commit scopes"
+has "$EXT" 'Factory already exists at' && ok "setup updates an existing factory in place" || no "setup updates an existing factory in place"
 ! has "$GUARD" 'ROLE_RE' && ok "guard has no role/bot blocklist" || no "guard has no role/bot blocklist"
 has "$GUARD" 'recorded factory identity' && ok "guard compares against the recorded identity" || no "guard compares against the recorded identity"
 has "$ROOT/scripts/verify-factory.sh" 'no base branch' && ok "an unresolvable base skips instead of passing" || no "an unresolvable base skips instead of passing"

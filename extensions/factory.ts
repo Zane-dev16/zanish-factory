@@ -40,6 +40,9 @@ type Task = {
   worktreePath: string | null;
 };
 type FactoryState = { scopeDir: string; tasks: Record<string, Task>; human: Record<string, HumanRequest> };
+type HooksOutcome = { status: "unchanged" | "installed" | "skipped"; reason: string };
+type ScopeCount = { scope: string; count: number };
+type RangeWiring = { command: string; action: "appended" | "replaced" | "unchanged" | "left"; note: string };
 
 function safeQuote(s: string): string {
   return s.replace(/'/g, `'\\''`);
@@ -190,6 +193,187 @@ function checkRequirement(task: Task, scopeDir: string, commit: string | null): 
   const run = task.check;
   if (run && run.ok === true && run.commit === commit && commit) return null;
   return `no passing check at ${commit ?? "no commit"}`;
+}
+
+// --- Setup helpers: hooks, commit scopes, and range-check wiring for create and update. ---
+// The commit-scope grammar is the same [a-z-]+ the guard's subject rule enforces; a scope not
+// observed in real commit subjects is never recorded.
+const SCOPE_RE = /^[a-z-]+$/;
+const SUBJECT_SCOPE_RE = /^[a-z]+(?:\(([a-z-]+)\))?(!)?: /;
+const DEFAULT_SCOPE_LIST = "factory, docs, agents, skills";
+
+// The running package owns the scripts: hooks, the installer, and the range-check script all
+// resolve from the extension file's own location, so a moved checkout keeps one coherent set.
+function packageScriptsDir(): string {
+  return fileURLToPath(new URL("../scripts", import.meta.url));
+}
+function factoryHooksDir(): string {
+  return path.join(packageScriptsDir(), "hooks");
+}
+function installHooksScript(): string {
+  return path.join(packageScriptsDir(), "install-hooks.sh");
+}
+function checkCommitsScript(): string {
+  return path.join(packageScriptsDir(), "check-commits.sh");
+}
+function rangeWiringLine(): string {
+  return `bash '${safeQuote(checkCommitsScript())}' "$(git rev-parse --show-toplevel)"`;
+}
+
+function isGitRepo(cwd: string): boolean {
+  try {
+    return execFileSync("git", ["-C", cwd, "rev-parse", "--is-inside-work-tree"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
+function commitSubjects(cwd: string, limit: number): string[] {
+  try {
+    return execFileSync("git", ["-C", cwd, "log", "-n", String(limit), "--format=%s"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+      .split(/\r?\n/)
+      .filter((l) => l.trim());
+  } catch {
+    return []; // not a git repo, or no history: nothing was observed, nothing is recorded
+  }
+}
+
+/** @param {unknown} raw @returns {string[] | null} */
+function validScopes(raw: unknown): string[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  if (!raw.every((s) => typeof s === "string" && SCOPE_RE.test(s))) return null;
+  return raw as string[];
+}
+
+/**
+ * Scopes observed in recent commit subjects (git log --format=%s), conventional subjects only,
+ * sorted by frequency then name. The same [a-z-]+ grammar as the guard.
+ * @param {string} cwd @returns {ScopeCount[]}
+ */
+function observedScopes(cwd: string, limit = 200): ScopeCount[] {
+  const counts = new Map<string, number>();
+  for (const subject of commitSubjects(cwd, limit)) {
+    const m = SUBJECT_SCOPE_RE.exec(subject.trim());
+    if (!m || !m[1]) continue;
+    counts.set(m[1], (counts.get(m[1]) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([scope, count]) => ({ scope, count }))
+    .sort((a, b) => b.count - a.count || a.scope.localeCompare(b.scope));
+}
+
+/**
+ * Point core.hooksPath at the running package's tracked hooks dir via the tracked installer
+ * (execFileSync with an argument array, no shell string). Reports unchanged when already
+ * equal, installed when changed, skipped with a reason when this is not a git repo.
+ * @param {string} cwd @returns {HooksOutcome}
+ */
+function wireHooks(cwd: string): HooksOutcome {
+  if (!isGitRepo(cwd)) return { status: "skipped", reason: "not a git repo" };
+  const target = factoryHooksDir();
+  if (gitConfigValue(cwd, "core.hooksPath") === target) return { status: "unchanged", reason: target };
+  try {
+    execFileSync(installHooksScript(), [cwd], { stdio: ["ignore", "pipe", "pipe"] });
+  } catch (e: any) {
+    return { status: "skipped", reason: `hook install failed: ${e?.message ?? "unknown error"}` };
+  }
+  return { status: "installed", reason: target };
+}
+
+/**
+ * A file inside a nested repo (e.g. the workspace gitlink gate's package checkout) is owned by
+ * that nested repo, so a setup run in the enclosing repo must never edit it.
+ * @param {string} filePath @param {string} toplevel @returns {boolean}
+ */
+function isInsideNestedRepo(filePath: string, toplevel: string): boolean {
+  const top = path.resolve(toplevel);
+  let dir = path.dirname(path.resolve(filePath));
+  for (let depth = 0; depth < 10; depth += 1) {
+    if (dir === top) return false;
+    if (!dir.startsWith(top + path.sep)) return false;
+    try {
+      const own = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      if (own && own !== top) return true;
+    } catch {
+      // git cannot reach this directory; keep walking up
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return false;
+}
+
+/**
+ * Wire the one-line pre-merge range check into a check.command that is a bash|sh <script> call
+ * whose script is a regular file owned by this repo's own toplevel (never a nested repo's file).
+ * The command string is never rewritten except appending the line, replacing a differing
+ * check-commits.sh line (stale package path repair), or leaving everything alone.
+ * @param {string} cwd @param {string} command @returns {RangeWiring}
+ */
+function wireRangeCheck(cwd: string, command: string): RangeWiring {
+  const line = rangeWiringLine();
+  const lines = command.split(/\r?\n/);
+  const existing = lines.findIndex((l) => l.includes("check-commits.sh"));
+  if (existing >= 0) {
+    if (lines[existing] === line) return { command, action: "unchanged", note: line };
+    lines[existing] = line;
+    return { command: lines.join("\n"), action: "replaced", note: line };
+  }
+  const m = lines[0].match(/^(?:bash|sh)\s+(?:'([^']+)'|"([^"]+)"|(\S+))$/);
+  if (!m) return { command, action: "left", note: line };
+  const script = m[1] ?? m[2] ?? m[3];
+  const resolved = path.resolve(cwd, script);
+  let toplevel = "";
+  try {
+    toplevel = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    toplevel = "";
+  }
+  const insideToplevel = toplevel !== "" && (resolved === toplevel || resolved.startsWith(toplevel + path.sep));
+  let regular = false;
+  try {
+    regular = fs.statSync(resolved).isFile();
+  } catch {
+    regular = false;
+  }
+  if (!insideToplevel || !regular || isInsideNestedRepo(resolved, toplevel))
+    return { command, action: "left", note: line };
+  lines.push(line);
+  return { command: lines.join("\n"), action: "appended", note: line };
+}
+
+/**
+ * Propose the commit scopes observed in recent commit subjects: ask with a UI, record with no
+ * UI. Never invents a scope: an empty observation list proposes nothing.
+ * @param {any} ctx @param {string} cwd @returns {Promise<{ scopes: string[] | null, counts: string }>}
+ */
+async function proposeCommitScopes(ctx: any, cwd: string): Promise<{ scopes: string[] | null; counts: string }> {
+  const observed = observedScopes(cwd);
+  if (!observed.length) return { scopes: null, counts: "" };
+  const proposal = observed.map((o) => o.scope);
+  const counts = observed.map((o) => `${o.scope} ${o.count}`).join(", ");
+  let accept = !ctx.hasUI;
+  if (ctx.hasUI) {
+    const yes = await ctx.ui.confirm(
+      "Record the commit scopes observed in recent commit subjects?",
+      `Observed: ${counts}. Recording publishes these as this workspace's scope set; unobserved scopes stay rejected.`,
+    );
+    accept = yes === true;
+  }
+  return accept ? { scopes: proposal, counts } : { scopes: null, counts };
 }
 
 type RepoFacts = {
@@ -594,7 +778,7 @@ function headSection(scopeDir: string, config: string, taskZero: string): string
     `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work: builders and verifiers are refused until that verdict is recorded. Then dispatch each role with launchAgent. A role's approval only counts after you dispatched that role.`,
     `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent records the role dispatch and returns the child launch; a failed spawn does not undo the dispatch; call it once per gated role, then issue the child launch it returns; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): launchAgent briefs carry that path and runCheck defaults to it, so never run git worktree add yourself and rarely pass cwd. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary. When this repo has a check, a verifier approval needs a passing check at that exact commit, run in the task's recorded lane (runCheck's default).`,
     `Skill scoping. launchAgent passes each role an explicit skill list and no child inherits the session's shared catalog: builder gets reuse-first, model-the-domain, diagnose-fix, prototype-variants; head gets maintain-factory, addressing-blockers, create-verification; verifier, reviewer, planner, docs-updater, and evaluator get none. When a handoff asks you to issue the child launch yourself, pass exactly the skill value it gives you - never skill:true, never omit it. Catalog isolation is the guarantee: a role-private skill delivered by path never enters the shared skill list, so a child receives it only when a brief names it. It is not a filesystem boundary: a child with read or bash can still find and open the file, from a briefed path or by searching the checkout. Do not claim stronger isolation.`,
-    `Commit protocol: ${commitProtocolPath()}. Read it before any commit. It adds the recorded factory identity (the guard compares git config and every commit against the identity in .pi/factory.json), the closed scope list (factory, docs, agents, skills), the local hook, and the pre-merge range check to the identity and message standards of /root/.agents/skills/standard-commit/SKILL.md. Builders get this same path in their launch brief.`,
+    `Commit protocol: ${commitProtocolPath()}. Read it before any commit. It adds the recorded factory identity (the guard compares git config and every commit against the identity in .pi/factory.json), the per-workspace scope set (commitScopes in that same config, defaulting to factory, docs, agents, skills), the local hook, and the pre-merge range check to the identity and message standards of /root/.agents/skills/standard-commit/SKILL.md. Builders get this same path in their launch brief.`,
     `Code tasks open PRs and merge with gh without routine permission prompts.`,
     `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals, and architecture-sized work also needs a docs-updater approval. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop means setStatus(taskId,"abandoned") first, then cleanup: release worktrees, preserve work still needed, surface incomplete work. Never report completion falsely.`,
@@ -1380,93 +1564,283 @@ export default function factory(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("setup-factory", {
-    description: "Create a factory in this directory",
+    description: "Create or update the factory in this directory",
     handler: async (_args, ctx) => {
       if (factoryExists(ctx.cwd)) {
-        emit(ctx, "Factory already exists here. Edit .pi/factory.json through the head agent.");
+        await updateFactory(ctx);
         return;
       }
-      const facts = inspectRepo(ctx.cwd);
-      const proposal = proposeFlow(facts);
-      emit(ctx, flowText(facts, proposal));
-      const identity = recordedIdentity(ctx.cwd);
-      if (identity) {
-        emit(ctx, `Identity: ${identity.name} <${identity.email}>`);
-      } else {
-        emit(
-          ctx,
-          'No identity recorded: set git config user.name "..." and git config user.email "..." in this repo, then re-run /setup-factory to record it.',
-        );
-      }
-
-      let roles = [...proposal.core, ...proposal.optional.map((o) => o.role)];
-      if (ctx.hasUI) {
-        const yes = await ctx.ui.confirm(
-          "Use this flow?",
-          `Core: ${proposal.core.join(", ")}\nOptional: ${proposal.optional.map((o) => o.role).join(", ") || "none"}`,
-        );
-        if (!yes) {
-          const picked = await ctx.ui.select(
-            "Which flow instead?",
-            proposal.alternatives.map((a) => `${a.name}: ${a.roles.join(", ")} (${a.when})`),
-          );
-          const name = String(picked ?? "").split(":")[0];
-          roles = [...(proposal.alternatives.find((a) => a.name === name)?.roles ?? proposal.core)];
-        }
-      } else {
-        emit(ctx, "No UI here, taking the full proposal.");
-      }
-
-      const scopeDir = ctx.cwd;
-      fs.mkdirSync(path.join(ctx.cwd, ".pi"), { recursive: true });
-      const optional = roles.filter((role) => !proposal.core.includes(role));
-      const config = {
-        scopeDir,
-        createdAt: new Date().toISOString(),
-        agents: ["head", ...roles],
-        flow: { roles, optional, agreedAt: new Date().toISOString() },
-        ...(facts.check ? { check: { command: facts.check } } : {}),
-        ...(identity ? { identity } : {}),
-      };
-      fs.writeFileSync(configPath(ctx.cwd), `${JSON.stringify(config, null, 2)}\n`);
-      emit(ctx, `Factory created. Scope: ${scopeDir}. Flow: ${roles.join(", ")}.`);
-      emit(
-        ctx,
-        facts.check
-          ? `Check recorded: ${facts.check}. A verifier approval now needs a passing runCheck at that exact commit.`
-          : `No check found (no scripts/prove.sh, no package.json test script), so the verifier gate stays on the dispatch latch.`,
-      );
-      const skillsDir = path.join(scopeDir, ".pi", "skills");
-      const brief = [
-        `Task zero for the new factory at ${scopeDir}.`,
-        `Generate the project verification skill before anything else. Follow the create-verification skill exactly and interview the repo, not the user:`,
-        `write ${skillsDir}/verify-<app>/SKILL.md with Launch, Doctor, Drive, Evidence, and Cleanup, plus features/ for the top 3 to 5 features.`,
-        `Then run those instructions once on one feature end to end and confirm the evidence still exists after cleanup. Never-executed counts as draft.`,
-        `Prefer a harness the repo already has: Playwright, Cypress, a PTY helper, or curl. Do not add a verification framework.`,
-        `Report the skill path and the proof you ran. Builders stay refused until ${skillsDir}/verify-*/SKILL.md exists.`,
-      ].join(" ");
-      // No session replacement: the brief rides in the injected section until a verify skill exists.
-      const zeroPath = path.join(scopeDir, TASK_ZERO_REL);
-      fs.mkdirSync(path.dirname(zeroPath), { recursive: true });
-      fs.writeFileSync(zeroPath, `${brief}\n`);
-      setMode(true, ctx);
-      emit(
-        ctx,
-        `Task zero underway. The head generates the verification skill at ${skillsDir}/verify-*/SKILL.md before anything else.`,
-      );
-      // Ask the head to start now without replacing the session, which is what sendUserMessage does.
-      // Print mode cannot resolve the entry this turn ends on, so there the marker below is the path:
-      // the next message carries the brief in the injected section.
-      if (ctx.hasUI) {
-        try {
-          pi.sendMessage(
-            { customType: "factory-task-zero", content: brief, display: true },
-            { triggerTurn: true },
-          );
-        } catch {
-          // a host without custom messages still gets the brief from the injected section
-        }
-      }
+      await createFactory(ctx, { setMode, sendMessage: pi.sendMessage });
     },
   });
+}
+
+/**
+ * Fresh setup: inspect, propose, ask only what matters, then record identity, flow, check,
+ * commit scopes, hooks, and the range-check wiring in one config. Ends with task zero and
+ * mode on, exactly as before; the added wiring rides on the same flow. Mode and session
+ * messaging are session-scoped closures, so the handler passes them in.
+ * @param {any} ctx
+ * @param {{ setMode: (on: boolean, ctx: any) => void, sendMessage: (msg: any, opts: any) => void }} deps
+ * @returns {Promise<void>}
+ */
+async function createFactory(
+  ctx: any,
+  deps: { setMode: (on: boolean, ctx: any) => void; sendMessage: (msg: any, opts: any) => void },
+): Promise<void> {
+  const facts = inspectRepo(ctx.cwd);
+  const proposal = proposeFlow(facts);
+  emit(ctx, flowText(facts, proposal));
+  const identity = recordedIdentity(ctx.cwd);
+  if (identity) {
+    emit(ctx, `Identity: ${identity.name} <${identity.email}>`);
+  } else {
+    emit(
+      ctx,
+      'No identity recorded: set git config user.name "..." and git config user.email "..." in this repo, then re-run /setup-factory to record it.',
+    );
+  }
+
+  let roles = [...proposal.core, ...proposal.optional.map((o) => o.role)];
+  if (ctx.hasUI) {
+    const yes = await ctx.ui.confirm(
+      "Use this flow?",
+      `Core: ${proposal.core.join(", ")}\nOptional: ${proposal.optional.map((o) => o.role).join(", ") || "none"}`,
+    );
+    if (!yes) {
+      const picked = await ctx.ui.select(
+        "Which flow instead?",
+        proposal.alternatives.map((a) => `${a.name}: ${a.roles.join(", ")} (${a.when})`),
+      );
+      const name = String(picked ?? "").split(":")[0];
+      roles = [...(proposal.alternatives.find((a) => a.name === name)?.roles ?? proposal.core)];
+    }
+  } else {
+    emit(ctx, "No UI here, taking the full proposal.");
+  }
+
+  const scopeDir = ctx.cwd;
+  const hooks = wireHooks(scopeDir);
+  if (hooks.status === "unchanged") emit(ctx, `Hooks: core.hooksPath ${hooks.reason} (unchanged)`);
+  else if (hooks.status === "installed") emit(ctx, `Hooks: installed core.hooksPath ${hooks.reason}`);
+  else emit(ctx, `Hooks: skipped (${hooks.reason})`);
+
+  const scopeOffer = await proposeCommitScopes(ctx, scopeDir);
+  if (scopeOffer.scopes)
+    emit(ctx, `Commit scopes: recorded the observed set ${scopeOffer.scopes.join(", ")} (counts: ${scopeOffer.counts}).`);
+  else if (scopeOffer.counts)
+    emit(ctx, `Commit scopes: observed ${scopeOffer.counts} but declined; the guard default (${DEFAULT_SCOPE_LIST}) applies.`);
+  else emit(ctx, `Commit scopes: none observed in recent commit subjects; the guard default (${DEFAULT_SCOPE_LIST}) applies.`);
+
+  let checkCommand = facts.check;
+  let rangeWiring: RangeWiring | null = null;
+  if (facts.check) {
+    rangeWiring = wireRangeCheck(scopeDir, facts.check);
+    checkCommand = rangeWiring.command;
+  }
+
+  fs.mkdirSync(path.join(scopeDir, ".pi"), { recursive: true });
+  const optional = roles.filter((role) => !proposal.core.includes(role));
+  const config = {
+    scopeDir,
+    createdAt: new Date().toISOString(),
+    agents: ["head", ...roles],
+    flow: { roles, optional, agreedAt: new Date().toISOString() },
+    ...(checkCommand ? { check: { command: checkCommand } } : {}),
+    ...(identity ? { identity } : {}),
+    ...(scopeOffer.scopes ? { commitScopes: scopeOffer.scopes } : {}),
+  };
+  fs.writeFileSync(configPath(scopeDir), `${JSON.stringify(config, null, 2)}\n`);
+  emit(ctx, `Factory created. Scope: ${scopeDir}. Flow: ${roles.join(", ")}.`);
+  emit(
+    ctx,
+    facts.check
+      ? `Check recorded: ${facts.check}. A verifier approval now needs a passing runCheck at that exact commit.`
+      : `No check found (no scripts/prove.sh, no package.json test script), so the verifier gate stays on the dispatch latch.`,
+  );
+  if (facts.check && rangeWiring) {
+    if (rangeWiring.action === "appended" || rangeWiring.action === "replaced")
+      emit(ctx, `Range check: ${rangeWiring.action} ${rangeWiring.note}`);
+    else if (rangeWiring.action === "unchanged") emit(ctx, "Range check: already wired (unchanged)");
+    else
+      emit(ctx, `Range check: this check is not an editable shell script owned by this repo; wire it by appending: ${rangeWiring.note}`);
+  } else if (!facts.check) {
+    emit(ctx, `Range check: none wired (no check configured); one line covers it when a check lands: ${rangeWiringLine()}`);
+  }
+  const skillsDir = path.join(scopeDir, ".pi", "skills");
+  const brief = [
+    `Task zero for the new factory at ${scopeDir}.`,
+    `Generate the project verification skill before anything else. Follow the create-verification skill exactly and interview the repo, not the user:`,
+    `write ${skillsDir}/verify-<app>/SKILL.md with Launch, Doctor, Drive, Evidence, and Cleanup, plus features/ for the top 3 to 5 features.`,
+    `Then run those instructions once on one feature end to end and confirm the evidence still exists after cleanup. Never-executed counts as draft.`,
+    `Prefer a harness the repo already has: Playwright, Cypress, a PTY helper, or curl. Do not add a verification framework.`,
+    `Report the skill path and the proof you ran. Builders stay refused until ${skillsDir}/verify-*/SKILL.md exists.`,
+  ].join(" ");
+  // No session replacement: the brief rides in the injected section until a verify skill exists.
+  const zeroPath = path.join(scopeDir, TASK_ZERO_REL);
+  fs.mkdirSync(path.dirname(zeroPath), { recursive: true });
+  fs.writeFileSync(zeroPath, `${brief}\n`);
+  deps.setMode(true, ctx);
+  emit(
+    ctx,
+    `Task zero underway. The head generates the verification skill at ${skillsDir}/verify-*/SKILL.md before anything else.`,
+  );
+  // Ask the head to start now without replacing the session, which is what sendUserMessage does.
+  // Print mode cannot resolve the entry this turn ends on, so there the marker below is the path:
+  // the next message carries the brief in the injected section.
+  if (ctx.hasUI) {
+    try {
+      deps.sendMessage(
+        { customType: "factory-task-zero", content: brief, display: true },
+        { triggerTurn: true },
+      );
+    } catch {
+      // a host without custom messages still gets the brief from the injected section
+    }
+  }
+}
+
+/**
+ * Update an existing factory in place. Never recreates or rewrites flow, check.command,
+ * agents, createdAt, subagent, the verification skill, or task zero; repairs identity, hooks,
+ * commitScopes, and the range-check wiring where they are missing or stale. A run that changes
+ * nothing leaves .pi/factory.json byte-identical and says so.
+ * @param {any} ctx
+ * @returns {Promise<void>}
+ */
+async function updateFactory(ctx: any): Promise<void> {
+  const scopeDir = ctx.cwd;
+  const configP = configPath(scopeDir);
+  let config: any;
+  try {
+    config = JSON.parse(fs.readFileSync(configP, "utf8"));
+  } catch (e: any) {
+    emit(ctx, `Factory config at ${configP} is unreadable (${e?.message ?? "parse error"}). Repair it by hand, then re-run /setup-factory.`);
+    return;
+  }
+  const before = fs.readFileSync(configP, "utf8");
+  const changed: string[] = [];
+  const unchanged: string[] = [];
+  const human: string[] = [];
+  emit(ctx, `Factory already exists at ${scopeDir}. Updating in place: recorded settings are kept, missing or stale wiring is repaired.`);
+
+  // Identity: the recorded value wins unless the human confirms a replacement; git config alone
+  // never overwrites it silently, and a missing git identity is never invented.
+  const recordedName = typeof config?.identity?.name === "string" ? config.identity.name.trim() : "";
+  const recordedEmail = typeof config?.identity?.email === "string" ? config.identity.email.trim() : "";
+  const recordedComplete = recordedName !== "" && recordedEmail !== "";
+  const localName = gitConfigValue(scopeDir, "user.name");
+  const localEmail = gitConfigValue(scopeDir, "user.email");
+  const localComplete = localName !== "" && localEmail !== "";
+  if (recordedComplete) {
+    if (localComplete && (localName !== recordedName || localEmail !== recordedEmail)) {
+      let replace = false;
+      if (ctx.hasUI) {
+        const yes = await ctx.ui.confirm(
+          `Replace the recorded identity ${recordedName} <${recordedEmail}> with git config ${localName} <${localEmail}>?`,
+          "The recorded identity is what the commit guard checks every commit against, so a replacement changes what commits must carry.",
+        );
+        replace = yes === true;
+      }
+      if (replace) {
+        config.identity = { name: localName, email: localEmail };
+        changed.push("identity");
+        emit(ctx, `Identity: ${localName} <${localEmail}> (replaced the recorded value after confirmation)`);
+      } else {
+        unchanged.push("identity");
+        emit(ctx, `Identity: ${recordedName} <${recordedEmail}> (unchanged)`);
+        human.push(
+          `git config identity ${localName} <${localEmail}> differs from the recorded identity; the recorded value was kept. Re-run /setup-factory and confirm to replace it, or align git config.`,
+        );
+      }
+    } else {
+      unchanged.push("identity");
+      emit(ctx, `Identity: ${recordedName} <${recordedEmail}> (unchanged)`);
+      if (!localComplete)
+        human.push("git config user.name/email are missing; set them and re-run /setup-factory if the recorded identity should change.");
+    }
+  } else if (localComplete) {
+    config.identity = { name: localName, email: localEmail };
+    changed.push("identity");
+    emit(ctx, `Identity: ${localName} <${localEmail}>`);
+  } else {
+    unchanged.push("identity");
+    emit(
+      ctx,
+      'No identity recorded: set git config user.name "..." and git config user.email "..." in this repo, then re-run /setup-factory to record it.',
+    );
+    human.push("no identity is recorded and git config has none; set both, then re-run /setup-factory.");
+  }
+
+  const hooks = wireHooks(scopeDir);
+  if (hooks.status === "unchanged") {
+    unchanged.push("hooks");
+    emit(ctx, `Hooks: core.hooksPath ${hooks.reason} (unchanged)`);
+  } else if (hooks.status === "installed") {
+    changed.push("hooks");
+    emit(ctx, `Hooks: installed core.hooksPath ${hooks.reason}`);
+  } else {
+    unchanged.push("hooks");
+    emit(ctx, `Hooks: skipped (${hooks.reason})`);
+  }
+
+  const recordedScopes = validScopes(config?.commitScopes);
+  if (recordedScopes) {
+    unchanged.push("commitScopes");
+    emit(ctx, `Commit scopes: ${recordedScopes.join(", ")} (unchanged)`);
+  } else {
+    const observed = observedScopes(scopeDir);
+    if (!observed.length) {
+      unchanged.push("commitScopes");
+      emit(ctx, `Commit scopes: none observed in recent commit subjects; the guard default (${DEFAULT_SCOPE_LIST}) applies.`);
+    } else {
+      const proposal = observed.map((o) => o.scope);
+      const counts = observed.map((o) => `${o.scope} ${o.count}`).join(", ");
+      let accept = !ctx.hasUI;
+      if (ctx.hasUI) {
+        const yes = await ctx.ui.confirm(
+          "Record the commit scopes observed in recent commit subjects?",
+          `Observed: ${counts}. Recording publishes these as this workspace's scope set; unobserved scopes stay rejected.`,
+        );
+        accept = yes === true;
+      }
+      if (accept) {
+        config.commitScopes = proposal;
+        changed.push("commitScopes");
+        emit(ctx, `Commit scopes: recorded the observed set ${proposal.join(", ")} (counts: ${counts}).`);
+      } else {
+        unchanged.push("commitScopes");
+        emit(ctx, `Commit scopes: observed ${counts} but declined; the guard default (${DEFAULT_SCOPE_LIST}) applies.`);
+        human.push("commitScopes were observed but declined; the guard default applies.");
+      }
+    }
+  }
+
+  const command = typeof config?.check?.command === "string" ? config.check.command.trim() : "";
+  if (!command) {
+    unchanged.push("check command");
+    emit(ctx, `Range check: no check configured, so nothing is wired. One line covers it once a check exists: ${rangeWiringLine()}`);
+    human.push(`no check is configured; add one and re-run /setup-factory to wire the range check (${rangeWiringLine()}).`);
+  } else {
+    const wiring = wireRangeCheck(scopeDir, command);
+    if (wiring.action === "appended" || wiring.action === "replaced") {
+      config.check = { ...(config.check ?? {}), command: wiring.command };
+      changed.push("check command");
+      emit(ctx, `Range check: ${wiring.action} ${wiring.note}`);
+    } else if (wiring.action === "unchanged") {
+      unchanged.push("check command");
+      emit(ctx, "Range check: already wired (unchanged)");
+    } else {
+      unchanged.push("check command");
+      emit(ctx, `Range check: this check is not an editable shell script owned by this repo, so it was left alone. Wire it by appending: ${wiring.note}`);
+      human.push(`check.command is not an editable shell script owned by this repo; append the range line by hand: ${wiring.note}`);
+    }
+  }
+
+  const next = `${JSON.stringify(config, null, 2)}\n`;
+  if (next !== before) fs.writeFileSync(configP, next);
+
+  emit(ctx, changed.length ? `Changed: ${changed.join(", ")}.` : "Changed: nothing.");
+  emit(ctx, unchanged.length ? `Unchanged: ${unchanged.join(", ")}.` : "Unchanged: nothing.");
+  emit(ctx, human.length ? `Still needs a human: ${human.join(" ")}` : "Still needs a human: nothing.");
 }

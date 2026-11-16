@@ -21,6 +21,9 @@ function sandbox() {
     new URL("../skills/commit-protocol/SKILL.md", import.meta.url),
     path.join(dir, "skills", "commit-protocol", "SKILL.md"),
   );
+  // The extension resolves the running package's install-hooks.sh and check-commits.sh from its
+  // own location, so the sandbox carries the real scripts and setup exercises the real files.
+  fs.cpSync(new URL("../scripts/", import.meta.url), path.join(dir, "scripts"), { recursive: true });
   const candidates = [
     "/root/.pi/agent/npm/node_modules",
     ...String(process.env.FACTORY_HOST_MODULES || "").split(":"),
@@ -32,8 +35,13 @@ function sandbox() {
 }
 
 let mod;
+// The primary sandbox root carries the copied scripts/, so setup tests compare against the
+// hooks and range-check paths the running extension resolves, not the real checkout's.
+let MOD_ROOT = "";
 try {
-  mod = await import(new URL(`file://${sandbox()}`).href);
+  const extPath = sandbox();
+  MOD_ROOT = path.resolve(path.dirname(fileURLToPath(new URL(`file://${extPath}`).href)), "..");
+  mod = await import(new URL(`file://${extPath}`).href);
 } catch (error) {
   console.error(`FAIL: cannot load the extension. ${error.message}`);
   process.exit(1);
@@ -1763,6 +1771,299 @@ test("/setup-factory without a git identity omits the field and says how to set 
     "setup prints how to set the identity",
     logs.join("\n"),
   );
+});
+
+// Setup-update fixtures: real temp repos with a pre-existing factory config. The extension
+// resolves hooks and the range script from the sandbox that copied the real scripts/, so the
+// tests exercise the real install-hooks.sh and check-commits.sh files.
+const SANDBOX_HOOKS = path.join(MOD_ROOT, "scripts", "hooks");
+const SANDBOX_CHECK = path.join(MOD_ROOT, "scripts", "check-commits.sh");
+
+async function withLogs(fn) {
+  const logs = [];
+  const orig = console.log;
+  console.log = (...a) => logs.push(a.join(" "));
+  try {
+    await fn();
+  } finally {
+    console.log = orig;
+  }
+  return logs;
+}
+
+function countOccurrences(text, needle) {
+  return text.split(needle).length - 1;
+}
+
+function existingFactoryRepo(scopes = ["api", "api", "cli"]) {
+  const repo = tempGitRepo();
+  const cfg = path.join(repo, ".pi", "factory.json");
+  fs.writeFileSync(
+    cfg,
+    `${JSON.stringify(
+      {
+        scopeDir: repo,
+        createdAt: "2020-01-01T00:00:00.000Z",
+        agents: ["head", "builder", "verifier", "reviewer"],
+        subagent: "worker",
+        flow: { roles: ["builder", "verifier", "reviewer"], optional: [], agreedAt: "2020-01-01T00:00:00.000Z" },
+        mode: "on",
+        check: { command: "bash scripts/prove.sh" },
+        identity: { name: "Test Dev", email: "dev@example.com" },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "scripts", "prove.sh"), "#!/bin/sh\nexit 0\n");
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  for (const scope of scopes) {
+    const f = `f-${Math.random().toString(36).slice(2)}.txt`;
+    fs.writeFileSync(path.join(repo, f), "x\n");
+    runGit(repo, ["add", f]);
+    runGit(repo, ["commit", "-q", "-m", `feat(${scope}): subject for ${scope}`]);
+  }
+  return repo;
+}
+
+test("updating an existing factory keeps its records and wires what is missing", async () => {
+  const repo = existingFactoryRepo();
+  const logs = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const config = readConfig(repo);
+  record(
+    JSON.stringify(config.flow) === JSON.stringify({ roles: ["builder", "verifier", "reviewer"], optional: [], agreedAt: "2020-01-01T00:00:00.000Z" }),
+    "the update keeps the recorded flow",
+    JSON.stringify(config.flow),
+  );
+  record(
+    JSON.stringify(config.agents) === JSON.stringify(["head", "builder", "verifier", "reviewer"]),
+    "the update keeps the recorded agents",
+    JSON.stringify(config.agents),
+  );
+  record(config.createdAt === "2020-01-01T00:00:00.000Z", "the update keeps createdAt", config.createdAt);
+  record(config.subagent === "worker", "the update keeps subagent", config.subagent);
+  record(
+    config.identity?.name === "Test Dev" && config.identity?.email === "dev@example.com",
+    "the update keeps the recorded identity",
+    JSON.stringify(config.identity),
+  );
+  record(
+    config.check?.command?.startsWith("bash scripts/prove.sh"),
+    "the original check line survives the update",
+    config.check?.command,
+  );
+  record(
+    countOccurrences(config.check?.command ?? "", "check-commits.sh") === 1,
+    "the range line is appended exactly once",
+    config.check?.command,
+  );
+  record(
+    JSON.stringify(config.commitScopes) === JSON.stringify(["api", "cli", "factory"]),
+    "commitScopes are recorded from history sorted by frequency then name",
+    JSON.stringify(config.commitScopes),
+  );
+  record(
+    runGit(repo, ["config", "core.hooksPath"]).trim() === SANDBOX_HOOKS,
+    "the update wires core.hooksPath to the running package",
+    runGit(repo, ["config", "core.hooksPath"]).trim(),
+  );
+  const text = logs.join("\n");
+  record(text.includes("Factory already exists at"), "the update prints the existing-factory header", text.slice(0, 200));
+  record(text.includes("Commit scopes: recorded the observed set api, cli, factory (counts: api 2, cli 1, factory 1)."), "the update reports the observed scope counts", text);
+  record(text.includes("(unchanged)"), "the update reports what stayed unchanged", text);
+  record(text.includes("Changed:"), "the update prints the summary", text);
+  record(text.includes("check-commits.sh"), "the update prints the range wiring", text);
+  record(!text.includes("Factory created. Scope:"), "the update never takes the fresh-setup path", text);
+  record(
+    !fs.existsSync(path.join(repo, ".pi", "factory", "task-zero.md")),
+    "the update creates no task zero",
+    String(fs.existsSync(path.join(repo, ".pi", "factory", "task-zero.md"))),
+  );
+  record(!fs.existsSync(path.join(repo, ".pi", "skills")), "the update creates no verify skill", "skills dir exists");
+});
+
+test("a second update run leaves the config byte-identical and reports nothing changed", async () => {
+  const repo = existingFactoryRepo();
+  await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const bytes = fs.readFileSync(path.join(repo, ".pi", "factory.json"), "utf8");
+  const second = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  record(
+    fs.readFileSync(path.join(repo, ".pi", "factory.json"), "utf8") === bytes,
+    "the second run leaves .pi/factory.json byte-identical",
+    "config bytes changed",
+  );
+  record(
+    countOccurrences(readConfig(repo).check.command, "check-commits.sh") === 1,
+    "the range line is still there exactly once",
+    readConfig(repo).check.command,
+  );
+  const text = second.join("\n");
+  record(text.includes("Changed: nothing."), "the second run says Changed: nothing.", text);
+  record(text.includes("Range check: already wired (unchanged)"), "the second run reports the unchanged wiring", text);
+});
+
+test("a stale check-commits.sh line is repaired to the running package", async () => {
+  const repo = existingFactoryRepo();
+  await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const cfg = path.join(repo, ".pi", "factory.json");
+  const config = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  config.check.command = config.check.command.replace(SANDBOX_CHECK, "/old/package/scripts/check-commits.sh");
+  fs.writeFileSync(cfg, `${JSON.stringify(config, null, 2)}\n`);
+  const logs = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const fixed = readConfig(repo).check.command;
+  record(fixed.includes(SANDBOX_CHECK), "the stale line is replaced with the running package path", fixed);
+  record(!fixed.includes("/old/package"), "the stale package path is gone", fixed);
+  record(countOccurrences(fixed, "check-commits.sh") === 1, "the repaired line is still exactly one", fixed);
+  record(logs.join("\n").includes("Range check: replaced"), "the update reports the replacement", logs.join("\n"));
+});
+
+test("update does not replace a recorded identity without a yes", async () => {
+  const repo = existingFactoryRepo();
+  runGit(repo, ["config", "user.name", "Alice Dev"]);
+  runGit(repo, ["config", "user.email", "alice@example.com"]);
+  const logs = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const kept = readConfig(repo).identity;
+  record(kept?.name === "Test Dev" && kept?.email === "dev@example.com", "no UI keeps the recorded identity", JSON.stringify(kept));
+  const text = logs.join("\n");
+  record(text.includes("Test Dev <dev@example.com> (unchanged)"), "the kept identity is reported unchanged", text);
+  record(text.includes("differs from the recorded identity"), "the difference is surfaced for a human", text);
+
+  const yesLogs = await withLogs(async () => {
+    const { run } = harness(repo, { hasUI: true, confirm: true });
+    await run("setup-factory");
+  });
+  const replaced = readConfig(repo).identity;
+  record(replaced?.name === "Alice Dev" && replaced?.email === "alice@example.com", "a confirmed yes replaces the recorded identity", JSON.stringify(replaced));
+  record(yesLogs.join("\n").includes("replaced the recorded value after confirmation"), "the replacement is reported", yesLogs.join("\n"));
+});
+
+test("update with neither recorded nor git identity writes nothing and prints the repair line", async () => {
+  const repo = tempGitRepo();
+  runGit(repo, ["config", "--unset", "user.name"]);
+  runGit(repo, ["config", "--unset", "user.email"]);
+  const cfg = path.join(repo, ".pi", "factory.json");
+  const seeded = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  delete seeded.identity;
+  fs.writeFileSync(cfg, `${JSON.stringify(seeded, null, 2)}\n`);
+  const bytes = fs.readFileSync(cfg, "utf8");
+  const logs = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const config = readConfig(repo);
+  record(!("identity" in config), "no identity key is invented", JSON.stringify(Object.keys(config)));
+  record(
+    logs.join("\n").includes('git config user.name "..."'),
+    "the existing repair line is printed",
+    logs.join("\n"),
+  );
+  record(fs.readFileSync(cfg, "utf8") === bytes, "no identity write means no config write", "config changed");
+});
+
+test("a non-editable check command is left alone and the range line is printed", async () => {
+  const repo = existingFactoryRepo();
+  runGit(repo, ["config", "core.hooksPath", SANDBOX_HOOKS]); // pre-wired so hooks stay unchanged
+  const cfg = path.join(repo, ".pi", "factory.json");
+  const config = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  config.check = { command: "npm test" };
+  config.commitScopes = ["api", "cli", "factory"]; // already recorded, so nothing else changes
+  fs.writeFileSync(cfg, `${JSON.stringify(config, null, 2)}\n`);
+  const bytes = fs.readFileSync(cfg, "utf8");
+  const logs = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  record(readConfig(repo).check?.command === "npm test", "the npm test command is unchanged", readConfig(repo).check?.command);
+  record(logs.join("\n").includes("check-commits.sh"), "the range line is printed as advice", logs.join("\n"));
+  record(fs.readFileSync(cfg, "utf8") === bytes, "no file was modified", "config changed");
+});
+
+test("a check script inside a nested repo is protected from the range wiring", async () => {
+  const outer = tempGitRepo();
+  const nested = path.join(outer, "vendor-tool");
+  fs.mkdirSync(nested, { recursive: true });
+  runGit(nested, ["init", "-q", "-b", "main"]);
+  runGit(nested, ["config", "user.name", "Test Dev"]);
+  runGit(nested, ["config", "user.email", "dev@example.com"]);
+  fs.writeFileSync(path.join(nested, "run.sh"), "#!/bin/sh\nexit 0\n");
+  runGit(nested, ["add", "run.sh"]);
+  runGit(nested, ["commit", "-q", "-m", "feat(factory): nested seed"]);
+  runGit(outer, ["add", "-f", "vendor-tool"]); // a gitlink entry, like the workspace gate
+  fs.writeFileSync(path.join(outer, "seed.txt"), "s\n");
+  runGit(outer, ["add", "seed.txt"]);
+  runGit(outer, ["commit", "-q", "-m", "feat(factory): seed"]);
+  runGit(outer, ["config", "core.hooksPath", SANDBOX_HOOKS]);
+  const cfg = path.join(outer, ".pi", "factory.json");
+  const seeded = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  fs.writeFileSync(cfg, `${JSON.stringify({ ...seeded, check: { command: "bash vendor-tool/run.sh" }, commitScopes: ["factory"] }, null, 2)}\n`);
+  const bytes = fs.readFileSync(cfg, "utf8");
+  const logs = await withLogs(async () => {
+    const { run } = harness(outer);
+    await run("setup-factory");
+  });
+  record(readConfig(outer).check?.command === "bash vendor-tool/run.sh", "the nested repo's check script is unchanged", readConfig(outer).check?.command);
+  record(logs.join("\n").includes("check-commits.sh"), "the range line is printed instead", logs.join("\n"));
+  record(fs.readFileSync(cfg, "utf8") === bytes, "no file was modified", "config changed");
+});
+
+test("fresh setup in a real git repo wires hooks and scopes, and a second run is idempotent", async () => {
+  const repo = tempGitRepo();
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  fs.mkdirSync(path.join(repo, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "scripts", "prove.sh"), "#!/bin/sh\nexit 0\n");
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  fs.writeFileSync(path.join(repo, "app.txt"), "x\n");
+  runGit(repo, ["add", "app.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): app"]);
+  const logs = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const config = readConfig(repo);
+  record(
+    config.identity?.name === "Test Dev" && config.identity?.email === "dev@example.com",
+    "fresh setup records the git identity",
+    JSON.stringify(config.identity),
+  );
+  record(JSON.stringify(config.commitScopes) === JSON.stringify(["factory"]), "fresh setup records the observed scopes", JSON.stringify(config.commitScopes));
+  record(config.check?.command?.startsWith("bash scripts/prove.sh"), "fresh setup records the prove.sh check", config.check?.command);
+  record(countOccurrences(config.check?.command ?? "", "check-commits.sh") === 1, "the range line rides on the recorded check", config.check?.command);
+  record(runGit(repo, ["config", "core.hooksPath"]).trim() === SANDBOX_HOOKS, "fresh setup wires the hooks to the running package", runGit(repo, ["config", "core.hooksPath"]).trim());
+  const text = logs.join("\n");
+  record(text.includes("Factory created. Scope:"), "fresh setup prints the creation line", text.slice(-600));
+  record(text.includes("Commit scopes: recorded the observed set factory (counts: factory 2)."), "fresh setup reports the scope counts", text);
+  const bytes = fs.readFileSync(path.join(repo, ".pi", "factory.json"), "utf8");
+  const second = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const secondText = second.join("\n");
+  record(secondText.includes("Factory already exists at"), "the second run takes the update path", secondText.slice(0, 200));
+  record(secondText.includes("Changed: nothing."), "the second run reports nothing changed", secondText);
+  record(fs.readFileSync(path.join(repo, ".pi", "factory.json"), "utf8") === bytes, "the second run leaves the config byte-identical", "config changed");
 });
 
 test("the guard rejects a bad subject and prints a valid example", async () => {
