@@ -4,12 +4,23 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+  DurableUnavailableError,
+  closeStores,
+  eventTail,
+  readLedger,
+  readTask,
+  resolveScopeDir,
+  storePath,
+  updateTask,
+  type LedgerApproval as Approval,
+  type LedgerBlocker as Blocker,
+  type LedgerCheck as CheckRun,
+  type LedgerSnapshot,
+  type LedgerTask as Task,
+} from "./durable/index.ts";
 
-type TaskStatus = "running" | "verifying" | "reviewing" | "merged" | "abandoned" | "paused";
-type Size = "small" | "architecture";
 type ApprovalRole = "reviewer" | "verifier" | "docs-updater";
-type Approval = { role: ApprovalRole; commit: string; ok: boolean };
-type Blocker = { what: string; why: string; needed: string; next: string } | null;
 type HumanFormat = "yes_no" | "choice" | "free_text";
 type HumanRequest = {
   question: string;
@@ -20,26 +31,6 @@ type HumanRequest = {
   attempts: number;
 };
 const MAX_HUMAN_RETRIES = 3;
-type CheckRun = {
-  command: string;
-  cwd: string;
-  commit: string;
-  exitCode: number;
-  ok: boolean;
-  at: string;
-  summary: string;
-};
-type Task = {
-  status: TaskStatus;
-  approvals: Approval[];
-  blocker: Blocker;
-  commit: string | null;
-  size: Size | null;
-  dispatched: string[];
-  check: CheckRun | null;
-  worktreePath: string | null;
-};
-type FactoryState = { scopeDir: string; tasks: Record<string, Task>; human: Record<string, HumanRequest> };
 type HooksOutcome = { status: "unchanged" | "installed" | "skipped"; reason: string };
 type ScopeCount = { scope: string; count: number };
 type RangeWiring = { command: string; action: "appended" | "replaced" | "unchanged" | "left"; note: string };
@@ -57,7 +48,6 @@ function isWorktreePathSafe(worktree: string): boolean {
 const NO_FACTORY = "No factory found in this directory.\nRun /setup-factory to create one.";
 const CONFIG_REL = ".pi/factory.json";
 const PLAN_REL = ".pi/factory/plan";
-const TASKS_REL = path.join(".pi", "factory", "tasks");
 const TASK_ZERO_REL = ".pi/factory/task-zero.md";
 const MODE_ENTRY = "factory-mode";
 const DEFAULT_SUBAGENT = "delegate";
@@ -484,79 +474,47 @@ function agreedRoles(config: string): string[] {
   return [...CORE_ROLES];
 }
 
-const states = new Map<string, FactoryState>();
 // shortcut: this record is per process, so a stale entry costs one honest message rather than a wrong artifact; make it durable only if a host ever reports launch capability directly.
 const childLaunchFails = new Set<string>();
+// Human requests are session-scoped conversation, not task state: they are re-derived by asking
+// again, so they stay in memory and never touch the ledger.
+const humanRequests = new Map<string, Record<string, HumanRequest>>();
 
-function taskJsonPath(scopeDir: string, taskId: string): string {
-  return path.join(scopeDir, TASKS_REL, `${safeTaskId(taskId)}.json`);
-}
-
-// The .md log is the human trail; these files are the machine state. A corrupt or half-written
-// file is skipped so one bad task never costs the rest of the scope its state.
-function loadTasks(scopeDir: string): Record<string, Task> {
-  const tasks: Record<string, Task> = {};
-  let names: string[];
-  try {
-    names = fs.readdirSync(path.join(scopeDir, TASKS_REL));
-  } catch {
-    return tasks;
+function humanState(scopeDir: string): Record<string, HumanRequest> {
+  const key = resolveScopeDir(scopeDir);
+  let human = humanRequests.get(key);
+  if (!human) {
+    human = {};
+    humanRequests.set(key, human);
   }
-  for (const name of names) {
-    if (!name.endsWith(".json")) continue;
-    try {
-      const task = JSON.parse(fs.readFileSync(path.join(scopeDir, TASKS_REL, name), "utf-8"));
-      if (task && typeof task === "object" && Array.isArray(task.approvals) && Array.isArray(task.dispatched))
-        tasks[name.slice(0, -5)] = task as Task;
-    } catch {
-      // unreadable state is skipped, never fatal
-    }
-  }
-  return tasks;
+  return human;
 }
 
-function saveTask(state: FactoryState, taskId: string, task: Task): void {
-  try {
-    const p = taskJsonPath(state.scopeDir, taskId);
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, `${JSON.stringify(task, null, 2)}\n`);
-  } catch {
-    // a task that cannot be written still lives in memory for this process
-  }
+// A missing or unopenable store fails closed: the tool reports the install line and writes
+// nothing. Every factory tool is registered through `durableTool`, so no tool can fall back to
+// JSON state and no tool body repeats the catch.
+function storeFailure(error: unknown): string | null {
+  return error instanceof DurableUnavailableError ? error.message : null;
 }
 
-function getState(scopeDir: string): FactoryState {
-  let state = states.get(scopeDir);
-  if (!state) {
-    state = { scopeDir, tasks: loadTasks(scopeDir), human: {} };
-    states.set(scopeDir, state);
-  }
-  return state;
+function durableTool<T extends { execute: (...args: any[]) => Promise<any> }>(definition: T): T {
+  const execute = definition.execute.bind(definition);
+  return {
+    ...definition,
+    async execute(...args: any[]) {
+      try {
+        return await execute(...args);
+      } catch (error) {
+        const message = storeFailure(error);
+        if (message === null) throw error;
+        return textResult(message, { durable: false });
+      }
+    },
+  } as T;
 }
 
-function getOrCreateTask(state: FactoryState, taskId: string): Task {
-  let task = state.tasks[taskId];
-  if (!task) {
-    task = {
-      status: "running",
-      approvals: [],
-      blocker: null,
-      commit: null,
-      size: null,
-      dispatched: [],
-      check: null,
-      worktreePath: null,
-    };
-    state.tasks[taskId] = task;
-  }
-  return task;
-}
-
-function requireTask(state: FactoryState, taskId: string): Task | null {
-  return state.tasks[taskId] ?? null;
-}
-
-// Pause/resume log. LogLine: "- <time> | <event> | <commit>". Git branch and worktree stay the source of truth. The log is only a bookmark.
+// Pause/resume log lines live in the ledger now. LogLine: "- <time> | <event> | <commit>".
+// Git branch and worktree stay the source of truth; the event list is only a bookmark.
 function safeTaskId(taskId: string): string {
   return taskId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80) || "task";
 }
@@ -569,31 +527,6 @@ function worktreePathFor(scopeDir: string, taskId: string): string {
 
 function worktreeBranchFor(taskId: string): string {
   return `factory/${safeTaskId(taskId)}`;
-}
-
-function taskLogPath(cwd: string, taskId: string): string {
-  return path.join(cwd, TASKS_REL, `${safeTaskId(taskId)}.md`);
-}
-
-function appendTaskLog(cwd: string, taskId: string, event: TaskStatus, commit: string | null, note?: string): number {
-  try {
-    const p = taskLogPath(cwd, taskId);
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    const tail = note ? ` | ${note}` : "";
-    fs.appendFileSync(p, `- ${new Date().toISOString()} | ${event} | ${commit ?? "-"}${tail}\n`);
-    return fs.readFileSync(p, "utf-8").split("\n").filter((l) => l.startsWith("- ")).length;
-  } catch {
-    return 0;
-  }
-}
-
-function readTaskLogTail(cwd: string, taskId: string, n = 20): string {
-  try {
-    const lines = fs.readFileSync(taskLogPath(cwd, taskId), "utf-8").split("\n").filter(Boolean);
-    return lines.slice(-n).join("\n") || "(empty log)";
-  } catch {
-    return "(no log yet)";
-  }
 }
 
 function checkHumanAnswer(req: HumanRequest, answer: string): string | null {
@@ -638,8 +571,7 @@ function hasVerificationSkill(scopeDir: string): boolean {
   return verificationSkillPath(scopeDir) !== null;
 }
 
-function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: string } {
-  const task = state.tasks[taskId];
+function canMerge(taskId: string, task: Task | null, scopeDir: string): { ok: boolean; reason: string } {
   const dispatchedLabel = task ? (task.dispatched.length ? task.dispatched.join(", ") : "none") : "none";
   const disp = `(dispatched: ${dispatchedLabel})`;
   if (!task) return { ok: false, reason: `Unknown task "${taskId}" ${disp}. Next: ensureWorktree("${taskId}"), then planVerdict("${taskId}","small"|"architecture",why).` };
@@ -656,7 +588,7 @@ function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: s
   if (!task.dispatched.includes("builder"))
     return { ok: false, reason: `Task "${taskId}" never dispatched a builder ${disp}. Next: launchAgent("${taskId}","builder").` };
   if (task.size === "architecture") {
-    if (!planExists(state.scopeDir, taskId))
+    if (!planExists(scopeDir, taskId))
       return {
         ok: false,
         reason: `Task "${taskId}" is architecture-sized and has no plan at ${path.join(PLAN_REL, `${safeTaskId(taskId)}.md`)} ${disp}. Next: launchAgent("${taskId}","planner").`,
@@ -678,7 +610,7 @@ function canMerge(taskId: string, state: FactoryState): { ok: boolean; reason: s
   if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval ${disp}. Next: launchAgent("${taskId}","verifier"), then runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
   if (verify.commit !== task.commit)
     return { ok: false, reason: `Task "${taskId}" verifier approval is stale at ${verify.commit} vs ${task.commit} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
-  const gap = checkRequirement(task, state.scopeDir, task.commit);
+  const gap = checkRequirement(task, scopeDir, task.commit);
   if (gap)
     return {
       ok: false,
@@ -855,6 +787,12 @@ export default function factory(pi: ExtensionAPI): void {
     restoreMode(ctx);
   });
 
+  // The harness is a process resource: shutdown closes it. `close()` is not a commit, so a
+  // committed task is already stored and the next process resumes whatever ran.
+  pi.on("session_shutdown", async (_event: any, _ctx: any) => {
+    await closeStores();
+  });
+
   pi.on("session_tree", (_event: any, ctx: any) => {
     restoreMode(ctx);
   });
@@ -889,7 +827,7 @@ export default function factory(pi: ExtensionAPI): void {
     return { systemPrompt: `${base}${section}` };
   });
 
-  pi.registerTool({
+  pi.registerTool(durableTool({
     name: "planVerdict",
     label: "Record size verdict",
     description:
@@ -902,26 +840,32 @@ export default function factory(pi: ExtensionAPI): void {
       why: Type.String({ minLength: 1, description: "Why the request is that size" }),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const state = getState(ctx.cwd);
-      const task = getOrCreateTask(state, params.taskId);
-      if (task.status === "paused" || task.status === "abandoned")
+      const task = await readTask(ctx.cwd, params.taskId);
+      if (task && (task.status === "paused" || task.status === "abandoned"))
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
-      if (task.size && task.size !== params.size && task.dispatched.some((r) => r === "builder" || r === "verifier"))
+      if (task?.size && task.size !== params.size && task.dispatched.some((r) => r === "builder" || r === "verifier"))
         return textResult(
           `Refused: "${params.taskId}" already dispatched a ${task.size === "architecture" ? "builder" : "builder"} under a "${task.size}" verdict. A verdict cannot shrink after build work starts.`,
           { taskId: params.taskId, size: task.size },
         );
-      task.size = params.size;
-      saveTask(state, params.taskId, task);
-      const n = appendTaskLog(ctx.cwd, params.taskId, "running", task.commit, `size=${params.size}: ${params.why}`);
+      const result = await updateTask(
+        ctx.cwd,
+        params.taskId,
+        (t) => {
+          t.size = params.size;
+          t.why = params.why;
+          t.planPath = planPath(ctx.cwd, params.taskId);
+        },
+        { event: { kind: "running", commit: task?.commit ?? null, note: `size=${params.size}: ${params.why}` } },
+      );
       return textResult(
-        `Recorded size verdict "${params.size}" for "${params.taskId}" at event-${n}: ${params.why}`,
+        `Recorded size verdict "${params.size}" for "${params.taskId}" at event-${result.eventCount}: ${params.why}`,
         { taskId: params.taskId, size: params.size },
       );
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(durableTool({
     name: "launchAgent",
     label: "Launch agent",
     description:
@@ -932,37 +876,37 @@ export default function factory(pi: ExtensionAPI): void {
       task: Type.String({ minLength: 1, description: "Work description for the agent" }),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const state = getState(ctx.cwd);
-      const task = getOrCreateTask(state, params.taskId);
-      if (task.status === "paused" || task.status === "abandoned")
-        return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
-      if ((params.role === "builder" || params.role === "verifier") && !hasVerificationSkill(state.scopeDir))
+      const current = await readTask(ctx.cwd, params.taskId);
+      if (current && (current.status === "paused" || current.status === "abandoned"))
+        return textResult(`Refused: task "${params.taskId}" is ${current.status}.`, { taskId: params.taskId });
+      if ((params.role === "builder" || params.role === "verifier") && !hasVerificationSkill(ctx.cwd))
         return textResult(
-          `Refused: no verification skill for ${state.scopeDir}. Generate one with the create-verification skill first. Expected ${path.join(state.scopeDir, ".pi", "skills")}/verify-*/SKILL.md.`,
+          `Refused: no verification skill for ${ctx.cwd}. Generate one with the create-verification skill first. Expected ${path.join(ctx.cwd, ".pi", "skills")}/verify-*/SKILL.md.`,
           { taskId: params.taskId, role: params.role },
         );
-      if ((params.role === "builder" || params.role === "verifier") && task.size === null)
+      if ((params.role === "builder" || params.role === "verifier") && !current?.size)
         return textResult(
           `Refused: task "${params.taskId}" has no size verdict. Call planVerdict(taskId, "small" | "architecture", why) first.`,
           { taskId: params.taskId, role: params.role },
         );
-      if (params.role === "builder" && task.size === "architecture" && !planExists(ctx.cwd, params.taskId))
+      if (params.role === "builder" && current?.size === "architecture" && !planExists(ctx.cwd, params.taskId))
         return textResult(
           `Refused: this request is architecture-sized and has no plan for "${params.taskId}". Launch the planner first. Expected ${planPath(ctx.cwd, params.taskId)}.`,
           { taskId: params.taskId, role: params.role },
         );
       // A handoff the head must issue itself still counts: the head issues it right after.
-      if (!task.dispatched.includes(params.role)) task.dispatched.push(params.role);
-      saveTask(state, params.taskId, task);
+      const recorded = current?.dispatched.includes(params.role)
+        ? current
+        : (await updateTask(ctx.cwd, params.taskId, (t) => { if (!t.dispatched.includes(params.role)) t.dispatched.push(params.role); })).task;
       const agentName = subagentName(ctx.cwd);
       const brief = roleBrief(params.role);
       const plan = ROLE_SKILLS[params.role] ?? { skills: false, protocol: false };
       const skillValue = plan.skills;
       // The lane travels with the brief, so a role never invents its own worktree.
-      const lane = task.worktreePath
-        ? `Task lane: do all file work inside ${task.worktreePath} (branch ${worktreeBranchFor(params.taskId)}). Do not create your own worktree.\n\n`
+      const lane = recorded.worktreePath
+        ? `Task lane: do all file work inside ${recorded.worktreePath} (branch ${worktreeBranchFor(params.taskId)}). Do not create your own worktree.\n\n`
         : "";
-      const verifierSkill = params.role === "verifier" ? verificationSkillPath(state.scopeDir) : null;
+      const verifierSkill = params.role === "verifier" ? verificationSkillPath(ctx.cwd) : null;
       const verifierLine = verifierSkill
         ? `Verification skill: ${verifierSkill}. Read it and follow its Launch, Doctor, Drive, Evidence, and Cleanup steps against this task. A passing configured check is not verification by itself.\n\n`
         : "";
@@ -978,9 +922,9 @@ export default function factory(pi: ExtensionAPI): void {
       const missing = brief ? "" : ` (no role brief found for ${params.role})`;
       const skillInstruction = `skill=${JSON.stringify(skillValue)}`;
       const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, ${skillInstruction}, and this exact task text:\n\n${composed}`;
-      const details = { taskId: params.taskId, role: params.role, dispatched: task.dispatched, directLaunch: { agent: agentName, task: composed, skill: skillValue } };
+      const details = { taskId: params.taskId, role: params.role, dispatched: recorded.dispatched, directLaunch: { agent: agentName, task: composed, skill: skillValue } };
       // A child already failed in this process for this scope: retrying spends turns on a known wall.
-      if (childLaunchFails.has(state.scopeDir))
+      if (childLaunchFails.has(resolveScopeDir(ctx.cwd)))
         return textResult(`Nested spawn path unavailable in this process. Dispatch LATCHED for ${params.role}: approvals from this role are legal now. Do not retry the nested path; issue the direct launch below. ${handoff}`, details);
       try {
         // Foreground: the head needs the verdict in hand, and background children are a host
@@ -991,7 +935,7 @@ export default function factory(pi: ExtensionAPI): void {
           // would hide the child's progress and drop its `terminate`. So a tool cannot launch a child
           // here, and the handoff below is the design rather than a workaround. The head issues the
           // exact launch itself.
-          childLaunchFails.add(state.scopeDir);
+          childLaunchFails.add(resolveScopeDir(ctx.cwd));
           return textResult(
             `Nested launch unavailable (${toolText(outcome) || "no message"}). Dispatch LATCHED for ${params.role}: the dispatch is recorded before the spawn attempt, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`,
             details,
@@ -1003,13 +947,13 @@ export default function factory(pi: ExtensionAPI): void {
           role: params.role,
         });
       } catch (e: any) {
-        childLaunchFails.add(state.scopeDir);
+        childLaunchFails.add(resolveScopeDir(ctx.cwd));
         return textResult(`Nested launch unavailable (${e?.message ?? "no message"}). Dispatch LATCHED for ${params.role}: the dispatch is recorded before the spawn attempt, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`, details);
       }
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(durableTool({
     name: "ensureWorktree",
     label: "Ensure task worktree",
     description:
@@ -1021,18 +965,17 @@ export default function factory(pi: ExtensionAPI): void {
       ),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const state = getState(ctx.cwd);
-      const task = getOrCreateTask(state, params.taskId);
-      if (task.status === "paused" || task.status === "abandoned")
-        return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
       if (params.base && /[\n\r]/.test(params.base))
         return textResult(`Refused: invalid base "${params.base}".`, { taskId: params.taskId });
-      const lane = worktreePathFor(state.scopeDir, params.taskId);
+      const task = await readTask(ctx.cwd, params.taskId);
+      if (task && (task.status === "paused" || task.status === "abandoned"))
+        return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
+      const lane = worktreePathFor(ctx.cwd, params.taskId);
       const branch = worktreeBranchFor(params.taskId);
       try {
         if (fs.statSync(lane).isDirectory()) {
-          task.worktreePath = lane;
-          saveTask(state, params.taskId, task);
+          if (task?.worktreePath !== lane)
+            await updateTask(ctx.cwd, params.taskId, (t) => { t.worktreePath = lane; });
           return textResult(`Task "${params.taskId}" already has a lane at ${lane}.`, {
             taskId: params.taskId,
             worktree: lane,
@@ -1046,7 +989,7 @@ export default function factory(pi: ExtensionAPI): void {
           `No bash tool in this session. Open the lane manually: git worktree add '${safeQuote(lane)}' -B '${safeQuote(branch)}' <base>. Nothing recorded.`,
           { taskId: params.taskId },
         );
-      const dir = safeQuote(state.scopeDir);
+      const dir = safeQuote(ctx.cwd);
       const wt = safeQuote(lane);
       const br = safeQuote(branch);
       const resolve = baseResolveScript(dir, params.base);
@@ -1089,9 +1032,13 @@ export default function factory(pi: ExtensionAPI): void {
           `Lane not created at ${lane} from ${m[2] || "no base"}: exit ${m[1]}.\n${text.split("\n").slice(-3).join("\n").trim()}`,
           { taskId: params.taskId },
         );
-      task.worktreePath = lane;
-      saveTask(state, params.taskId, task);
-      const n = appendTaskLog(ctx.cwd, params.taskId, task.status, task.commit, `lane=${lane} from ${m[2]}`);
+      const result = await updateTask(
+        ctx.cwd,
+        params.taskId,
+        (t) => { t.worktreePath = lane; },
+        { event: { kind: task?.status ?? "running", commit: task?.commit ?? null, note: `lane=${lane} from ${m[2]}` } },
+      );
+      const n = result.eventCount;
       return textResult(
         m[1] === "exists"
           ? `Task "${params.taskId}" already has a lane at ${lane} (from ${m[2]}, event-${n}).`
@@ -1099,9 +1046,9 @@ export default function factory(pi: ExtensionAPI): void {
         { taskId: params.taskId, worktree: lane },
       );
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(durableTool({
     name: "setStatus",
     label: "Set task status",
     description:
@@ -1122,8 +1069,7 @@ export default function factory(pi: ExtensionAPI): void {
       commit: Type.Optional(Type.String({ minLength: 1, description: "Branch tip commit" })),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const state = getState(ctx.cwd);
-      const task = requireTask(state, params.taskId);
+      const task = await readTask(ctx.cwd, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
       if (params.status === "merged")
         return textResult(
@@ -1136,41 +1082,53 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: commit "${params.commit}" does not exist in this repository. Task "${params.taskId}" stays at ${task.commit ?? "no commit"}.`,
           { taskId: params.taskId, commit: task.commit },
         );
-      task.status = params.status;
-      if (params.commit) task.commit = params.commit;
-      if (params.status === "abandoned") task.blocker = null;
-      saveTask(state, params.taskId, task);
-      const n = appendTaskLog(ctx.cwd, params.taskId, params.status, task.commit);
+      const result = await updateTask(
+        ctx.cwd,
+        params.taskId,
+        (t) => {
+          t.status = params.status;
+          if (params.commit) t.commit = params.commit;
+          if (params.status === "abandoned") t.blocker = null;
+        },
+        {
+          event: { kind: params.status, commit: params.commit ?? task.commit },
+          settle: params.status === "abandoned" ? "abandoned" : undefined,
+        },
+      );
+      const n = result.eventCount;
+      const at = result.task.commit;
       if (params.status === "paused")
         return textResult(
-          `Task "${params.taskId}" paused at event-${n} on ${task.commit ?? "no commit"}. Resume: read last 20 log lines plus git log --oneline -5, then continue at the next step.`,
+          `Task "${params.taskId}" paused at event-${n} on ${at ?? "no commit"}. Resume: read last 20 log lines plus git log --oneline -5, then continue at the next step.`,
           { taskId: params.taskId, status: params.status },
         );
-      if (params.status === "running" && n > 1)
+      if (params.status === "running" && n > 1) {
+        const ledger = await readLedger(ctx.cwd);
         return textResult(
-          `Task "${params.taskId}" resumed. Log tail:\n${readTaskLogTail(ctx.cwd, params.taskId)}\nNext: git log --oneline -5, then continue at the next step.`,
+          `Task "${params.taskId}" resumed. Log tail:\n${eventTail(ledger, params.taskId)}\nNext: git log --oneline -5, then continue at the next step.`,
           { taskId: params.taskId, status: params.status },
         );
+      }
       return textResult(`Task "${params.taskId}" is now ${params.status}.`, {
         taskId: params.taskId,
         status: params.status,
       });
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(durableTool({
     name: "canMerge",
     label: "Check merge gate",
     description:
       "Check whether a task may merge. Review approval is the minimum; verified flows need both approvals on the exact commit.",
     parameters: Type.Object({ taskId: Type.String({ minLength: 1, description: "Factory task id" }) }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const gate = canMerge(params.taskId, getState(ctx.cwd));
+      const gate = canMerge(params.taskId, await readTask(ctx.cwd, params.taskId), ctx.cwd);
       return textResult(gate.reason, { taskId: params.taskId, ok: gate.ok });
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(durableTool({
     name: "runCheck",
     label: "Run check",
     description:
@@ -1182,18 +1140,17 @@ export default function factory(pi: ExtensionAPI): void {
       ),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const state = getState(ctx.cwd);
-      const task = requireTask(state, params.taskId);
+      const task = await readTask(ctx.cwd, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
       if (task.status === "paused" || task.status === "abandoned")
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
-      const command = checkCommand(state.scopeDir);
+      const command = checkCommand(ctx.cwd);
       if (!command)
         return textResult(
-          `No check configured for ${state.scopeDir}. The verifier gate therefore rests on the dispatch latch alone. Add {"check": {"command": "npm test"}} to ${configPath(state.scopeDir)} to require a passing check at the approved commit.`,
+          `No check configured for ${ctx.cwd}. The verifier gate therefore rests on the dispatch latch alone. Add {"check": {"command": "npm test"}} to ${configPath(ctx.cwd)} to require a passing check at the approved commit.`,
           { taskId: params.taskId, configured: false },
         );
-      const cwd = params.cwd ?? task.worktreePath ?? state.scopeDir;
+      const cwd = params.cwd ?? task.worktreePath ?? ctx.cwd;
       if (/[\n\r]/.test(cwd)) return textResult(`Refused: invalid cwd "${cwd}".`, { taskId: params.taskId });
       let isDir = false;
       try {
@@ -1265,17 +1222,16 @@ export default function factory(pi: ExtensionAPI): void {
         at: new Date().toISOString(),
         summary: lines.slice(marker + 1).join("\n").trim().slice(0, 300),
       };
-      task.check = run;
-      saveTask(state, params.taskId, task);
+      await updateTask(ctx.cwd, params.taskId, (t) => { t.check = run; });
       const short = commit === "no-commit" ? commit : commit.slice(0, 7);
       return textResult(
         `Check ${run.ok ? "passed" : "failed"} for "${params.taskId}": "${command}" in ${cwd} on ${short}, exit ${exitCode}, tree ${dirty ? "dirty" : "clean"}.${run.summary ? `\n${run.summary}` : ""}`,
         { taskId: params.taskId, check: run },
       );
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(durableTool({
     name: "recordApproval",
     label: "Record approval",
     description:
@@ -1289,8 +1245,7 @@ export default function factory(pi: ExtensionAPI): void {
       ok: Type.Boolean({ description: "Whether the role approves" }),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const state = getState(ctx.cwd);
-      const task = requireTask(state, params.taskId);
+      const task = await readTask(ctx.cwd, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
       if (task.status === "paused" || task.status === "abandoned")
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
@@ -1306,18 +1261,19 @@ export default function factory(pi: ExtensionAPI): void {
         );
       // The merge gate's input is the approval itself: a self-reported verifier green is not proof
       // when this scope names a check, so require the check to have passed on the approved commit.
-      const configuredCheck = checkCommand(state.scopeDir);
+      const configuredCheck = checkCommand(ctx.cwd);
       if (params.role === "verifier" && params.ok === true) {
-        const gap = checkRequirement(task, state.scopeDir, params.commit);
+        const gap = checkRequirement(task, ctx.cwd, params.commit);
         if (gap)
           return textResult(
-            `Refused: ${state.scopeDir} configures check "${configuredCheck}" and task "${params.taskId}" has ${gap}. Run runCheck("${params.taskId}") in the tree where ${params.commit} is checked out (runCheck defaults to the recorded lane), then record the approval.`,
+            `Refused: ${ctx.cwd} configures check "${configuredCheck}" and task "${params.taskId}" has ${gap}. Run runCheck("${params.taskId}") in the tree where ${params.commit} is checked out (runCheck defaults to the recorded lane), then record the approval.`,
             { taskId: params.taskId, role: params.role, commit: params.commit },
           );
       }
-      task.approvals = task.approvals.filter((a) => a.role !== params.role);
-      task.approvals.push({ role: params.role, commit: params.commit, ok: params.ok });
-      saveTask(state, params.taskId, task);
+      await updateTask(ctx.cwd, params.taskId, (t) => {
+        t.approvals = t.approvals.filter((a) => a.role !== params.role);
+        t.approvals.push({ role: params.role, commit: params.commit, ok: params.ok });
+      });
       const latchNote =
         params.role === "verifier" && params.ok === true && !configuredCheck
           ? ` This approval rests on the dispatch latch because no check is configured for this scope.`
@@ -1327,9 +1283,9 @@ export default function factory(pi: ExtensionAPI): void {
         { taskId: params.taskId, role: params.role, commit: params.commit, ok: params.ok },
       );
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(durableTool({
     name: "mergeTask",
     label: "Merge task",
     description:
@@ -1341,24 +1297,26 @@ export default function factory(pi: ExtensionAPI): void {
       ),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const state = getState(ctx.cwd);
-      const gate = canMerge(params.taskId, state);
-      if (!gate.ok) return textResult(gate.reason, { taskId: params.taskId, ok: false });
-      const task = state.tasks[params.taskId];
+      const task = await readTask(ctx.cwd, params.taskId);
+      const gate = canMerge(params.taskId, task, ctx.cwd);
+      if (!gate.ok || !task) return textResult(gate.reason, { taskId: params.taskId, ok: false });
       const reached = await commitOnBase(ctx, task.commit, params.base);
       if (!reached.on)
         return textResult(
           `Refused: ${task.commit} is not on ${reached.base || "any base branch"}. Merge it there first, then call mergeTask again. A gate that flips the status without the commit reaching the base branch reports a merge that never happened.`,
           { taskId: params.taskId, ok: false, base: reached.base },
         );
-      task.status = "merged";
-      saveTask(state, params.taskId, task);
-      appendTaskLog(ctx.cwd, params.taskId, "merged", task.commit);
+      await updateTask(
+        ctx.cwd,
+        params.taskId,
+        (t) => { t.status = "merged"; },
+        { event: { kind: "merged", commit: task.commit }, settle: "merged" },
+      );
       return textResult(gate.reason, { taskId: params.taskId, ok: true });
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(durableTool({
     name: "cleanupTask",
     label: "Clean up task",
     description:
@@ -1368,15 +1326,14 @@ export default function factory(pi: ExtensionAPI): void {
       worktree: Type.Optional(Type.String({ minLength: 1, description: "Worktree path to remove" })),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const state = getState(ctx.cwd);
-      const task = requireTask(state, params.taskId);
+      const task = await readTask(ctx.cwd, params.taskId);
       const notes: string[] = [];
       const target = params.worktree ?? task?.worktreePath ?? null;
       if (target) {
         if (!isWorktreePathSafe(target))
           return textResult(`Refused: invalid worktree path "${target}".`, { taskId: params.taskId });
         if (ctx.tools.map((t) => t.name).includes("bash")) {
-          const dir = safeQuote(state.scopeDir);
+          const dir = safeQuote(ctx.cwd);
           const wt = safeQuote(target);
           const outcome = await ctx.executeTool("bash", {
             command: `git -C '${dir}' worktree remove --force '${wt}' || git -C '${dir}' worktree prune`,
@@ -1395,11 +1352,20 @@ export default function factory(pi: ExtensionAPI): void {
       } else {
         notes.push(`Unknown task "${params.taskId}".`);
       }
+      // The ledger records the release; the recorded lane stays, so a later runCheck still says
+      // the lane is gone rather than silently measuring the scope dir.
+      if (task && target)
+        await updateTask(
+          ctx.cwd,
+          params.taskId,
+          () => {},
+          { event: { kind: "cleanup", commit: task.commit, note: `lane=${target} released` } },
+        );
       return textResult(notes.join(" "), { taskId: params.taskId });
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(durableTool({
     name: "requestHuman",
     label: "Request human input",
     description:
@@ -1416,8 +1382,7 @@ export default function factory(pi: ExtensionAPI): void {
       answer: Type.Optional(Type.String({ description: "Human answer routed back to the task" })),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const state = getState(ctx.cwd);
-      const task = requireTask(state, params.taskId);
+      const task = await readTask(ctx.cwd, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
       if (task.status === "paused" || task.status === "abandoned")
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
@@ -1425,8 +1390,9 @@ export default function factory(pi: ExtensionAPI): void {
         return textResult(`Refused: format "choice" needs options. Resend with options listed.`, {
           taskId: params.taskId,
         });
+      const human = humanState(ctx.cwd);
       if (params.answer === undefined) {
-        const prior = state.human[params.taskId];
+        const prior = human[params.taskId];
         const req: HumanRequest = {
           question: params.question,
           context: params.context,
@@ -1435,42 +1401,42 @@ export default function factory(pi: ExtensionAPI): void {
           options: params.options ?? [],
           attempts: prior && prior.question === params.question ? prior.attempts : 0,
         };
-        state.human[params.taskId] = req;
-        task.blocker = {
-          what: params.question,
-          why: params.context,
-          needed: params.question,
-          next: `Unblocks when the human answers (${params.format}).`,
-        };
-        saveTask(state, params.taskId, task);
+        human[params.taskId] = req;
+        await updateTask(ctx.cwd, params.taskId, (t) => {
+          t.blocker = {
+            what: params.question,
+            why: params.context,
+            needed: params.question,
+            next: `Unblocks when the human answers (${params.format}).`,
+          };
+        });
         return textResult(`Human input requested for "${params.taskId}": ${humanPrompt(req)}`, {
           taskId: params.taskId,
           format: params.format,
         });
       }
-      const req = state.human[params.taskId];
+      const req = human[params.taskId];
       if (!req)
         return textResult(`No pending human request for "${params.taskId}". Call without answer first.`, {
           taskId: params.taskId,
         });
       const err = checkHumanAnswer(req, params.answer);
       if (!err) {
-        delete state.human[params.taskId];
-        task.blocker = null;
-        saveTask(state, params.taskId, task);
+        delete human[params.taskId];
+        await updateTask(ctx.cwd, params.taskId, (t) => { t.blocker = null; });
         return textResult(`Human answered for "${params.taskId}": ${params.answer.trim()}`, {
           taskId: params.taskId,
         });
       }
       req.attempts += 1;
       if (req.attempts >= MAX_HUMAN_RETRIES) {
-        task.blocker = {
+        const blocker = {
           what: req.question,
           why: req.context,
           needed: req.question,
           next: `Human answers were malformed ${req.attempts} times. Escalated: decide without them or pause the task.`,
         };
-        saveTask(state, params.taskId, task);
+        await updateTask(ctx.cwd, params.taskId, (t) => { t.blocker = blocker; });
         return textResult(
           `Escalated "${params.taskId}" after ${req.attempts} malformed answers. Last error: ${err} Blocker: stuck on "${req.question}" because "${req.context}". Needed: "${req.question}". Next once it arrives: resume the task.`,
           { taskId: params.taskId, escalated: true },
@@ -1481,9 +1447,9 @@ export default function factory(pi: ExtensionAPI): void {
         { taskId: params.taskId },
       );
     },
-  });
+  }));
 
-  pi.registerTool({
+  pi.registerTool(durableTool({
     name: "doneForNow",
     label: "Park task for now",
     description: "Park a task with a summary of what is done and what is next. Resume with setStatus running.",
@@ -1492,25 +1458,27 @@ export default function factory(pi: ExtensionAPI): void {
       summary: Type.String({ minLength: 1, description: "What is done and what is next" }),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const state = getState(ctx.cwd);
-      const task = requireTask(state, params.taskId);
+      const task = await readTask(ctx.cwd, params.taskId);
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
-      task.status = "paused";
-      saveTask(state, params.taskId, task);
-      const n = appendTaskLog(ctx.cwd, params.taskId, "paused", task.commit);
+      const result = await updateTask(
+        ctx.cwd,
+        params.taskId,
+        (t) => { t.status = "paused"; },
+        { event: { kind: "paused", commit: task.commit } },
+      );
       return textResult(
-        `Task "${params.taskId}" parked at event-${n}. Summary: ${params.summary} Resume: setStatus running, then continue at the next step.`,
+        `Task "${params.taskId}" parked at event-${result.eventCount}. Summary: ${params.summary} Resume: setStatus running, then continue at the next step.`,
         { taskId: params.taskId, status: "paused" },
       );
     },
-  });
+  }));
 
   pi.registerCommand("factory", {
     description: "Toggle factory mode (on | off | status | tasks). Every message then runs through the head.",
     handler: async (args, ctx) => {
       const cmd = args.trim().toLowerCase();
       if (cmd === "status") {
-        emit(ctx, `Factory mode ${modeOn ? "on" : "off"} for ${ctx.cwd}. Task files: ${path.join(ctx.cwd, TASKS_REL)}.`);
+        emit(ctx, `Factory mode ${modeOn ? "on" : "off"} for ${ctx.cwd}. Durable store: ${storePath(ctx.cwd)}.`);
         return;
       }
       if (!factoryExists(ctx.cwd)) {
@@ -1518,11 +1486,20 @@ export default function factory(pi: ExtensionAPI): void {
         return;
       }
       if (cmd === "tasks") {
-        // Read-only: persisted state only, so this never writes, moves a status, or starts a turn.
-        const tasks = loadTasks(ctx.cwd);
+        // Read-only: a committed snapshot only, so this never writes, moves a status, or starts a turn.
+        let ledger: LedgerSnapshot;
+        try {
+          ledger = await readLedger(ctx.cwd);
+        } catch (error) {
+          const message = storeFailure(error);
+          if (message === null) throw error;
+          emit(ctx, message);
+          return;
+        }
+        const tasks = ledger.tasks;
         const ids = Object.keys(tasks);
         if (!ids.length) {
-          emit(ctx, `No factory tasks yet. Task files live in ${path.join(ctx.cwd, TASKS_REL)}.`);
+          emit(ctx, `No factory tasks yet. Durable store: ${storePath(ctx.cwd)}.`);
           return;
         }
         for (const id of ids) {

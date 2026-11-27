@@ -4,17 +4,26 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const SRC_EXT = new URL("../extensions/factory.ts", import.meta.url);
+const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const GUARD = fileURLToPath(new URL("../scripts/commit-guard.mjs", import.meta.url));
 const CHECK_COMMITS = fileURLToPath(new URL("../scripts/check-commits.sh", import.meta.url));
 const TRACKED_HOOKS = fileURLToPath(new URL("../scripts/hooks", import.meta.url));
+const PROBE = fileURLToPath(new URL("../scripts/durable-probe.mjs", import.meta.url));
+// The durable store's own pinned 1.6.0 set. The sandbox links these by real path, so the
+// extension and pi-durable share one copy of each package (module identity matters to pi-ai).
+const DURABLE_PACKAGES = ["pi-durable", "pi-ai", "chord", "pi-schema", "pi-telemetry", "pi-codemode"];
 
-function sandbox() {
+/**
+ * A temp package copy carrying the real extension, agents, skills, and scripts, with a
+ * node_modules that resolves typebox from the host and the durable store from this package.
+ * `{ durable: false }` builds the same sandbox without pi-durable, to prove the tools fail
+ * closed with the install line instead of writing JSON.
+ */
+function sandbox({ durable = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-mod-"));
-  fs.mkdirSync(path.join(dir, "extensions"), { recursive: true });
-  fs.copyFileSync(SRC_EXT, path.join(dir, "extensions", "factory.ts"));
+  fs.cpSync(new URL("../extensions/", import.meta.url), path.join(dir, "extensions"), { recursive: true });
   fs.cpSync(new URL("../agents/", import.meta.url), path.join(dir, "agents"), { recursive: true });
   fs.mkdirSync(path.join(dir, "skills", "commit-protocol"), { recursive: true });
   fs.copyFileSync(
@@ -29,9 +38,43 @@ function sandbox() {
     ...String(process.env.FACTORY_HOST_MODULES || "").split(":"),
   ].filter((p) => p && fs.existsSync(path.join(p, "typebox")));
   if (!candidates.length) throw new Error("cannot find typebox in the host module dirs");
-  fs.symlinkSync(candidates[0], path.join(dir, "node_modules"), "dir");
+  const modules = path.join(dir, "node_modules");
+  fs.mkdirSync(modules, { recursive: true });
+  fs.symlinkSync(path.join(candidates[0], "typebox"), path.join(modules, "typebox"), "dir");
+  if (durable) {
+    fs.mkdirSync(path.join(modules, "@earendil-works"), { recursive: true });
+    for (const name of DURABLE_PACKAGES) {
+      const source = path.join(PACKAGE_ROOT, "node_modules", "@earendil-works", name);
+      if (!fs.existsSync(source))
+        throw new Error(
+          `the factory store needs @earendil-works/${name} in this package: npm install @earendil-works/pi-durable@1.6.0`,
+        );
+      fs.symlinkSync(source, path.join(modules, "@earendil-works", name), "dir");
+    }
+  }
   fs.writeFileSync(path.join(dir, "package.json"), '{"type":"module"}\n');
-  return path.join(dir, "extensions", "factory.ts");
+  return { dir, extPath: path.join(dir, "extensions", "factory.ts") };
+}
+
+// One factory module per sandbox, plus the durable module of that same sandbox: reading state
+// through the sandbox's own durable module reads the store the tools just committed to.
+const sandboxModules = new Map();
+
+async function loadSandbox({ dir, extPath }) {
+  const factory = await import(pathToFileURL(extPath).href);
+  const durableDir = pathToFileURL(path.join(dir, "extensions", "durable", "index.ts")).href;
+  sandboxModules.set(factory, await import(durableDir));
+  return factory;
+}
+
+async function importSandbox(options = {}) {
+  return loadSandbox(sandbox(options));
+}
+
+function durableOf(factory = mod) {
+  const durable = sandboxModules.get(factory);
+  if (!durable) throw new Error("no durable module for this sandbox");
+  return durable;
 }
 
 let mod;
@@ -39,9 +82,9 @@ let mod;
 // hooks and range-check paths the running extension resolves, not the real checkout's.
 let MOD_ROOT = "";
 try {
-  const extPath = sandbox();
-  MOD_ROOT = path.resolve(path.dirname(fileURLToPath(new URL(`file://${extPath}`).href)), "..");
-  mod = await import(new URL(`file://${extPath}`).href);
+  const first = sandbox();
+  MOD_ROOT = first.dir;
+  mod = await loadSandbox(first);
 } catch (error) {
   console.error(`FAIL: cannot load the extension. ${error.message}`);
   process.exit(1);
@@ -49,9 +92,17 @@ try {
 
 async function freshModule() {
   try {
-    return await import(new URL(`file://${sandbox()}`).href);
+    return await importSandbox();
   } catch (error) {
     throw new Error(`cannot load a fresh extension module: ${error.message}`);
+  }
+}
+
+async function freshModuleWithoutDurable() {
+  try {
+    return await importSandbox({ durable: false });
+  } catch (error) {
+    throw new Error(`cannot load a fresh extension module without pi-durable: ${error.message}`);
   }
 }
 
@@ -222,12 +273,33 @@ function readConfig(dir) {
   }
 }
 
-function readTaskFile(dir, taskId) {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(dir, ".pi", "factory", "tasks", `${taskId}.json`), "utf8"));
-  } catch (error) {
-    throw new Error(`unreadable task state for ${taskId}: ${error.message}`);
+// The durable ledger record for a task, read through the sandbox module that wrote it.
+async function readTaskFile(dir, taskId, factory = mod) {
+  const task = await durableOf(factory).readTask(dir, taskId);
+  if (!task) throw new Error(`no durable task state for ${taskId}`);
+  return task;
+}
+
+async function readLedgerFile(dir, factory = mod) {
+  return durableOf(factory).readLedger(dir);
+}
+
+// The durable factory.task anchor behind a ledger task, read through the same sandbox session.
+async function readAnchor(dir, taskId, factory = mod) {
+  const durable = durableOf(factory);
+  const task = await durable.readTask(dir, taskId);
+  const store = await durable.storeFor(dir);
+  const record = await store.harness.getTask(task.anchorTaskId, store.runtime.context);
+  return { id: task.anchorTaskId, status: record?.state?.status, state: record?.state };
+}
+
+async function waitForAnchor(dir, taskId, wanted, factory = mod) {
+  let anchor = await readAnchor(dir, taskId, factory);
+  for (let attempt = 0; attempt < 100 && anchor.status !== wanted; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    anchor = await readAnchor(dir, taskId, factory);
   }
+  return anchor;
 }
 
 const cases = [];
@@ -271,13 +343,18 @@ test("builder waits for a size verdict", async () => {
     verdict,
   );
 
-  const log = fs.readFileSync(path.join(dir, ".pi", "factory", "tasks", "v1.md"), "utf8");
-  record(log.includes("| running | - | size=small: one screen change"), "the task log carries the verdict why", log);
+  const ledger = await readLedgerFile(dir);
+  const verdictEvent = ledger.events.find((event) => event.taskId === "v1");
+  record(
+    verdictEvent?.kind === "running" && verdictEvent?.note === "size=small: one screen change" && !verdictEvent?.commit,
+    "the ledger event carries the verdict why with no commit",
+    JSON.stringify(verdictEvent),
+  );
 
   const allowed = await call("launchAgent", { taskId: "v1", role: "builder", task: "build" });
   record(allowed.includes('Launched builder via delegate for "v1"'), "builder allowed after a verdict", allowed);
 
-  const state = readTaskFile(dir, "v1");
+  const state = await readTaskFile(dir, "v1");
   record(
     JSON.stringify(state.dispatched) === JSON.stringify(["builder"]),
     "launchAgent records the dispatched role once",
@@ -468,7 +545,7 @@ test("setStatus only records a commit the repo knows", async () => {
     "setStatus refuses a commit the repo does not know",
     refused,
   );
-  const unchanged = readTaskFile(dir, "c1");
+  const unchanged = await readTaskFile(dir, "c1");
   record(
     `${unchanged.status}@${unchanged.commit}` === "reviewing@abcdef1",
     "a refused commit leaves the task's commit and status untouched",
@@ -481,30 +558,220 @@ test("setStatus only records a commit the repo knows", async () => {
     "setStatus accepts a commit the repo knows",
     accepted,
   );
-  const moved = readTaskFile(dir, "c1");
+  const moved = await readTaskFile(dir, "c1");
   record(moved.commit === "fedcba9", "the known commit is recorded", moved.commit);
 });
 
-test("task state survives a fresh module load", async () => {
+test("task state survives a closed store and a fresh module load", async () => {
   const dir = workspace();
   fakeVerify(dir);
   const first = harness(dir);
   await first.call("planVerdict", { taskId: "per1", size: "small", why: "restart" });
   await first.call("setStatus", { taskId: "per1", status: "reviewing", commit: "abcdef1" });
 
-  const saved = readTaskFile(dir, "per1");
+  const saved = await readTaskFile(dir, "per1");
   record(
     saved.size === "small" && saved.commit === "abcdef1",
-    "task state is written to a per-task JSON file",
+    "task state is committed to the durable ledger",
     JSON.stringify(saved),
   );
 
-  fs.writeFileSync(path.join(dir, ".pi", "factory", "tasks", "corrupt.json"), "{not json");
-  const second = harness(dir, {}, await freshModule());
+  // The old JSON tree is a leftover, never a source: it is neither read nor rewritten.
+  fs.mkdirSync(path.join(dir, ".pi", "factory", "tasks"), { recursive: true });
+  const legacyPath = path.join(dir, ".pi", "factory", "tasks", "legacy.json");
+  fs.writeFileSync(legacyPath, JSON.stringify({ status: "reviewing", approvals: [], dispatched: [] }));
+  const legacyBytes = fs.readFileSync(legacyPath, "utf8");
+
+  await first.emit("session_shutdown", {});
+  const secondModule = await freshModule();
+  const second = harness(dir, {}, secondModule);
   const gate = await second.call("canMerge", { taskId: "per1" });
   record(gate === 'Task "per1" never dispatched a builder (dispatched: none). Next: launchAgent("per1","builder").', "a fresh module load reads the task back", gate);
-  const bad = await second.call("canMerge", { taskId: "corrupt" });
-  record(bad === 'Unknown task "corrupt" (dispatched: none). Next: ensureWorktree("corrupt"), then planVerdict("corrupt","small"|"architecture",why).', "a corrupt task file is skipped, not fatal", bad);
+  const bad = await second.call("canMerge", { taskId: "legacy" });
+  record(bad === 'Unknown task "legacy" (dispatched: none). Next: ensureWorktree("legacy"), then planVerdict("legacy","small"|"architecture",why).', "an old task JSON file is invisible, not imported", bad);
+  record(fs.readFileSync(legacyPath, "utf8") === legacyBytes, "the old task JSON file is never rewritten", "legacy file changed");
+  const reopened = await readTaskFile(dir, "per1", secondModule);
+  record(reopened.status === "reviewing" && reopened.commit === "abcdef1", "the reopened ledger still has the task", JSON.stringify(reopened));
+});
+
+test("no mutating tool writes a JSON task tree", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: laneStub(new Set(), { check: checkStub({ commit: "abcdef1" }) }) });
+
+  await call("ensureWorktree", { taskId: "json0" });
+  await call("planVerdict", { taskId: "json0", size: "small", why: "durable only" });
+  for (const role of ["builder", "verifier", "reviewer"]) await call("launchAgent", { taskId: "json0", role, task: "do" });
+  await call("setStatus", { taskId: "json0", status: "reviewing", commit: "abcdef1" });
+  await call("runCheck", { taskId: "json0" });
+  await call("recordApproval", { taskId: "json0", role: "reviewer", commit: "abcdef1", ok: true });
+  await call("recordApproval", { taskId: "json0", role: "verifier", commit: "abcdef1", ok: true });
+  await call("canMerge", { taskId: "json0" });
+  await call("mergeTask", { taskId: "json0" });
+  await call("cleanupTask", { taskId: "json0" });
+  await call("requestHuman", {
+    taskId: "json0",
+    question: "Ship it?",
+    context: "probe",
+    urgency: "low",
+    format: "yes_no",
+    answer: undefined,
+  });
+  await call("doneForNow", { taskId: "json0", summary: "parked" });
+
+  record(
+    !fs.existsSync(path.join(dir, ".pi", "factory", "tasks")),
+    "no tool creates the old JSON task tree",
+    "tasks dir exists",
+  );
+  const jsonFiles = [];
+  const walk = (at) => {
+    for (const entry of fs.readdirSync(at, { withFileTypes: true })) {
+      const full = path.join(at, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".json")) jsonFiles.push(full);
+    }
+  };
+  walk(path.join(dir, ".pi", "factory"));
+  record(jsonFiles.length === 0, "no task JSON file exists anywhere under .pi/factory", jsonFiles.join(","));
+  record(fs.existsSync(path.join(dir, ".pi", "factory", "durable", "factory.sqlite")), "the durable store exists instead", "no store");
+  const ledger = await readLedgerFile(dir);
+  record(Object.keys(ledger.tasks).includes("json0"), "the task lives in the ledger", JSON.stringify(Object.keys(ledger.tasks)));
+});
+
+test("each factory task owns a durable task that settles with it", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: checkStub({ commit: "abcdef1" }) });
+  await call("planVerdict", { taskId: "anch1", size: "small", why: "anchor probe" });
+  const live = await waitForAnchor(dir, "anch1", "sleeping");
+  record(live.status === "sleeping", "a live factory task has a live durable anchor", JSON.stringify(live.status));
+  record(typeof live.id === "number", "the ledger records the anchor task id", JSON.stringify(live.id));
+
+  for (const role of ["builder", "verifier", "reviewer"]) await call("launchAgent", { taskId: "anch1", role, task: "do" });
+  await call("setStatus", { taskId: "anch1", status: "reviewing", commit: "abcdef1" });
+  await call("runCheck", { taskId: "anch1" });
+  await call("recordApproval", { taskId: "anch1", role: "reviewer", commit: "abcdef1", ok: true });
+  await call("recordApproval", { taskId: "anch1", role: "verifier", commit: "abcdef1", ok: true });
+  await call("mergeTask", { taskId: "anch1" });
+  const settled = await waitForAnchor(dir, "anch1", "terminal");
+  record(settled.status === "terminal", "merging the factory task settles its anchor", JSON.stringify(settled.state));
+  record(
+    settled.state?.outcome?.status === "completed" && settled.state?.outcome?.result?.status === "merged",
+    "the settled anchor records the status it settled at",
+    JSON.stringify(settled.state?.outcome),
+  );
+
+  // Abandonment settles too, and a task moved back out of a terminal status gets a new anchor.
+  await call("planVerdict", { taskId: "anch2", size: "small", why: "anchor probe" });
+  await call("setStatus", { taskId: "anch2", status: "abandoned" });
+  const abandoned = await waitForAnchor(dir, "anch2", "terminal");
+  record(
+    abandoned.state?.outcome?.result?.status === "abandoned",
+    "abandoning the factory task settles its anchor",
+    JSON.stringify(abandoned.state?.outcome),
+  );
+  await call("setStatus", { taskId: "anch2", status: "running" });
+  const revived = await waitForAnchor(dir, "anch2", "sleeping");
+  record(revived.id !== abandoned.id, "a resurrected task gets a fresh anchor", `${abandoned.id} -> ${revived.id}`);
+});
+
+test("the store reopens in a second process with the same task, approvals and check", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  withCheck(dir);
+  const { call } = harness(dir, { bashResult: checkStub({ commit: "abcdef1" }) });
+  await call("planVerdict", { taskId: "s2p", size: "small", why: "second process" });
+  for (const role of ["builder", "verifier", "reviewer"]) await call("launchAgent", { taskId: "s2p", role, task: "do" });
+  await call("setStatus", { taskId: "s2p", status: "reviewing", commit: "abcdef1" });
+  await call("runCheck", { taskId: "s2p" });
+  await call("recordApproval", { taskId: "s2p", role: "reviewer", commit: "abcdef1", ok: true });
+  await call("recordApproval", { taskId: "s2p", role: "verifier", commit: "abcdef1", ok: true });
+
+  const res = spawnSync(process.execPath, [PROBE, "read", dir, "s2p"], { encoding: "utf8", env: cleanEnv() });
+  record(res.status === 0, "the second process reads the store and exits cleanly", res.stderr || `status ${res.status}`);
+  const out = JSON.parse(String(res.stdout).trim().split("\n").at(-1) || "{}");
+  record(
+    out.task?.status === "reviewing" && out.task?.commit === "abcdef1" && out.task?.size === "small",
+    "the second process sees the same task, status, size, and commit",
+    JSON.stringify(out.task && { status: out.task.status, commit: out.task.commit, size: out.task.size }),
+  );
+  record(
+    out.task?.approvals?.length === 2 &&
+      out.task.approvals.every((approval) => approval.commit === "abcdef1" && approval.ok === true),
+    "the second process sees both approvals on the exact commit",
+    JSON.stringify(out.task?.approvals),
+  );
+  record(
+    out.task?.check?.ok === true && out.task?.check?.commit === "abcdef1" && out.task?.check?.cwd === dir,
+    "the second process sees the passing check, its commit, and its cwd",
+    JSON.stringify(out.task?.check),
+  );
+});
+
+test("a crash after a commit reopens intact", async () => {
+  const dir = workspace();
+  const crash = spawnSync(process.execPath, [PROBE, "write", dir, "crash1"], { encoding: "utf8", env: cleanEnv() });
+  record(crash.status === 0, "the crashing writer commits and exits without close", crash.stderr || `status ${crash.status}`);
+  const written = JSON.parse(String(crash.stdout).trim().split("\n").at(-1) || "{}");
+  record(written.task?.status === "reviewing" && written.eventCount === 1, "the writer committed the task and its event", JSON.stringify(written.task?.status));
+
+  const read = spawnSync(process.execPath, [PROBE, "read", dir, "crash1"], { encoding: "utf8", env: cleanEnv() });
+  record(read.status === 0, "a later process reopens the crashed store", read.stderr || `status ${read.status}`);
+  const out = JSON.parse(String(read.stdout).trim().split("\n").at(-1) || "{}");
+  record(
+    out.task?.status === "reviewing" && out.task?.commit === "abcdef1" && out.task?.why === "durable probe",
+    "the committed task is intact after the crash",
+    JSON.stringify(out.task && { status: out.task.status, commit: out.task.commit, why: out.task.why }),
+  );
+  record(
+    out.task?.approvals?.length === 2 && out.task?.check?.ok === true,
+    "the approvals and the check survived the crash",
+    JSON.stringify({ approvals: out.task?.approvals, check: out.task?.check?.ok }),
+  );
+  record(
+    out.events?.length === 1 && out.events[0]?.kind === "reviewing",
+    "the ledger event survived the crash",
+    JSON.stringify(out.events),
+  );
+  record(typeof out.task?.anchorTaskId === "number", "the durable anchor task id survived the crash", JSON.stringify(out.task?.anchorTaskId));
+});
+
+test("missing pi-durable fails closed with the install line", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  const withoutDurable = await freshModuleWithoutDurable();
+  const { call, run, notices } = harness(dir, { hasUI: true }, withoutDurable);
+
+  const out = await call("planVerdict", { taskId: "nod1", size: "small", why: "no durable" });
+  record(
+    out.includes("Durable store unavailable") && out.includes("npm install @earendil-works/pi-durable@1.6.0"),
+    "a tool reports the install line when pi-durable is missing",
+    out,
+  );
+  record(
+    out.includes("never falls back to JSON task files"),
+    "the install line says there is no JSON fallback",
+    out,
+  );
+  const gate = await call("canMerge", { taskId: "nod1" });
+  record(
+    gate.includes("Durable store unavailable"),
+    "a read tool fails closed with the same install line",
+    gate,
+  );
+  await run("factory", "tasks");
+  record(
+    notices.some((n) => n.includes("Durable store unavailable")),
+    "the task listing reports the install line too",
+    JSON.stringify(notices),
+  );
+  record(!fs.existsSync(path.join(dir, ".pi", "factory", "tasks")), "no JSON task tree is created as a fallback", "tasks dir exists");
+  record(!fs.existsSync(path.join(dir, ".pi", "factory", "durable")), "no durable store directory is left behind", "store dir exists");
 });
 
 test("merge gate needs both approvals on one commit", async () => {
@@ -566,24 +833,14 @@ test("a merge is refused when the commit never reached the base branch", async (
   );
 });
 
-test("a task file written before checks existed loads and is refused, not crashed", async () => {
+test("a task created before the check was configured is refused for the check", async () => {
   const dir = workspace();
   fakeVerify(dir);
-  fs.mkdirSync(path.join(dir, ".pi", "factory", "tasks"), { recursive: true });
-  fs.writeFileSync(
-    path.join(dir, ".pi", "factory", "tasks", "legacy.json"),
-    JSON.stringify({
-      status: "reviewing",
-      approvals: [],
-      blocker: null,
-      commit: "abcdef1",
-      size: "small",
-      dispatched: ["builder", "verifier"],
-    }),
-  );
-  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"check":{"command":"echo ok"}}');
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "legacy", size: "small", why: "predates the check" });
+  await call("launchAgent", { taskId: "legacy", role: "verifier", task: "verify" });
+  withCheck(dir);
 
-  const { call } = harness(dir, {}, await freshModule());
   const refused = await call("recordApproval", {
     taskId: "legacy",
     role: "verifier",
@@ -591,37 +848,35 @@ test("a task file written before checks existed loads and is refused, not crashe
     ok: true,
   });
   record(
-    refused.startsWith('Refused: ') && refused.includes('has no passing check at abcdef1'),
-    "a legacy task with no check field is refused for the check, not crashed",
+    refused.startsWith("Refused: ") && refused.includes("has no passing check at abcdef1"),
+    "a task with no check yet is refused for the check, not crashed",
     refused,
   );
   record(
-    JSON.stringify(readTaskFile(dir, "legacy").approvals) === "[]",
-    "the refused legacy approval records nothing",
-    JSON.stringify(readTaskFile(dir, "legacy").approvals),
+    JSON.stringify((await readTaskFile(dir, "legacy")).approvals) === "[]",
+    "the refused verifier approval records nothing",
+    JSON.stringify((await readTaskFile(dir, "legacy")).approvals),
   );
 });
 
 test("the merge gate itself re-reads the check, so an old approval cannot bypass it", async () => {
   const dir = workspace();
   fakeVerify(dir);
+  const { call } = harness(dir, { bashResult: checkStub() });
+  await call("planVerdict", { taskId: "bk1", size: "small", why: "predates the check" });
+  await call("launchAgent", { taskId: "bk1", role: "builder", task: "build" });
+  await call("launchAgent", { taskId: "bk1", role: "verifier", task: "verify" });
+  await call("launchAgent", { taskId: "bk1", role: "reviewer", task: "review" });
+  await call("setStatus", { taskId: "bk1", status: "reviewing", commit: "abcdef1" });
+
+  // Approvals recorded before this scope configured a check: both land, as they did then.
+  await call("recordApproval", { taskId: "bk1", role: "reviewer", commit: "abcdef1", ok: true });
+  const verifier = await call("recordApproval", { taskId: "bk1", role: "verifier", commit: "abcdef1", ok: true });
+  record(verifier.includes('Recorded verifier approval for "bk1"'), "an approval without a configured check still lands", verifier);
+
+  // The check arrives afterwards; the gate itself must now refuse the task.
   withCheck(dir);
-  const seeded = harness(dir, { bashResult: checkStub() });
-  await seeded.call("planVerdict", { taskId: "bk1", size: "small", why: "predates the check" });
-  await seeded.call("launchAgent", { taskId: "bk1", role: "builder", task: "build" });
-  await seeded.call("launchAgent", { taskId: "bk1", role: "verifier", task: "verify" });
-  await seeded.call("launchAgent", { taskId: "bk1", role: "reviewer", task: "review" });
-  await seeded.call("setStatus", { taskId: "bk1", status: "reviewing", commit: "abcdef1" });
-
-  const task = readTaskFile(dir, "bk1");
-  task.approvals = [
-    { role: "reviewer", commit: "abcdef1", ok: true },
-    { role: "verifier", commit: "abcdef1", ok: true },
-  ];
-  fs.writeFileSync(path.join(dir, ".pi", "factory", "tasks", "bk1.json"), JSON.stringify(task));
-
-  const reloaded = harness(dir, { bashResult: checkStub() }, await freshModule());
-  const listed = await reloaded.call("canMerge", { taskId: "bk1" });
+  const listed = await call("canMerge", { taskId: "bk1" });
   record(
     listed === 'Task "bk1" has no passing check at abcdef1 (dispatched: builder, verifier, reviewer). Next: runCheck("bk1"), then recordApproval("bk1","verifier",abcdef1,true).',
     "a task whose approvals predate the check is refused by the gate itself",
@@ -641,23 +896,30 @@ test("the task listing names the missing check", async () => {
   await call("setStatus", { taskId: "ls1", status: "reviewing", commit: "abcdef1" });
   await call("recordApproval", { taskId: "ls1", role: "reviewer", commit: "abcdef1", ok: true });
 
+  // A merged task is built through the tools: closed tasks advertise nothing missing.
+  await call("planVerdict", { taskId: "ls0", size: "small", why: "listing the closed one" });
+  await call("launchAgent", { taskId: "ls0", role: "builder", task: "build" });
+  await call("launchAgent", { taskId: "ls0", role: "verifier", task: "verify" });
+  await call("launchAgent", { taskId: "ls0", role: "reviewer", task: "review" });
+  await call("setStatus", { taskId: "ls0", status: "reviewing", commit: "abcdef1" });
+  await call("runCheck", { taskId: "ls0" });
+  await call("recordApproval", { taskId: "ls0", role: "reviewer", commit: "abcdef1", ok: true });
+  await call("recordApproval", { taskId: "ls0", role: "verifier", commit: "abcdef1", ok: true });
+  await call("mergeTask", { taskId: "ls0" });
+
+  const before = JSON.stringify(await readLedgerFile(dir));
   await run("factory", "tasks");
-  fs.writeFileSync(
-    path.join(dir, ".pi", "factory", "tasks", "ls0.json"),
-    JSON.stringify({ status: "merged", approvals: [], blocker: null, commit: null, size: null, dispatched: [] }),
-  );
-  const relisted = harness(dir, { bashResult: checkStub(), hasUI: true }, await freshModule());
-  await relisted.run("factory", "tasks");
   record(
-    relisted.notices.includes("ls0: merged, no verdict, no commit, dispatched: none, closed"),
+    notices.includes("ls0: merged, small, abcdef1, dispatched: builder, verifier, reviewer, closed"),
     "a merged task advertises nothing missing",
-    JSON.stringify(relisted.notices),
+    JSON.stringify(notices),
   );
   record(
     notices.includes("ls1: reviewing, small, abcdef1, dispatched: builder, verifier, reviewer, missing: verifier, check"),
     "the listing agrees with the gate about a missing check",
     JSON.stringify(notices),
   );
+  record(JSON.stringify(await readLedgerFile(dir)) === before, "listing tasks writes nothing", "ledger changed");
 });
 
 test("a host without the bash tool says the check did not run", async () => {
@@ -673,9 +935,9 @@ test("a host without the bash tool says the check did not run", async () => {
     out,
   );
   record(
-    readTaskFile(dir, "nb1").check == null,
+    (await readTaskFile(dir, "nb1")).check == null,
     "nothing is recorded when the check could not run",
-    JSON.stringify(readTaskFile(dir, "nb1").check),
+    JSON.stringify((await readTaskFile(dir, "nb1")).check),
   );
 });
 
@@ -725,8 +987,14 @@ test("pause blocks merge and logs", async () => {
   const paused = await call("setStatus", { taskId: "p1", status: "paused" });
   record(paused.includes("paused at event-2"), "pause reports the event bookmark", paused);
 
-  const log = fs.readFileSync(path.join(dir, ".pi", "factory", "tasks", "p1.md"), "utf8");
-  record(log.includes("| paused | aaaaaaa"), "task log records the paused event with the commit", log);
+  const p1Events = (await readLedgerFile(dir)).events.filter((event) => event.taskId === "p1");
+  const pausedEvent = p1Events.at(-1);
+  record(
+    pausedEvent?.kind === "paused" && pausedEvent?.commit === "aaaaaaa",
+    "the ledger records the paused event with the commit",
+    JSON.stringify(pausedEvent),
+  );
+  record(p1Events.length === 2, "the pause event count matches the reported bookmark", String(p1Events.length));
 
   const refused = await call("mergeTask", { taskId: "p1" });
   record(refused.includes("paused"), "paused task cannot merge", refused);
@@ -823,7 +1091,7 @@ test("launch carries the role brief to a registered agent", async () => {
   const skillNote = failed.match(/subagent tool: agent="delegate", async=false, (skill=\[[^\]]*\])/)?.[1] ?? "(missing)";
   record(skillNote === 'skill=["reuse-first","model-the-domain","diagnose-fix","prototype-variants"]', "handoff tells the head the exact skill value to pass", skillNote);
 
-  const handedOff = readTaskFile(dir, "r2");
+  const handedOff = await readTaskFile(dir, "r2");
   record(
     JSON.stringify(handedOff.dispatched) === JSON.stringify(["builder"]),
     "a handoff launch still records the dispatch",
@@ -1018,41 +1286,41 @@ test("doneForNow returns the summary it was given", async () => {
 
 test("factory tasks lists what each task still needs", async () => {
   const dir = workspace();
-  fs.mkdirSync(path.join(dir, ".pi", "factory", "tasks"), { recursive: true });
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
-  const write = (id, task) =>
-    fs.writeFileSync(path.join(dir, ".pi", "factory", "tasks", `${id}.json`), JSON.stringify(task));
-  write("empty1", { status: "running", approvals: [], blocker: null, commit: null, size: null, dispatched: [] });
-  write("arch1", {
-    status: "reviewing",
-    approvals: [
-      { role: "reviewer", commit: "abcdef1234", ok: true },
-      { role: "verifier", commit: "abcdef1234", ok: true },
-    ],
-    blocker: null,
-    commit: "abcdef1234",
-    size: "architecture",
-    dispatched: ["builder", "verifier", "reviewer"],
-  });
-  write("done1", {
-    status: "reviewing",
-    approvals: [
-      { role: "reviewer", commit: "fedcba9876", ok: true },
-      { role: "verifier", commit: "fedcba9876", ok: true },
-    ],
-    blocker: null,
-    commit: "fedcba9876",
-    size: "small",
-    dispatched: ["builder", "verifier", "reviewer"],
+  fakeVerify(dir);
+  const { call, run, notices } = harness(dir, {
+    hasUI: true,
+    bashResult: laneStub(new Set(), { check: checkStub({ commit: "abcdef1234" }) }),
   });
 
-  const emptyPath = path.join(dir, ".pi", "factory", "tasks", "empty1.json");
-  const before = fs.readFileSync(emptyPath, "utf8");
-  const { run, notices } = harness(dir, { hasUI: true });
+  // empty1: a lane opened and nothing else, so no verdict, no commit, no dispatch.
+  await call("ensureWorktree", { taskId: "empty1" });
+  const emptyLane = path.join(dir, ".pi", "factory", "worktrees", "empty1");
+  fs.mkdirSync(emptyLane, { recursive: true });
+  // arch1: architecture-sized with every approval but the docs one.
+  await call("planVerdict", { taskId: "arch1", size: "architecture", why: "listing" });
+  const plan = path.join(dir, ".pi", "factory", "plan");
+  fs.mkdirSync(plan, { recursive: true });
+  fs.writeFileSync(path.join(plan, "arch1.md"), "# plan\n");
+  for (const role of ["builder", "verifier", "reviewer"]) await call("launchAgent", { taskId: "arch1", role, task: "do" });
+  await call("setStatus", { taskId: "arch1", status: "reviewing", commit: "abcdef1234" });
+  await call("recordApproval", { taskId: "arch1", role: "reviewer", commit: "abcdef1234", ok: true });
+  await call("recordApproval", { taskId: "arch1", role: "verifier", commit: "abcdef1234", ok: true });
+  // done1: every approval covers the commit, so the listing owes none.
+  await call("planVerdict", { taskId: "done1", size: "small", why: "listing" });
+  for (const role of ["builder", "verifier", "reviewer"]) await call("launchAgent", { taskId: "done1", role, task: "do" });
+  await call("setStatus", { taskId: "done1", status: "reviewing", commit: "fedcba9876" });
+  await call("recordApproval", { taskId: "done1", role: "reviewer", commit: "fedcba9876", ok: true });
+  await call("recordApproval", { taskId: "done1", role: "verifier", commit: "fedcba9876", ok: true });
+
+  const before = JSON.stringify(await readLedgerFile(dir));
   await run("factory", "tasks");
 
   record(
-    notices.includes("empty1: running, no verdict, no commit, dispatched: none, missing: reviewer, verifier"),
+    notices.includes(
+      `empty1: running, no verdict, no commit, dispatched: none, missing: reviewer, verifier, lane present at ${emptyLane}`,
+    ),
     "a new task lists both missing approvals",
     JSON.stringify(notices),
   );
@@ -1066,7 +1334,7 @@ test("factory tasks lists what each task still needs", async () => {
     "a task whose approvals cover the commit owes none",
     JSON.stringify(notices),
   );
-  record(fs.readFileSync(emptyPath, "utf8") === before, "listing tasks writes nothing", "task file changed");
+  record(JSON.stringify(await readLedgerFile(dir)) === before, "listing tasks writes nothing", "ledger changed");
 });
 
 test("runCheck says when no check is configured", async () => {
@@ -1080,7 +1348,7 @@ test("runCheck says when no check is configured", async () => {
     out,
   );
   record(out.includes('{"check": {"command": "npm test"}}'), "runCheck shows the exact JSON to add", out);
-  const saved = readTaskFile(dir, "rc0");
+  const saved = await readTaskFile(dir, "rc0");
   record(saved.check === null, "a scope with no check records nothing", JSON.stringify(saved.check));
 });
 
@@ -1090,7 +1358,7 @@ test("a passing check records the commit it measured", async () => {
   const { call } = harness(dir, { bashResult: checkStub({ commit: "abcdef1", code: 0 }) });
   await call("planVerdict", { taskId: "rc1", size: "small", why: "probe" });
   const out = await call("runCheck", { taskId: "rc1" });
-  const saved = readTaskFile(dir, "rc1");
+  const saved = await readTaskFile(dir, "rc1");
   record(
     saved.check?.ok === true && saved.check?.commit === "abcdef1" && saved.check?.exitCode === 0,
     "a passing run stores ok, the commit, and the exit code",
@@ -1109,7 +1377,7 @@ test("a failing check stores ok false", async () => {
   const { call } = harness(dir, { bashResult: checkStub({ code: 3, summary: "boom" }) });
   await call("planVerdict", { taskId: "rc2", size: "small", why: "probe" });
   const out = await call("runCheck", { taskId: "rc2" });
-  const saved = readTaskFile(dir, "rc2");
+  const saved = await readTaskFile(dir, "rc2");
   record(
     saved.check?.ok === false && saved.check?.exitCode === 3,
     "a non-zero exit stores ok false with that exit code",
@@ -1124,7 +1392,7 @@ test("a dirty tree cannot prove a commit", async () => {
   const { call } = harness(dir, { bashResult: checkStub({ code: 0, dirty: true, summary: "green" }) });
   await call("planVerdict", { taskId: "rc3", size: "small", why: "probe" });
   const out = await call("runCheck", { taskId: "rc3" });
-  const saved = readTaskFile(dir, "rc3");
+  const saved = await readTaskFile(dir, "rc3");
   record(
     saved.check?.ok === false && saved.check?.exitCode === 0,
     "an exit 0 run whose marker says dirty stores ok false",
@@ -1146,7 +1414,7 @@ test("verifier approval is refused until a check passes", async () => {
     "verifier approval refused when a check is configured and nothing ran",
     refused,
   );
-  const saved = readTaskFile(dir, "gv1");
+  const saved = await readTaskFile(dir, "gv1");
   record(saved.approvals.length === 0, "a refused verifier approval records nothing", JSON.stringify(saved.approvals));
 });
 
@@ -1218,9 +1486,9 @@ test("ensureWorktree opens a lane and records it", async () => {
     out,
   );
   record(
-    readTaskFile(dir, "wt1").worktreePath === lane,
+    (await readTaskFile(dir, "wt1")).worktreePath === lane,
     "the lane path is recorded on the task",
-    String(readTaskFile(dir, "wt1").worktreePath),
+    String((await readTaskFile(dir, "wt1")).worktreePath),
   );
   record(lanes.has(lane), "the lane is registered with git", [...lanes].join(",") || "(no lanes)");
 
@@ -1265,7 +1533,7 @@ test("runCheck defaults to the recorded lane", async () => {
   fs.mkdirSync(lane, { recursive: true });
 
   const out = await call("runCheck", { taskId: "rcw1" });
-  const saved = readTaskFile(dir, "rcw1");
+  const saved = await readTaskFile(dir, "rcw1");
   record(
     saved.check?.cwd === lane && saved.check?.ok === true,
     "runCheck measures the recorded lane with no cwd argument",
@@ -1275,9 +1543,9 @@ test("runCheck defaults to the recorded lane", async () => {
 
   await call("runCheck", { taskId: "rcw1", cwd: dir });
   record(
-    readTaskFile(dir, "rcw1").check?.cwd === dir,
+    (await readTaskFile(dir, "rcw1")).check?.cwd === dir,
     "an explicit cwd still overrides the lane",
-    String(readTaskFile(dir, "rcw1").check?.cwd),
+    String((await readTaskFile(dir, "rcw1")).check?.cwd),
   );
 });
 
@@ -1296,9 +1564,9 @@ test("a lane that was removed externally fails honestly", async () => {
     out,
   );
   record(
-    readTaskFile(dir, "gone1").check == null,
+    (await readTaskFile(dir, "gone1")).check == null,
     "a refused run records no check",
-    JSON.stringify(readTaskFile(dir, "gone1").check),
+    JSON.stringify((await readTaskFile(dir, "gone1")).check),
   );
 });
 
@@ -1332,16 +1600,18 @@ test("cleanupTask removes the recorded lane with no argument", async () => {
 
 test("factory tasks shows lane presence", async () => {
   const dir = workspace();
-  fs.mkdirSync(path.join(dir, ".pi", "factory", "tasks"), { recursive: true });
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  const { call, run, notices } = harness(dir, { hasUI: true, bashResult: laneStub(new Set()) });
+
+  // t1's lane exists on disk; t2's lane is only recorded (removed behind the factory's back).
+  await call("ensureWorktree", { taskId: "t1" });
+  await call("ensureWorktree", { taskId: "t2" });
   const lane = path.join(dir, ".pi", "factory", "worktrees", "t1");
   fs.mkdirSync(lane, { recursive: true });
-  const write = (id, task) =>
-    fs.writeFileSync(path.join(dir, ".pi", "factory", "tasks", `${id}.json`), JSON.stringify(task));
-  write("t1", { status: "running", approvals: [], blocker: null, commit: null, size: "small", dispatched: [], check: null, worktreePath: lane });
-  write("t2", { status: "running", approvals: [], blocker: null, commit: null, size: "small", dispatched: [], check: null, worktreePath: path.join(dir, ".pi", "factory", "worktrees", "t2") });
+  await call("planVerdict", { taskId: "t1", size: "small", why: "lane probe" });
+  await call("planVerdict", { taskId: "t2", size: "small", why: "lane probe" });
 
-  const { run, notices } = harness(dir, { hasUI: true });
   await run("factory", "tasks");
   record(
     notices.some((n) => n.includes(`t1: running, small, no commit, dispatched: none, missing: reviewer, verifier, lane present at ${lane}`)),
@@ -1361,9 +1631,14 @@ test("ensureWorktree refuses a hostile base", async () => {
   const out = await call("ensureWorktree", { taskId: "hb1", base: "main\nrm -rf /" });
   record(out === 'Refused: invalid base "main\nrm -rf /".', "a base with a newline is refused", out);
   record(
-    !fs.existsSync(path.join(dir, ".pi", "factory", "tasks", "hb1.json")),
+    (await readLedgerFile(dir)).tasks.hb1 === undefined,
     "a refused lane records nothing",
-    "task file exists",
+    JSON.stringify((await readLedgerFile(dir)).tasks.hb1),
+  );
+  record(
+    !fs.existsSync(path.join(dir, ".pi", "factory", "tasks")),
+    "a refused lane writes no JSON task tree",
+    "tasks dir exists",
   );
 });
 
@@ -1384,7 +1659,7 @@ test("a nested-spawn failure still latches the dispatch", async () => {
     "the latched launch never retries the nested path",
     String(subagentCalls.length),
   );
-  const latched = readTaskFile(dir, "lat1");
+  const latched = await readTaskFile(dir, "lat1");
   record(JSON.stringify(latched.dispatched) === JSON.stringify(["builder", "verifier"]), "both roles stay latched", JSON.stringify(latched.dispatched));
   await call("setStatus", { taskId: "lat1", status: "reviewing", commit: "abcdef1" });
   await call("launchAgent", { taskId: "lat1", role: "reviewer", task: "review" });
@@ -1404,7 +1679,7 @@ test("cleanupTask is resource-only and keeps the status", async () => {
   const lane = path.join(dir, ".pi", "factory", "worktrees", "rclean1");
   await call("setStatus", { taskId: "rclean1", status: "reviewing", commit: "abcdef1" });
   const out = await call("cleanupTask", { taskId: "rclean1" });
-  const after = readTaskFile(dir, "rclean1");
+  const after = await readTaskFile(dir, "rclean1");
   record(after.status === "reviewing", "cleanup leaves a reviewing task reviewing", after.status);
   record(!lanes.has(lane), "the lane is still removed", [...lanes].join(",") || "(no lanes)");
   record(out.includes("resources released; it is still reviewing."), "cleanup note names the surviving status", out);
@@ -2201,7 +2476,10 @@ function tempPackageCopy(outer, name) {
   const pkg = path.join(outer, name);
   fs.cpSync(fileURLToPath(new URL("..", import.meta.url)), pkg, {
     recursive: true,
-    filter: (src) => path.basename(src) !== ".git",
+    // `.pi` is the workspace's factory state, not the package's: a self-hosted checkout carries
+    // its own .pi/factory.json, and copying it would give the temp package a recorded identity
+    // that its commits do not match. The copy is a package only.
+    filter: (src) => path.basename(src) !== ".git" && path.basename(src) !== ".pi",
   });
   runGit(pkg, ["init", "-q", "-b", "main"]);
   runGit(pkg, ["config", "user.name", "Test Dev"]);
@@ -2211,6 +2489,25 @@ function tempPackageCopy(outer, name) {
   runGit(pkg, ["commit", "-q", "-m", "feat(factory): seed the package"]);
   return pkg;
 }
+
+test("a temp package copy carries no workspace .pi state", async () => {
+  if (process.env.FACTORY_GATE_NESTED) return; // the gate's nested tool run must not respawn the gate
+  const outer = workspace();
+  runGit(outer, ["init", "-q", "-b", "main"]);
+  runGit(outer, ["config", "user.name", "Test Dev"]);
+  runGit(outer, ["config", "user.email", "dev@example.com"]);
+  seedIdentity(outer);
+  const pkg = tempPackageCopy(outer, "pkg");
+  record(fs.existsSync(path.join(pkg, "package.json")), "the copy is still a package", "package.json missing");
+  record(!fs.existsSync(path.join(pkg, ".pi")), "the copy carries no workspace .pi directory", "copied .pi");
+  // A self-hosted checkout records its identity in .pi/factory.json; copying it would give the
+  // temp package an identity its own Test Dev commits do not carry, failing exactly three cases.
+  record(
+    !fs.existsSync(path.join(pkg, ".pi", "factory.json")),
+    "the copy carries no recorded workspace identity",
+    "copied factory.json",
+  );
+});
 
 test("the gate checks the enclosing repo and names a bypassed commit there", async () => {
   if (process.env.FACTORY_GATE_NESTED) return; // the gate's nested tool run must not respawn the gate
