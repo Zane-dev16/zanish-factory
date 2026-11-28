@@ -1345,11 +1345,23 @@ export default function factory(pi: ExtensionAPI): void {
           { taskId: params.taskId, lane, state: "live", tip: probe.head },
         );
       }
-      if (probe.checkedOutAt)
+      if (probe.checkedOutAt && probe.checkedOutAt !== lane) {
+        // The branch is someone else's checkout: record the exact obstruction and never force it.
+        await recordLane({
+          state: "dead",
+          tip: probe.branchTip,
+          baseBranch: task?.baseBranch ?? params.base ?? probe.defaultBase,
+          event: {
+            kind: "lane-dead",
+            commit: task?.commit ?? null,
+            note: `${lane}: branch ${branch} checked out at ${probe.checkedOutAt}`,
+          },
+        });
         return textResult(
           `Refused: branch ${branch} is checked out at ${probe.checkedOutAt}, so the lane at ${lane} cannot be opened without forcing a second checkout. Nothing was forced. Next: remove that worktree (git worktree remove --force '${safeQuote(probe.checkedOutAt)}') or merge it, then call ensureWorktree("${params.taskId}") again.`,
           { taskId: params.taskId, lane, state: "dead", branch },
         );
+      }
       if (!hasBashTool(ctx))
         return textResult(
           probe.branchTip
@@ -1429,11 +1441,19 @@ export default function factory(pi: ExtensionAPI): void {
           `Lane not created: no base branch resolves in ${ctx.cwd}. Pass base explicitly, then call ensureWorktree("${params.taskId}") again. Nothing recorded.`,
           { taskId: params.taskId },
         );
-      if (add.code !== "0")
+      if (add.code !== "0") {
+        const detail = add.output || `exit ${add.code}`;
+        await recordLane({
+          state: "dead",
+          tip: null,
+          baseBranch: add.ref || task?.baseBranch || params.base || probe.defaultBase,
+          event: { kind: "lane-dead", commit: task?.commit ?? null, note: `create failed at ${lane}: ${detail}` },
+        });
         return textResult(
-          `Lane not created at ${lane} from ${add.ref || "no base"}: exit ${add.code}.\n${add.output}`,
-          { taskId: params.taskId, lane },
+          `Lane not created at ${lane} from ${add.ref || "no base"}: exit ${add.code}.\n${detail}\nThe task is recorded with a dead lane and no branch was touched. Next: fix the reported obstruction, then call ensureWorktree("${params.taskId}") again.`,
+          { taskId: params.taskId, lane, state: "dead" },
         );
+      }
       const result = await recordLane({
         state: "live",
         tip: add.tip,
@@ -1841,32 +1861,56 @@ export default function factory(pi: ExtensionAPI): void {
             : `Task "${params.taskId}" merged. Resources were not released.`,
         );
       else notes.push(`Unknown task "${params.taskId}".`);
+      // A terminal task normally closed its sessions when it settled, but one that is still live
+      // here is closed in the cleanup commit; a non-terminal task's sessions are left alone.
+      const straySessions: { taskId: number; value: { role: string; close: "completed" | "aborted"; commit?: string; ok?: boolean; reason?: string } }[] = [];
+      if (task && (task.status === "merged" || task.status === "abandoned")) {
+        for (const session of task.sessions) {
+          const record = await readSession(ctx.cwd, session.taskId);
+          if (!record || classifySession(record).state !== "live") continue;
+          straySessions.push({
+            taskId: session.taskId,
+            value:
+              task.status === "merged"
+                ? { role: session.role, close: "completed", ok: true, ...(task.commit ? { commit: task.commit } : {}) }
+                : { role: session.role, close: "aborted", reason: "task abandoned" },
+          });
+        }
+      }
       // The ledger keeps the lane record with the truth: removed only once the path is gone, dead
       // (incomplete) when it survived removal. The recorded lane still points at the path, so a
       // later runCheck refuses instead of silently measuring the scope dir.
-      if (task && target) {
-        const event = released
-          ? {
-              kind: "cleanup",
-              commit: task.commit,
-              note: `lane=${target} tip=${tip ?? "unknown"}${wasPresent ? "" : " already-gone"}`,
-            }
-          : {
-              kind: "cleanup",
-              commit: task.commit,
-              note: `incomplete lane=${target} tip=${tip ?? "unknown"}: ${removal.split("\n").slice(-2).join(" ").slice(0, 200)}`,
-            };
+      if (task && (target || straySessions.length)) {
+        let event: { kind: string; commit?: string | null; note: string } | undefined;
+        if (target) {
+          event = released
+            ? {
+                kind: "cleanup",
+                commit: task.commit,
+                note: `lane=${target} tip=${tip ?? "unknown"}${wasPresent ? "" : " already-gone"}`,
+              }
+            : {
+                kind: "cleanup",
+                commit: task.commit,
+                note: `incomplete lane=${target} tip=${tip ?? "unknown"}: ${removal.split("\n").slice(-2).join(" ").slice(0, 200)}`,
+              };
+        }
         await updateTask(
           ctx.cwd,
           params.taskId,
           (t) => {
-            if (!t.lane || t.lane.path !== target) return;
+            if (!target || !t.lane || t.lane.path !== target) return;
             t.lane = { ...t.lane, state: released ? "removed" : "dead", tip, at: new Date().toISOString() };
           },
-          { event },
+          {
+            ...(event ? { event } : {}),
+            ...(straySessions.length ? { settleSession: straySessions } : {}),
+          },
         );
+        if (straySessions.length)
+          notes.push(`Closed ${straySessions.length} live role session${straySessions.length === 1 ? "" : "s"} on the terminal task.`);
       }
-      return textResult(notes.join(" "), { taskId: params.taskId, lane: target, removed });
+      return textResult(notes.join(" "), { taskId: params.taskId, lane: target, removed, closedSessions: straySessions.length });
     },
   }));
 

@@ -2342,6 +2342,62 @@ test("runCheck refuses a lane that is not the task's worktree", async () => {
   );
 });
 
+test("an obstructed lane is recorded dead and never forced", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+
+  // The task's branch is already checked out at another path: another checkout is never forced.
+  const other = path.join(dir, ".pi", "factory", "other-checkout");
+  runGit(dir, ["worktree", "add", "-q", other, "-B", "factory/clash1"]);
+  const clashTip = runGit(other, ["rev-parse", "HEAD"]).trim();
+  const refused = await call("ensureWorktree", { taskId: "clash1" });
+  record(
+    refused.startsWith("Refused:") && refused.includes("checked out at") && refused.includes("Nothing was forced"),
+    "a branch checked out elsewhere is refused and never forced",
+    refused,
+  );
+  const clash = await readTaskFile(dir, "clash1");
+  record(
+    clash.lane?.state === "dead" && clash.lane?.tip === clashTip,
+    "the obstruction is recorded dead with the branch tip",
+    JSON.stringify(clash.lane),
+  );
+  const clashEvent = (await readLedgerFile(dir)).events.find(
+    (event) => event.taskId === "clash1" && event.kind === "lane-dead",
+  );
+  record(clashEvent?.note?.includes("checked out at"), "the obstruction event names where the branch lives", JSON.stringify(clashEvent));
+  record(runGit(other, ["rev-parse", "HEAD"]).trim() === clashTip, "the other checkout is untouched", runGit(other, ["rev-parse", "HEAD"]).trim());
+
+  // A stale registration for this very lane path makes the resume add fail; record its output.
+  await call("ensureWorktree", { taskId: "staleadd1" });
+  const staleLane = path.join(dir, ".pi", "factory", "worktrees", "staleadd1");
+  const staleTip = runGit(dir, ["rev-parse", "refs/heads/factory/staleadd1"]).trim();
+  fs.rmSync(staleLane, { recursive: true, force: true }); // the registration is deliberately left behind
+  const failed = await call("ensureWorktree", { taskId: "staleadd1" });
+  record(
+    failed.startsWith("Refused:") && failed.includes("could not be resumed") && failed.includes("staleadd1"),
+    "a failed add is refused with its output",
+    failed,
+  );
+  const stale = await readTaskFile(dir, "staleadd1");
+  record(stale.lane?.state === "dead", "the failed resume leaves the lane recorded dead", JSON.stringify(stale.lane));
+  const staleEvents = (await readLedgerFile(dir)).events.filter(
+    (event) => event.taskId === "staleadd1" && event.kind === "lane-dead",
+  );
+  record(
+    staleEvents.some((event) => event.note?.includes("resume failed")),
+    "the exact add failure is recorded",
+    JSON.stringify(staleEvents.map((event) => event.note)),
+  );
+  record(
+    runGit(dir, ["rev-parse", "refs/heads/factory/staleadd1"]).trim() === staleTip,
+    "the branch tip is untouched by the failed add",
+    runGit(dir, ["rev-parse", "refs/heads/factory/staleadd1"]).trim(),
+  );
+});
+
 test("a nested-spawn failure still records the role session", async () => {
   const dir = workspace();
   fakeVerify(dir);
@@ -2395,6 +2451,39 @@ test("cleanupTask is resource-only and keeps the status", async () => {
   record(after.status === "reviewing", "cleanup leaves a reviewing task reviewing", after.status);
   record(!lanes.has(lane), "the lane is still removed", [...lanes].join(",") || "(no lanes)");
   record(out.includes("resources released; it is still reviewing."), "cleanup note names the surviving status", out);
+  const builder = await readRoleSession(dir, "rclean1", "builder");
+  record(
+    builder?.status === "sleeping",
+    "cleanup leaves a live session alone on a non-terminal task",
+    JSON.stringify({ status: builder?.status, outcome: builder?.state?.outcome }),
+  );
+});
+
+test("cleanup closes a live role session left on a terminal task", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "cs1", size: "small", why: "stray session" });
+  await call("launchAgent", { taskId: "cs1", role: "reviewer", task: "review" });
+  // A status settled outside mergeTask leaves its session live; cleanup owes it a close.
+  await durableOf(mod).updateTask(dir, "cs1", (t) => {
+    t.status = "merged";
+    t.commit = "abcdef1";
+  });
+  const out = await call("cleanupTask", { taskId: "cs1" });
+  const session = await waitForRoleSession(dir, "cs1", "reviewer");
+  record(out.includes("Closed 1 live role session on the terminal task."), "cleanup reports the session it closed", out);
+  record(
+    session?.status === "terminal" &&
+      session.state?.outcome?.status === "completed" &&
+      session.state?.outcome?.result?.role === "reviewer" &&
+      session.state?.outcome?.result?.commit === "abcdef1" &&
+      session.state?.outcome?.result?.ok === true,
+    "the stray session is closed at the merged commit",
+    JSON.stringify(session?.state?.outcome),
+  );
+  const recorded = await readTaskFile(dir, "cs1");
+  record(recorded.status === "merged", "cleanup keeps the terminal status it found", recorded.status);
 });
 
 test("canMerge refusals name the repair call and dispatched roles", async () => {
