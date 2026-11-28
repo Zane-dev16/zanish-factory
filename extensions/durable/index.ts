@@ -41,7 +41,7 @@ export type UpdateOptions = {
   /** Status delivered to the anchor task in the same commit; the anchor then completes. */
   settle?: TaskStatus;
   /** Settle this role session in the same commit (recordApproval). A terminal one is kept as is. */
-  settleSession?: SessionSignal;
+  settleSession?: SessionSignal | SessionSignal[];
 };
 export type UpdateResult = { task: LedgerTask; eventCount: number };
 
@@ -62,9 +62,20 @@ function clone<T>(value: T): T {
   }
 }
 
-/** A ledger written before role sessions existed has no `sessions` list; treat it as empty. */
+/**
+ * A ledger written by an earlier factory may lack `sessions`, `baseBranch`, or `lane`, and a
+ * ledger from before durable sessions may still carry `dispatched` or a bare `worktreePath`.
+ * The old keys are deleted, never revived: the lane record is the only location source, and a
+ * pre-session approval stays unreceipted so the merge gate refuses it.
+ */
 function normalizeTask(task: LedgerTask): void {
   if (!Array.isArray(task.sessions)) task.sessions = [];
+  if (typeof task.baseBranch !== "string") task.baseBranch = null;
+  if (task.lane === undefined) task.lane = null;
+  // The legacy keys are optional members, so no cast is needed to delete them from a live record.
+  const legacy: LedgerTask & { dispatched?: unknown; worktreePath?: unknown } = task;
+  delete legacy.dispatched;
+  delete legacy.worktreePath;
 }
 
 /** Committed ledger for a scope; an untouched scope reads as the empty ledger, writing nothing. */
@@ -136,8 +147,11 @@ export async function updateTask(
       const targets: { taskId: number; token: any; key: string; value: unknown }[] = [];
       if (options.settle && task.anchorTaskId && !anchorTerminal)
         targets.push({ taskId: task.anchorTaskId, token: settle, key: "settle", value: { status: options.settle } });
-      if (options.settleSession)
-        targets.push({ taskId: options.settleSession.taskId, token: roleSettle, key: "settle", value: options.settleSession.value });
+      if (options.settleSession) {
+        const sessions = Array.isArray(options.settleSession) ? options.settleSession : [options.settleSession];
+        for (const session of sessions)
+          targets.push({ taskId: session.taskId, token: roleSettle, key: "settle", value: session.value });
+      }
       // A terminal factory task closes its live role sessions in this commit: merged records a
       // completed session at the merged commit, abandoned records the abort and its reason.
       if (options.settle === "merged" || options.settle === "abandoned") {
@@ -204,6 +218,52 @@ export async function updateTask(
 }
 
 export type CreatedRoleSession = { task: LedgerTask; session: LedgerSession };
+
+/** One committed `factory.role` task record, as the gate reads a session receipt. */
+export type SessionSnapshot = {
+  taskId: number;
+  kind: string | null;
+  status: string | null;
+  abortRequested: boolean;
+  outcome: { status?: string; result?: { role?: string; commit?: string | null; ok?: boolean | null } | null; reason?: string; error?: { message?: string } } | null;
+};
+
+/**
+ * Read one role session's committed record. Returns null when the task no longer exists; a
+ * session the ledger references but the store cannot produce is not a receipt.
+ */
+export async function readSession(scopeDir: string, sessionTaskId: number): Promise<SessionSnapshot | null> {
+  const store = await storeFor(scopeDir);
+  // SAFETY: the runtime's task ids are branded numbers; this value is the id the ledger stored.
+  const record = await store.harness.getTask(sessionTaskId as any, store.runtime.context);
+  if (!record) return null;
+  const state = record.state ?? {};
+  // SAFETY: the outcome is a discriminated runtime union whose shape the tool writes; each
+  // field is narrowed below instead of trusting the declared result type.
+  const raw = (state as any).outcome ?? null;
+  const outcome = raw
+    ? {
+        status: typeof raw.status === "string" ? raw.status : undefined,
+        result:
+          raw.result && typeof raw.result === "object"
+            ? {
+                role: typeof raw.result.role === "string" ? raw.result.role : undefined,
+                commit: typeof raw.result.commit === "string" ? raw.result.commit : null,
+                ok: typeof raw.result.ok === "boolean" ? raw.result.ok : null,
+              }
+            : null,
+        reason: typeof raw.reason === "string" ? raw.reason : undefined,
+        error: raw.error && typeof raw.error.message === "string" ? { message: raw.error.message } : undefined,
+      }
+    : null;
+  return {
+    taskId: sessionTaskId,
+    kind: record.kind ?? null,
+    status: state.status ?? null,
+    abortRequested: record.abortRequested === true,
+    outcome,
+  };
+}
 
 /**
  * Open one role session for a `launchAgent` call: a `factory.role` task owned by the factory

@@ -10,7 +10,12 @@ import type { ConversationDocToken, SignalToken, Task } from "@earendil-works/pi
 export type TaskStatus = "running" | "verifying" | "reviewing" | "merged" | "abandoned" | "paused";
 export type TaskSize = "small" | "architecture";
 export type ApprovalRole = "reviewer" | "verifier" | "docs-updater";
-export type LedgerApproval = { role: ApprovalRole; commit: string; ok: boolean };
+/**
+ * A role's verdict. `sessionTaskId` names the `factory.role` task that produced it: an approval
+ * without a terminal session receipt is not evidence, so the gate reads the session, not the
+ * self-reported approval.
+ */
+export type LedgerApproval = { role: ApprovalRole; commit: string; ok: boolean; sessionTaskId: number };
 export type LedgerCheck = {
   command: string;
   cwd: string;
@@ -29,9 +34,24 @@ export type LedgerSession = {
   /** Numeric id of the `factory.role` task that records this role's run. */
   taskId: number;
   at: string;
-  /** The task's recorded lane when the session opened, so the worker's tree is on the record. */
+  /** The task's recorded lane path when the session opened, so the worker's tree is on the record. */
   lane: string | null;
   launch: RoleLaunch;
+};
+/** A lane directory is live, while the branch survives without it, or released after cleanup. */
+export type LaneState = "live" | "dead" | "removed";
+/**
+ * The one authoritative record of the worktree a task owns: its path and branch, the base it was
+ * opened from, the last tip observed, and whether the directory is still that worktree.
+ */
+export type LedgerLane = {
+  path: string;
+  branch: string;
+  baseBranch: string | null;
+  baseCommit: string | null;
+  tip: string | null;
+  state: LaneState;
+  at: string;
 };
 export type LedgerTask = {
   status: TaskStatus;
@@ -40,7 +60,10 @@ export type LedgerTask = {
   planPath: string | null;
   approvals: LedgerApproval[];
   check: LedgerCheck | null;
-  worktreePath: string | null;
+  /** Base branch the task was opened from: recorded on the first lane open, never silently changed. */
+  baseBranch: string | null;
+  /** The task's one lane record, or null before a lane is opened or discovered. */
+  lane: LedgerLane | null;
   commit: string | null;
   /** Every role session this factory task opened, in dispatch order. Duplicates are kept. */
   sessions: LedgerSession[];
@@ -105,7 +128,8 @@ export function emptyLedgerTask(now: string): LedgerTask {
     planPath: null,
     approvals: [],
     check: null,
-    worktreePath: null,
+    baseBranch: null,
+    lane: null,
     commit: null,
     sessions: [],
     blocker: null,

@@ -525,12 +525,173 @@ function safeTaskId(taskId: string): string {
 
 // One lane per task, owned by the factory: the path and branch derive from the task id alone,
 // so the head never invents a location and two tasks can never share a tree.
-function worktreePathFor(scopeDir: string, taskId: string): string {
+function lanePathFor(scopeDir: string, taskId: string): string {
   return path.join(scopeDir, ".pi", "factory", "worktrees", safeTaskId(taskId));
 }
 
-function worktreeBranchFor(taskId: string): string {
+function laneBranchFor(taskId: string): string {
   return `factory/${safeTaskId(taskId)}`;
+}
+
+/** What the lane directory is right now: the task's live worktree, something else, or absent. */
+type LaneProbe =
+  | { kind: "live"; branch: string; head: string; defaultBase: string | null }
+  | { kind: "dead"; detail: string; defaultBase: string | null }
+  | { kind: "missing"; branchTip: string | null; checkedOutAt: string | null; defaultBase: string | null }
+  | { kind: "unreadable"; detail: string };
+
+function shortSha(sha: string | null): string {
+  return sha ? sha.slice(0, 7) : "unknown";
+}
+
+function describeLaneProbe(probe: LaneProbe, expectedBranch: string): string {
+  if (probe.kind === "live") return `it is on branch ${probe.branch}, expected ${expectedBranch}`;
+  if (probe.kind === "missing") return "the path exists but the branch is not checked out";
+  return probe.detail;
+}
+
+function hasBashTool(ctx: any): boolean {
+  return Array.isArray(ctx?.tools) && ctx.tools.some((tool: any) => tool?.name === "bash");
+}
+
+// The diagnosis is read-only and answers one verdict line plus key/value detail. It compares the
+// lane's git common dir against this repo's, so a worktree of another repository is named as
+// such instead of being treated as this task's lane.
+function laneProbeScript(dir: string, lane: string, branch: string, explicitBase?: string): string {
+  return [
+    `DIR='${dir}'`,
+    `LANE='${lane}'`,
+    `BR='${branch}'`,
+    baseResolveScript(dir, explicitBase),
+    `printf 'DEFAULTBASE:%s\\n' "$BASE"`,
+    `if [ -e "$LANE" ]; then`,
+    `  if [ ! -d "$LANE" ]; then printf 'LANE:dead:path exists and is not a directory\\n'; exit 0; fi`,
+    `  LB=$(git -C "$LANE" rev-parse --abbrev-ref HEAD 2>/dev/null)`,
+    `  LH=$(git -C "$LANE" rev-parse HEAD 2>/dev/null)`,
+    `  LC=$(git -C "$LANE" rev-parse --git-common-dir 2>/dev/null)`,
+    `  DC=$(git -C "$DIR" rev-parse --git-common-dir 2>/dev/null)`,
+    `  if [ -z "$LB" ] || [ -z "$LH" ]; then printf 'LANE:dead:path exists but is not a git worktree\\n'; exit 0; fi`,
+    `  case "$LC" in /*) LCP="$LC";; *) LCP="$LANE/$LC";; esac`,
+    `  case "$DC" in /*) DCP="$DC";; *) DCP="$DIR/$DC";; esac`,
+    `  LCN=$(cd "$LCP" 2>/dev/null && pwd -P)`,
+    `  DCN=$(cd "$DCP" 2>/dev/null && pwd -P)`,
+    `  if [ -z "$LCN" ] || [ "$LCN" != "$DCN" ]; then printf 'LANE:dead:path is a git worktree of a different repository\\n'; exit 0; fi`,
+    `  if [ "$LB" != "$BR" ]; then printf 'LANE:dead:worktree is on branch %s, expected %s\\n' "$LB" "$BR"; exit 0; fi`,
+    `  printf 'LANE:live\\nBRANCH:%s\\nHEAD:%s\\n' "$LB" "$LH"`,
+    `  exit 0`,
+    `fi`,
+    `BT=$(git -C "$DIR" rev-parse --verify --quiet "refs/heads/$BR" 2>/dev/null)`,
+    `SLOT=$(git -C "$DIR" worktree list --porcelain 2>/dev/null | awk -v br="refs/heads/$BR" '/^worktree /{p=substr($0,10)} $0=="branch "br {print p}' | head -1)`,
+    `printf 'LANE:missing\\nTIP:%s\\nSLOT:%s\\n' "$BT" "$SLOT"`,
+  ].join("\n");
+}
+
+function parseLaneProbe(text: string): LaneProbe {
+  const lines = text.split("\n").map((line) => line.trim());
+  const fields = new Map<string, string>();
+  for (const line of lines) {
+    const at = line.indexOf(":");
+    if (at > 0 && !line.startsWith("LANE:")) fields.set(line.slice(0, at), line.slice(at + 1));
+  }
+  const defaultBase = fields.get("DEFAULTBASE") || null;
+  const marker = lines.find((line) => line.startsWith("LANE:"));
+  if (!marker) return { kind: "unreadable", detail: text.slice(-300) || "(no output)" };
+  const value = marker.slice("LANE:".length);
+  const kind = value.split(":")[0];
+  const detail = value.slice(kind.length + (value.length > kind.length ? 1 : 0));
+  if (kind === "live") {
+    const branch = fields.get("BRANCH") ?? "";
+    const head = fields.get("HEAD") ?? "";
+    if (!branch || !head) return { kind: "unreadable", detail: `live lane without a branch or head: ${text.slice(-300)}` };
+    return { kind: "live", branch, head, defaultBase };
+  }
+  if (kind === "dead") return { kind: "dead", detail: detail || "the path is not this task's worktree", defaultBase };
+  if (kind === "missing")
+    return { kind: "missing", branchTip: fields.get("TIP") || null, checkedOutAt: fields.get("SLOT") || null, defaultBase };
+  return { kind: "unreadable", detail: text.slice(-300) || `unknown lane verdict "${kind}"` };
+}
+
+async function probeLane(ctx: any, lane: string, branch: string, explicitBase?: string): Promise<LaneProbe> {
+  if (!hasBashTool(ctx)) return { kind: "unreadable", detail: "no bash tool in this session" };
+  try {
+    const outcome = await ctx.executeTool("bash", {
+      command: laneProbeScript(safeQuote(ctx.cwd), safeQuote(lane), safeQuote(branch), explicitBase),
+    });
+    if (outcome?.isError)
+      return { kind: "unreadable", detail: toolText(outcome) || "bash is unavailable in this session" };
+    return parseLaneProbe(toolText(outcome));
+  } catch (error: any) {
+    return { kind: "unreadable", detail: error?.message ?? "bash failed" };
+  }
+}
+
+/** The add script's markers: exit code and ref, plus the base commit and the lane tip it saw. */
+type LaneAdd = { code: string; ref: string; baseCommit: string | null; tip: string | null; output: string };
+
+function parseLaneAdd(text: string): LaneAdd | null {
+  const lines = text.split("\n");
+  const marker = lines.map((line) => line.trim()).find((line) => line.startsWith("WT:"));
+  if (!marker) return null;
+  const parsed = /^WT:(-?\d+|exists|no-base):(.*)$/.exec(marker);
+  if (!parsed) return null;
+  const field = (name: string): string | null => {
+    const line = lines.find((entry) => entry.trim().startsWith(`${name}:`));
+    const value = line ? line.trim().slice(name.length + 1) : "";
+    return value || null;
+  };
+  const output = lines
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("WT:") && !line.startsWith("WTBASE:") && !line.startsWith("WTTIP:"))
+    .slice(-3)
+    .join("\n");
+  return { code: parsed[1], ref: parsed[2], baseCommit: field("WTBASE"), tip: field("WTTIP"), output };
+}
+
+function laneCreateScript(dir: string, lane: string, branch: string, explicitBase?: string): string {
+  return [
+    baseResolveScript(dir, explicitBase),
+    `[ -n "$BASE" ] || { echo 'WT:no-base'; exit 0; }`,
+    `BASEC=$(git -C '${dir}' rev-parse "$BASE^{commit}" 2>/dev/null)`,
+    `OUT=$(git -C '${dir}' worktree add '${lane}' -B '${branch}' "$BASE" 2>&1); CODE=$?`,
+    `TIP=$(git -C '${lane}' rev-parse HEAD 2>/dev/null)`,
+    `printf 'WT:%s:%s\\nWTBASE:%s\\nWTTIP:%s\\n' "$CODE" "$BASE" "$BASEC" "$TIP"`,
+    `printf '%s\\n' "$OUT" | tail -3`,
+  ].join("\n");
+}
+
+function laneResumeScript(dir: string, lane: string, branch: string): string {
+  return [
+    `OUT=$(git -C '${dir}' worktree add '${lane}' '${branch}' 2>&1); CODE=$?`,
+    `TIP=$(git -C '${lane}' rev-parse HEAD 2>/dev/null)`,
+    `printf 'WT:%s:%s\\nWTTIP:%s\\n' "$CODE" "$branch" "$TIP"`,
+    `printf '%s\\n' "$OUT" | tail -3`,
+  ].join("\n");
+}
+
+async function runLaneScript(ctx: any, script: string): Promise<{ ok: true; text: string } | { ok: false; text: string }> {
+  try {
+    const outcome = await ctx.executeTool("bash", { command: script });
+    if (outcome?.isError) return { ok: false, text: toolText(outcome) || "bash is unavailable in this session" };
+    return { ok: true, text: toolText(outcome) };
+  } catch (error: any) {
+    return { ok: false, text: error?.message ?? "bash failed" };
+  }
+}
+
+/** The lane's current HEAD, read before cleanup so the tip survives the worktree. */
+async function readLaneTip(ctx: any, lane: string): Promise<string | null> {
+  if (!hasBashTool(ctx)) return null;
+  const result = await runLaneScript(ctx, `git -C '${safeQuote(lane)}' rev-parse HEAD 2>/dev/null`);
+  const value = result.ok ? result.text.trim().split("\n")[0] : "";
+  return /^[0-9a-f]{7,40}$/i.test(value) ? value : null;
+}
+
+/** The branch's committed tip: the last known work of a lane whose directory is already gone. */
+async function readBranchTip(ctx: any, branch: string): Promise<string | null> {
+  if (!hasBashTool(ctx)) return null;
+  const result = await runLaneScript(ctx, `git -C '${safeQuote(ctx.cwd)}' rev-parse --verify --quiet 'refs/heads/${safeQuote(branch)}^{commit}' 2>/dev/null`);
+  const value = result.ok ? result.text.trim().split("\n")[0] : "";
+  return /^[0-9a-f]{7,40}$/i.test(value) ? value : null;
 }
 
 function checkHumanAnswer(req: HumanRequest, answer: string): string | null {
@@ -623,7 +784,7 @@ function canMerge(taskId: string, task: Task | null, scopeDir: string): { ok: bo
     };
   if (task.blocker)
     return { ok: false, reason: `Task "${taskId}" has an unresolved blocker ${disp}. Next: resolve it, then canMerge("${taskId}").` };
-  return { ok: true, reason: `Task "${taskId}" meets the merge gate at ${task.commit}.` };
+  return { ok: true, reason: `Task "${taskId}" meets the merge gate at ${task.commit}${task.baseBranch ? ` on base ${task.baseBranch}` : ""}.` };
 }
 
 function missingApprovals(task: Task, scopeDir: string): string[] {
@@ -916,7 +1077,7 @@ export default function factory(pi: ExtensionAPI): void {
           ctx.cwd,
           params.taskId,
           params.role,
-          current?.worktreePath ?? null,
+          current?.lane?.path ?? null,
           knownHandoff ? "handoff" : "attempting",
         );
         session = created.session;
@@ -947,9 +1108,14 @@ export default function factory(pi: ExtensionAPI): void {
       const brief = roleBrief(params.role);
       const plan = ROLE_SKILLS[params.role] ?? { skills: false, protocol: false };
       const skillValue = plan.skills;
-      // The lane travels with the brief, so a role never invents its own worktree.
-      const lane = recorded.worktreePath
-        ? `Task lane: do all file work inside ${recorded.worktreePath} (branch ${worktreeBranchFor(params.taskId)}). Do not create your own worktree.\n\n`
+      // The lane travels with the brief, so a role never invents its own worktree. A recorded
+      // lane that is not live says so: the worker must not treat a missing tree as its lane.
+      const lane = recorded.lane
+        ? `Task lane: do all file work inside ${recorded.lane.path} (branch ${recorded.lane.branch}). Do not create your own worktree.${
+            recorded.lane.state === "live"
+              ? ""
+              : ` This lane is recorded ${recorded.lane.state}; call ensureWorktree("${params.taskId}") before file work and do not open your own tree.`
+          }\n\n`
         : "";
       const verifierSkill = params.role === "verifier" ? verificationSkillPath(ctx.cwd) : null;
       const verifierLine = verifierSkill
@@ -1026,80 +1192,168 @@ export default function factory(pi: ExtensionAPI): void {
       const task = await readTask(ctx.cwd, params.taskId);
       if (task && (task.status === "paused" || task.status === "abandoned"))
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
-      const lane = worktreePathFor(ctx.cwd, params.taskId);
-      const branch = worktreeBranchFor(params.taskId);
-      try {
-        if (fs.statSync(lane).isDirectory()) {
-          if (task?.worktreePath !== lane)
-            await updateTask(ctx.cwd, params.taskId, (t) => { t.worktreePath = lane; });
-          return textResult(`Task "${params.taskId}" already has a lane at ${lane}.`, {
-            taskId: params.taskId,
-            worktree: lane,
-          });
-        }
-      } catch {
-        // no lane directory yet: create it below
-      }
-      if (!ctx.tools.map((t: any) => t.name).includes("bash"))
+      const lane = lanePathFor(ctx.cwd, params.taskId);
+      const branch = laneBranchFor(params.taskId);
+      // The base is a write-once fact: changing it after a lane opened would invalidate every
+      // approval that covers work cut from the old base.
+      if (task?.baseBranch && params.base && params.base !== task.baseBranch)
         return textResult(
-          `No bash tool in this session. Open the lane manually: git worktree add '${safeQuote(lane)}' -B '${safeQuote(branch)}' <base>. Nothing recorded.`,
+          `Refused: task "${params.taskId}" is based on "${task.baseBranch}"; ensureWorktree was asked for "${params.base}". A recorded base cannot change. Next: call ensureWorktree("${params.taskId}") with no base.`,
+          { taskId: params.taskId, base: task.baseBranch },
+        );
+      const probe = await probeLane(ctx, lane, branch, params.base);
+      if (probe.kind === "unreadable")
+        return textResult(`Lane not inspected: ${probe.detail}. Nothing recorded.`, { taskId: params.taskId });
+      const recordLane = async (next: {
+        state: "live" | "dead";
+        tip: string | null;
+        baseBranch: string | null;
+        baseCommit?: string | null;
+        event?: { kind: string; commit?: string | null; note: string };
+      }) =>
+        updateTask(
+          ctx.cwd,
+          params.taskId,
+          (t) => {
+            t.baseBranch = t.baseBranch ?? next.baseBranch;
+            t.lane = {
+              path: lane,
+              branch,
+              baseBranch: t.lane?.baseBranch ?? t.baseBranch,
+              baseCommit: t.lane?.baseCommit ?? next.baseCommit ?? null,
+              tip: next.tip,
+              state: next.state,
+              at: new Date().toISOString(),
+            };
+          },
+          next.event ? { event: next.event } : {},
+        );
+      if (probe.kind === "dead") {
+        // Diagnose and stop: this tool never deletes or repairs a directory it does not own.
+        await recordLane({
+          state: "dead",
+          tip: task?.lane?.tip ?? null,
+          baseBranch: task?.baseBranch ?? params.base ?? probe.defaultBase,
+          event: { kind: "lane-dead", commit: task?.commit ?? null, note: `${lane}: ${probe.detail}` },
+        });
+        return textResult(
+          `Refused: the lane path ${lane} is not this task's worktree (${probe.detail}). Nothing was deleted or repaired. Next: move that directory aside, then call ensureWorktree("${params.taskId}") again.`,
+          { taskId: params.taskId, lane, state: "dead" },
+        );
+      }
+      if (probe.kind === "live") {
+        // A refresh writes the observed tip, but adds no event: opening the same live lane twice
+        // is an idempotent read of git, not new work.
+        const result = await recordLane({
+          state: "live",
+          tip: probe.head,
+          baseBranch: task?.baseBranch ?? params.base ?? probe.defaultBase,
+        });
+        return textResult(
+          `Task "${params.taskId}" already has a live lane at ${lane} on branch ${branch} (tip ${shortSha(probe.head)}, base ${result.task.baseBranch ?? "unknown"}, event-${result.eventCount}).`,
+          { taskId: params.taskId, lane, state: "live", tip: probe.head },
+        );
+      }
+      if (probe.checkedOutAt)
+        return textResult(
+          `Refused: branch ${branch} is checked out at ${probe.checkedOutAt}, so the lane at ${lane} cannot be opened without forcing a second checkout. Nothing was forced. Next: remove that worktree (git worktree remove --force '${safeQuote(probe.checkedOutAt)}') or merge it, then call ensureWorktree("${params.taskId}") again.`,
+          { taskId: params.taskId, lane, state: "dead", branch },
+        );
+      if (!hasBashTool(ctx))
+        return textResult(
+          probe.branchTip
+            ? `No bash tool in this session. Resume the lane manually: git worktree add '${safeQuote(lane)}' '${safeQuote(branch)}'. Nothing recorded.`
+            : `No bash tool in this session. Open the lane manually: git worktree add '${safeQuote(lane)}' -B '${safeQuote(branch)}' <base>. Nothing recorded.`,
           { taskId: params.taskId },
         );
       const dir = safeQuote(ctx.cwd);
       const wt = safeQuote(lane);
       const br = safeQuote(branch);
-      const resolve = baseResolveScript(dir, params.base);
-      // No list pre-check: a stale registration must surface as a real add failure,
-      // not as a false "already has a lane" for a directory that is gone.
-      const script = [
-        resolve,
-        `[ -n "$BASE" ] || { echo 'WT:no-base'; exit 0; }`,
-        `OUT=$(git -C '${dir}' worktree add '${wt}' -B '${br}' "$BASE" 2>&1); CODE=$?`,
-        `printf 'WT:%s:%s\\n' "$CODE" "$BASE"`,
-        `printf '%s\\n' "$OUT" | tail -3`,
-      ].join("\n");
-      let text: string;
-      try {
-        const outcome = await ctx.executeTool("bash", { command: script });
-        // A host without the bash tool answers with an error result rather than throwing, so the
-        // lane was never opened and must not be reported as one that was.
-        if (outcome?.isError)
+      if (probe.branchTip) {
+        // The branch has commits the lane must keep, so the dead state and its last known tip are
+        // recorded before the resume. `worktree add` without -B never rewrites the branch.
+        await recordLane({
+          state: "dead",
+          tip: probe.branchTip,
+          baseBranch: task?.baseBranch ?? params.base ?? probe.defaultBase,
+          event: { kind: "lane-dead", commit: task?.commit ?? null, note: `${lane} missing; branch ${branch} at ${shortSha(probe.branchTip)}` },
+        });
+        const resumed = await runLaneScript(ctx, laneResumeScript(dir, wt, br));
+        if (!resumed.ok)
+          return textResult(`Lane not resumed: ${resumed.text}. The lane is recorded dead at ${shortSha(probe.branchTip)}.`, {
+            taskId: params.taskId,
+            lane,
+            state: "dead",
+          });
+        const add = parseLaneAdd(resumed.text);
+        if (!add || add.code !== "0" || !add.tip) {
+          const detail = (add?.output || resumed.text).slice(-300) || "no WT line";
+          await recordLane({
+            state: "dead",
+            tip: probe.branchTip,
+            baseBranch: task?.baseBranch ?? params.base ?? probe.defaultBase,
+            event: { kind: "lane-dead", commit: task?.commit ?? null, note: `resume failed at ${lane}: ${detail}` },
+          });
           return textResult(
-            `Lane not created: ${toolText(outcome) || "bash is unavailable in this session"}. Nothing recorded.`,
-            { taskId: params.taskId },
+            `Refused: the lane at ${lane} could not be resumed on branch ${branch} (${detail}). The branch is untouched at ${shortSha(probe.branchTip)}. Next: inspect the branch, then call ensureWorktree("${params.taskId}") again.`,
+            { taskId: params.taskId, lane, state: "dead", branch },
           );
-        text = toolText(outcome);
-      } catch (error: any) {
-        return textResult(`Lane not created: ${error?.message ?? "bash failed"}. Nothing recorded.`, {
-          taskId: params.taskId,
+        }
+        if (add.tip !== probe.branchTip) {
+          const detail = `resumed HEAD ${shortSha(add.tip)} does not match branch tip ${shortSha(probe.branchTip)}`;
+          await recordLane({
+            state: "dead",
+            tip: probe.branchTip,
+            baseBranch: task?.baseBranch ?? params.base ?? probe.defaultBase,
+            event: { kind: "lane-dead", commit: task?.commit ?? null, note: `${lane}: ${detail}` },
+          });
+          return textResult(
+            `Refused: ${detail} at ${lane}. The worktree was not accepted as the lane; the branch is unchanged. Next: inspect ${branch}, then call ensureWorktree("${params.taskId}") again.`,
+            { taskId: params.taskId, lane, state: "dead", branch },
+          );
+        }
+        const result = await recordLane({
+          state: "live",
+          tip: add.tip,
+          baseBranch: task?.baseBranch ?? params.base ?? probe.defaultBase,
+          event: { kind: "lane-resumed", commit: task?.commit ?? null, note: `lane=${lane} tip=${add.tip}` },
         });
-      }
-      const line = text
-        .split("\n")
-        .map((l) => l.trim())
-        .find((l) => l.startsWith("WT:"));
-      const m = line ? /^WT:(exists|\d+):(.*)$/.exec(line) : null;
-      if (!m)
-        return textResult(`Lane not created: no WT line. Last output:\n${text.slice(-300) || "(no output)"}`, {
-          taskId: params.taskId,
-        });
-      if (m[1] !== "exists" && m[1] !== "0")
         return textResult(
-          `Lane not created at ${lane} from ${m[2] || "no base"}: exit ${m[1]}.\n${text.split("\n").slice(-3).join("\n").trim()}`,
+          `Lane resumed for "${params.taskId}" at ${lane} on branch ${branch} (tip ${shortSha(add.tip)}, event-${result.eventCount}). The branch's commits are intact; work there and runCheck defaults to it.`,
+          { taskId: params.taskId, lane, state: "live", tip: add.tip },
+        );
+      }
+      const explicitBase = params.base ?? task?.baseBranch;
+      const created = await runLaneScript(ctx, laneCreateScript(dir, wt, br, explicitBase));
+      if (!created.ok)
+        return textResult(`Lane not created: ${created.text}. Nothing recorded.`, { taskId: params.taskId });
+      const add = parseLaneAdd(created.text);
+      if (!add)
+        return textResult(
+          `Lane not created: no WT line. Last output:\n${created.text.slice(-300) || "(no output)"}`,
           { taskId: params.taskId },
         );
-      const result = await updateTask(
-        ctx.cwd,
-        params.taskId,
-        (t) => { t.worktreePath = lane; },
-        { event: { kind: task?.status ?? "running", commit: task?.commit ?? null, note: `lane=${lane} from ${m[2]}` } },
-      );
+      if (add.code === "no-base")
+        return textResult(
+          `Lane not created: no base branch resolves in ${ctx.cwd}. Pass base explicitly, then call ensureWorktree("${params.taskId}") again. Nothing recorded.`,
+          { taskId: params.taskId },
+        );
+      if (add.code !== "0")
+        return textResult(
+          `Lane not created at ${lane} from ${add.ref || "no base"}: exit ${add.code}.\n${add.output}`,
+          { taskId: params.taskId, lane },
+        );
+      const result = await recordLane({
+        state: "live",
+        tip: add.tip,
+        baseBranch: add.ref,
+        baseCommit: add.baseCommit,
+        event: { kind: task?.status ?? "running", commit: task?.commit ?? null, note: `lane=${lane} from ${add.ref}` },
+      });
       const n = result.eventCount;
       return textResult(
-        m[1] === "exists"
-          ? `Task "${params.taskId}" already has a lane at ${lane} (from ${m[2]}, event-${n}).`
-          : `Lane created for "${params.taskId}" at ${lane} from ${m[2]} on branch ${branch} (event-${n}). Work there; runCheck defaults to it.`,
-        { taskId: params.taskId, worktree: lane },
+        `Lane created for "${params.taskId}" at ${lane} from ${add.ref} on branch ${branch} (tip ${shortSha(add.tip)}, event-${n}). Work there; runCheck defaults to it.`,
+        { taskId: params.taskId, lane, state: "live", tip: add.tip, base: add.ref },
       );
     },
   }));
@@ -1206,7 +1460,8 @@ export default function factory(pi: ExtensionAPI): void {
           `No check configured for ${ctx.cwd}. The verifier gate therefore rests on the recorded role session alone. Add {"check": {"command": "npm test"}} to ${configPath(ctx.cwd)} to require a passing check at the approved commit.`,
           { taskId: params.taskId, configured: false },
         );
-      const cwd = params.cwd ?? task.worktreePath ?? ctx.cwd;
+      const lane = task.lane;
+      const cwd = params.cwd ?? lane?.path ?? ctx.cwd;
       if (/[\n\r]/.test(cwd)) return textResult(`Refused: invalid cwd "${cwd}".`, { taskId: params.taskId });
       let isDir = false;
       try {
@@ -1214,13 +1469,28 @@ export default function factory(pi: ExtensionAPI): void {
       } catch {
         // a cwd that does not exist cannot be measured
       }
-      if (!isDir && task.worktreePath && cwd === task.worktreePath)
+      if (!isDir && lane && cwd === lane.path)
         return textResult(
           `Refused: the recorded lane for "${params.taskId}" is gone at ${cwd}. Re-create it with ensureWorktree("${params.taskId}"), then run the check again.`,
           { taskId: params.taskId },
         );
       if (!isDir)
         return textResult(`Refused: cwd "${cwd}" is not an existing directory.`, { taskId: params.taskId });
+      if (lane && cwd === lane.path) {
+        // A recorded lane that is not the task's worktree would measure someone else's tree, so
+        // the check refuses instead of recording a green result for the wrong checkout.
+        if (lane.state !== "live")
+          return textResult(
+            `Refused: the recorded lane for "${params.taskId}" at ${cwd} is recorded ${lane.state}. Run ensureWorktree("${params.taskId}") to reopen or diagnose it, then run the check again.`,
+            { taskId: params.taskId, lane },
+          );
+        const probe = await probeLane(ctx, lane.path, lane.branch);
+        if (probe.kind !== "live" || probe.branch !== lane.branch)
+          return textResult(
+            `Refused: the recorded lane for "${params.taskId}" at ${cwd} is not the task's worktree (${describeLaneProbe(probe, lane.branch)}). Run ensureWorktree("${params.taskId}") to diagnose or reopen it, then run the check again.`,
+            { taskId: params.taskId, lane },
+          );
+      }
       // One bash call, so the recorded commit cannot drift from the work the check measured.
       const script = [
         `cd '${safeQuote(cwd)}' || { echo 'CHECK:no-cwd:-1:dirty'; exit 0; }`,
@@ -1334,7 +1604,9 @@ export default function factory(pi: ExtensionAPI): void {
         params.taskId,
         (t) => {
           t.approvals = t.approvals.filter((a) => a.role !== params.role);
-          t.approvals.push({ role: params.role, commit: params.commit, ok: params.ok });
+          // The session id is the receipt: the merge gate re-reads that session's terminal result
+          // instead of trusting this self-reported approval.
+          t.approvals.push({ role: params.role, commit: params.commit, ok: params.ok, sessionTaskId: newest.taskId });
         },
         {
           // Same commit: the approval and the role session's terminal receipt land together.
@@ -1368,21 +1640,31 @@ export default function factory(pi: ExtensionAPI): void {
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const task = await readTask(ctx.cwd, params.taskId);
+      if (task?.baseBranch && params.base && params.base !== task.baseBranch)
+        return textResult(
+          `Refused: task "${params.taskId}" is based on "${task.baseBranch}"; mergeTask was asked for "${params.base}". The recorded base cannot change. Next: call mergeTask("${params.taskId}") with no base.`,
+          { taskId: params.taskId, ok: false, base: task.baseBranch },
+        );
       const gate = canMerge(params.taskId, task, ctx.cwd);
       if (!gate.ok || !task) return textResult(gate.reason, { taskId: params.taskId, ok: false });
-      const reached = await commitOnBase(ctx, task.commit, params.base);
+      const base = params.base ?? task.baseBranch ?? undefined;
+      const reached = await commitOnBase(ctx, task.commit, base);
       if (!reached.on)
         return textResult(
-          `Refused: ${task.commit} is not on ${reached.base || "any base branch"}. Merge it there first, then call mergeTask again. A gate that flips the status without the commit reaching the base branch reports a merge that never happened.`,
+          `Refused: ${task.commit} is not on ${reached.base || base || "any base branch"}. Merge it there first, then call mergeTask again. A gate that flips the status without the commit reaching the base branch reports a merge that never happened.`,
           { taskId: params.taskId, ok: false, base: reached.base },
         );
+      const mergedBase = reached.base || task.baseBranch || base || "unknown";
       await updateTask(
         ctx.cwd,
         params.taskId,
-        (t) => { t.status = "merged"; },
-        { event: { kind: "merged", commit: task.commit }, settle: "merged" },
+        (t) => {
+          t.status = "merged";
+          t.baseBranch = t.baseBranch ?? (reached.base || null);
+        },
+        { event: { kind: "merged", commit: task.commit, note: `base=${mergedBase}` }, settle: "merged" },
       );
-      return textResult(gate.reason, { taskId: params.taskId, ok: true });
+      return textResult(gate.reason, { taskId: params.taskId, ok: true, base: mergedBase });
     },
   }));
 
@@ -1398,40 +1680,80 @@ export default function factory(pi: ExtensionAPI): void {
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const task = await readTask(ctx.cwd, params.taskId);
       const notes: string[] = [];
-      const target = params.worktree ?? task?.worktreePath ?? null;
+      const lane = task?.lane ?? null;
+      const target = params.worktree ?? lane?.path ?? null;
+      let tip = lane && target === lane.path ? lane.tip : null;
+      let wasPresent = false;
+      let removal = "";
+      let removed = false;
       if (target) {
         if (!isWorktreePathSafe(target))
           return textResult(`Refused: invalid worktree path "${target}".`, { taskId: params.taskId });
-        if (ctx.tools.map((t: any) => t.name).includes("bash")) {
+        wasPresent = fs.existsSync(target);
+        if (hasBashTool(ctx)) {
+          // The tip is captured before removal: losing it would lose the only pointer to the work.
+          // A missing directory falls back to the branch tip, which may be ahead of the ledger.
+          if (lane && lane.path === target)
+            tip = (wasPresent ? await readLaneTip(ctx, target) : await readBranchTip(ctx, lane.branch)) ?? tip;
           const dir = safeQuote(ctx.cwd);
           const wt = safeQuote(target);
           const outcome = await ctx.executeTool("bash", {
-            command: `git -C '${dir}' worktree remove --force '${wt}' || git -C '${dir}' worktree prune`,
+            // Prune after remove so a stale registration for an already-gone path is cleaned too.
+            command: `git -C '${dir}' worktree remove --force '${wt}' 2>&1; git -C '${dir}' worktree prune 2>&1`,
           });
-          notes.push(toolText(outcome) || "worktree removal attempted");
+          removal = toolText(outcome).trim();
+          notes.push(removal || "worktree removal attempted");
         } else {
           notes.push(`Remove worktree manually: git worktree remove --force '${safeQuote(target)}'`);
         }
+        removed = !fs.existsSync(target);
       } else if (task) {
         notes.push(`No lane recorded for "${params.taskId}"; nothing to remove.`);
       }
-      if (task && task.status !== "merged") {
-        notes.push(`Task "${params.taskId}" resources released; it is still ${task.status}. Abandonment is explicit: setStatus(taskId, "abandoned").`);
-      } else if (task) {
-        notes.push(`Task "${params.taskId}" merged. Resources released.`);
-      } else {
-        notes.push(`Unknown task "${params.taskId}".`);
-      }
-      // The ledger records the release; the recorded lane stays, so a later runCheck still says
-      // the lane is gone rather than silently measuring the scope dir.
-      if (task && target)
+      if (task && target && !removed)
+        notes.push(
+          `Cleanup incomplete for "${params.taskId}": the lane at ${target} is still present after git worktree remove --force.${removal ? ` Output: ${removal.split("\n").slice(-2).join("\n")}` : ""}`,
+        );
+      const released = !target || removed;
+      if (task && task.status !== "merged")
+        notes.push(
+          released
+            ? `Task "${params.taskId}" resources released; it is still ${task.status}. Abandonment is explicit: setStatus(taskId, "abandoned").`
+            : `Task "${params.taskId}" resources were not released; it is still ${task.status}. Abandonment is explicit: setStatus(taskId, "abandoned").`,
+        );
+      else if (task)
+        notes.push(
+          released
+            ? `Task "${params.taskId}" merged. Resources released.`
+            : `Task "${params.taskId}" merged. Resources were not released.`,
+        );
+      else notes.push(`Unknown task "${params.taskId}".`);
+      // The ledger keeps the lane record with the truth: removed only once the path is gone, dead
+      // (incomplete) when it survived removal. The recorded lane still points at the path, so a
+      // later runCheck refuses instead of silently measuring the scope dir.
+      if (task && target) {
+        const event = released
+          ? {
+              kind: "cleanup",
+              commit: task.commit,
+              note: `lane=${target} tip=${tip ?? "unknown"}${wasPresent ? "" : " already-gone"}`,
+            }
+          : {
+              kind: "cleanup",
+              commit: task.commit,
+              note: `incomplete lane=${target} tip=${tip ?? "unknown"}: ${removal.split("\n").slice(-2).join(" ").slice(0, 200)}`,
+            };
         await updateTask(
           ctx.cwd,
           params.taskId,
-          () => {},
-          { event: { kind: "cleanup", commit: task.commit, note: `lane=${target} released` } },
+          (t) => {
+            if (!t.lane || t.lane.path !== target) return;
+            t.lane = { ...t.lane, state: released ? "removed" : "dead", tip, at: new Date().toISOString() };
+          },
+          { event },
         );
-      return textResult(notes.join(" "), { taskId: params.taskId });
+      }
+      return textResult(notes.join(" "), { taskId: params.taskId, lane: target, removed });
     },
   }));
 
@@ -1576,22 +1898,29 @@ export default function factory(pi: ExtensionAPI): void {
           const t = tasks[id];
           // Lane activity is listed, so a leaked worktree cannot hide behind a task line.
           let lane = "";
-          if (t.worktreePath) {
-            let present = false;
-            try {
-              present = fs.statSync(t.worktreePath).isDirectory();
-            } catch {
-              present = false;
+          if (t.lane) {
+            // The record's state is listed, and a live record whose directory vanished is called
+            // missing: a leaked or externally removed worktree cannot hide behind a task line.
+            if (t.lane.state === "removed") lane = `, lane removed at ${t.lane.path}`;
+            else if (t.lane.state === "dead") lane = `, lane dead at ${t.lane.path}`;
+            else {
+              let present = false;
+              try {
+                present = fs.statSync(t.lane.path).isDirectory();
+              } catch {
+                present = false;
+              }
+              lane = present ? `, lane present at ${t.lane.path}` : `, lane missing at ${t.lane.path}`;
             }
-            lane = present ? `, lane present at ${t.worktreePath}` : `, lane missing at ${t.worktreePath}`;
           }
+          const base = t.baseBranch ? `, base ${t.baseBranch}` : "";
           emit(
             ctx,
             `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, dispatched: ${taskRoles(t).length ? taskRoles(t).join(", ") : "none"}, ${
               t.status === "merged" || t.status === "abandoned"
                 ? "closed"
                 : `missing: ${missingApprovals(t, ctx.cwd).join(", ") || "none"}`
-            }${lane}`,
+            }${lane}${base}`,
           );
         }
         return;

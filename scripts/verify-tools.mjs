@@ -1132,7 +1132,7 @@ test("the task listing names the missing check", async () => {
   const before = JSON.stringify(await readLedgerFile(dir));
   await run("factory", "tasks");
   record(
-    notices.includes("ls0: merged, small, abcdef1, dispatched: builder, verifier, reviewer, closed"),
+    notices.includes("ls0: merged, small, abcdef1, dispatched: builder, verifier, reviewer, closed, base master"),
     "a merged task advertises nothing missing",
     JSON.stringify(notices),
   );
@@ -1543,7 +1543,7 @@ test("factory tasks lists what each task still needs", async () => {
 
   record(
     notices.includes(
-      `empty1: running, no verdict, no commit, dispatched: none, missing: reviewer, verifier, lane present at ${emptyLane}`,
+      `empty1: running, no verdict, no commit, dispatched: none, missing: reviewer, verifier, lane present at ${emptyLane}, base master`,
     ),
     "a new task lists both missing approvals",
     JSON.stringify(notices),
@@ -1705,21 +1705,29 @@ test("ensureWorktree opens a lane and records it", async () => {
 
   const out = await call("ensureWorktree", { taskId: "wt1" });
   record(
-    out === `Lane created for "wt1" at ${lane} from master on branch factory/wt1 (event-1). Work there; runCheck defaults to it.`,
+    out === `Lane created for "wt1" at ${lane} from master on branch factory/wt1 (tip 1111111, event-1). Work there; runCheck defaults to it.`,
     "ensureWorktree opens the lane from the base branch",
     out,
   );
+  const recorded = await readTaskFile(dir, "wt1");
   record(
-    (await readTaskFile(dir, "wt1")).worktreePath === lane,
-    "the lane path is recorded on the task",
-    String((await readTaskFile(dir, "wt1")).worktreePath),
+    recorded.lane?.path === lane && recorded.lane?.branch === "factory/wt1" && recorded.lane?.state === "live",
+    "the lane record carries the path, branch, and live state",
+    JSON.stringify(recorded.lane),
   );
+  record(
+    recorded.baseBranch === "master" && recorded.lane?.baseBranch === "master" && recorded.lane?.baseCommit === "2222222222222222222222222222222222222222",
+    "the base branch and base commit are recorded with the lane",
+    JSON.stringify({ baseBranch: recorded.baseBranch, lane: recorded.lane }),
+  );
+  record(recorded.lane?.tip === "1111111111111111111111111111111111111111", "the lane tip is recorded", String(recorded.lane?.tip));
+  record(!("worktreePath" in recorded), "the bare worktree path is gone from the record", JSON.stringify(Object.keys(recorded)));
   record(lanes.has(lane), "the lane is registered with git", [...lanes].join(",") || "(no lanes)");
 
   const before = lanes.size;
   const again = await call("ensureWorktree", { taskId: "wt1" });
   record(
-    again === `Task "wt1" already has a lane at ${lane} (from master, event-2).`,
+    again === `Task "wt1" already has a live lane at ${lane} on branch factory/wt1 (tip 1111111, base master, event-1).`,
     "opening the same lane twice is idempotent",
     again,
   );
@@ -1838,7 +1846,7 @@ test("factory tasks shows lane presence", async () => {
 
   await run("factory", "tasks");
   record(
-    notices.some((n) => n.includes(`t1: running, small, no commit, dispatched: none, missing: reviewer, verifier, lane present at ${lane}`)),
+    notices.some((n) => n.includes(`t1: running, small, no commit, dispatched: none, missing: reviewer, verifier, lane present at ${lane}, base master`)),
     "a live lane is listed as present",
     JSON.stringify(notices),
   );
@@ -1863,6 +1871,255 @@ test("ensureWorktree refuses a hostile base", async () => {
     !fs.existsSync(path.join(dir, ".pi", "factory", "tasks")),
     "a refused lane writes no JSON task tree",
     "tasks dir exists",
+  );
+});
+
+test("the lane records its base and mergeTask verifies that base", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  runGit(dir, ["branch", "rebase/base", "main"]);
+  const baseTip = runGit(dir, ["rev-parse", "main"]).trim();
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "basegit");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+
+  const created = await call("ensureWorktree", { taskId: "basegit", base: "rebase/base" });
+  record(
+    created.includes('Lane created for "basegit"') && created.includes("from rebase/base on branch factory/basegit"),
+    "the lane opens from the explicit base",
+    created,
+  );
+  const recorded = await readTaskFile(dir, "basegit");
+  record(
+    recorded.baseBranch === "rebase/base" &&
+      recorded.lane?.baseBranch === "rebase/base" &&
+      recorded.lane?.baseCommit === baseTip,
+    "the task carries the base branch and the base commit",
+    JSON.stringify({ base: recorded.baseBranch, lane: recorded.lane }),
+  );
+
+  const conflict = await call("ensureWorktree", { taskId: "basegit", base: "main" });
+  record(
+    conflict.startsWith("Refused:") && conflict.includes('is based on "rebase/base"') && conflict.includes('asked for "main"'),
+    "a different explicit base is refused",
+    conflict,
+  );
+  record(
+    (await readTaskFile(dir, "basegit")).baseBranch === "rebase/base",
+    "a refused base change leaves the recorded base",
+    (await readTaskFile(dir, "basegit")).baseBranch,
+  );
+
+  // Build the gate the honest way: a commit in the lane, a clean check at it, and receipts.
+  fs.writeFileSync(path.join(lane, "feature.txt"), "feature\n");
+  runGit(lane, ["add", "-A"]);
+  runGit(lane, ["commit", "-q", "-m", "feat: lane work"]);
+  const laneTip = runGit(lane, ["rev-parse", "HEAD"]).trim();
+  await call("planVerdict", { taskId: "basegit", size: "small", why: "base probe" });
+  for (const role of ["builder", "verifier", "reviewer"])
+    await call("launchAgent", { taskId: "basegit", role, task: "do" });
+  await call("setStatus", { taskId: "basegit", status: "reviewing", commit: laneTip });
+  const check = await call("runCheck", { taskId: "basegit" });
+  record(check.includes("passed") && check.includes(`in ${lane} on`), "runCheck measures the lane branch tip", check);
+  record(check.includes("tree clean"), "the lane is clean at the checked commit", check);
+  await call("recordApproval", { taskId: "basegit", role: "reviewer", commit: laneTip, ok: true });
+  await call("recordApproval", { taskId: "basegit", role: "verifier", commit: laneTip, ok: true });
+
+  const gate = await call("canMerge", { taskId: "basegit" });
+  record(gate === `Task "basegit" meets the merge gate at ${laneTip} on base rebase/base.`, "canMerge reports the recorded base", gate);
+
+  const refused = await call("mergeTask", { taskId: "basegit" });
+  record(
+    refused.startsWith(`Refused: ${laneTip} is not on rebase/base.`) && !refused.includes(" is not on main."),
+    "mergeTask checks the recorded base, not the default branch",
+    refused,
+  );
+
+  runGit(dir, ["branch", "-f", "rebase/base", laneTip]);
+  const merged = await call("mergeTask", { taskId: "basegit" });
+  record(
+    merged === `Task "basegit" meets the merge gate at ${laneTip} on base rebase/base.`,
+    "the merge passes once the commit reaches the recorded base",
+    merged,
+  );
+  const ledger = await readLedgerFile(dir);
+  const mergeEvent = ledger.events.filter((event) => event.taskId === "basegit").find((event) => event.kind === "merged");
+  record(
+    mergeEvent?.commit === laneTip && mergeEvent?.note === "base=rebase/base",
+    "the merge event records the commit and the base it verified",
+    JSON.stringify(mergeEvent),
+  );
+  const reopened = await durableOf(await freshModule()).readTask(dir, "basegit");
+  record(
+    reopened?.baseBranch === "rebase/base" && reopened?.status === "merged",
+    "the base and the status survive a fresh module load",
+    JSON.stringify({ base: reopened?.baseBranch, status: reopened?.status }),
+  );
+});
+
+test("a dead lane resumes at its branch tip and keeps the commits", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+  await call("ensureWorktree", { taskId: "res1" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "res1");
+  fs.writeFileSync(path.join(lane, "kept.txt"), "kept\n");
+  runGit(lane, ["add", "-A"]);
+  runGit(lane, ["commit", "-q", "-m", "feat: kept work"]);
+  const tip = runGit(lane, ["rev-parse", "HEAD"]).trim();
+
+  // The directory dies behind the factory's back; the branch and its commit remain.
+  fs.rmSync(lane, { recursive: true, force: true });
+  runGit(dir, ["worktree", "prune"]);
+
+  const resumed = await call("ensureWorktree", { taskId: "res1" });
+  record(
+    resumed.includes('Lane resumed for "res1"') && resumed.includes(`(tip ${tip.slice(0, 7)},`),
+    "ensureWorktree resumes the missing lane at the branch tip",
+    resumed,
+  );
+  record(fs.existsSync(path.join(lane, "kept.txt")), "the committed file is back in the resumed lane", "kept.txt missing");
+  record(runGit(lane, ["rev-parse", "HEAD"]).trim() === tip, "the resumed worktree is at the saved branch tip", runGit(lane, ["rev-parse", "HEAD"]).trim());
+  record(
+    runGit(dir, ["rev-parse", "refs/heads/factory/res1"]).trim() === tip,
+    "the branch still points at the same commit",
+    runGit(dir, ["rev-parse", "refs/heads/factory/res1"]).trim(),
+  );
+  const recorded = await readTaskFile(dir, "res1");
+  record(
+    recorded.lane?.state === "live" && recorded.lane?.tip === tip,
+    "the lane is recorded live at the recovered tip",
+    JSON.stringify(recorded.lane),
+  );
+  const events = (await readLedgerFile(dir)).events.filter((event) => event.taskId === "res1");
+  const dead = events.find((event) => event.kind === "lane-dead");
+  const back = events.find((event) => event.kind === "lane-resumed");
+  record(
+    dead?.note?.includes(tip.slice(0, 7)) && back?.note?.includes(tip),
+    "the ledger records dead with the last tip and resumed with the recovered tip",
+    JSON.stringify({ dead, back }),
+  );
+});
+
+test("a stale directory or a wrong branch is diagnosed dead and refused", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+
+  const stale = path.join(dir, ".pi", "factory", "worktrees", "stale1");
+  fs.mkdirSync(stale, { recursive: true });
+  fs.writeFileSync(path.join(stale, "keep-me.txt"), "mine\n");
+  const refused = await call("ensureWorktree", { taskId: "stale1" });
+  record(
+    refused.startsWith("Refused:") && refused.includes("expected factory/stale1"),
+    "a stale directory is diagnosed, not adopted",
+    refused,
+  );
+  record(fs.existsSync(path.join(stale, "keep-me.txt")), "the stale directory is never deleted", "stale file missing");
+  const staleRecord = await readTaskFile(dir, "stale1");
+  record(
+    staleRecord.lane?.state === "dead" && staleRecord.lane?.path === stale,
+    "the stale lane is recorded dead with its path",
+    JSON.stringify(staleRecord.lane),
+  );
+  const staleEvent = (await readLedgerFile(dir)).events.find((event) => event.taskId === "stale1" && event.kind === "lane-dead");
+  record(
+    staleEvent?.note?.includes("expected factory/stale1") && staleEvent?.note?.includes("on branch main"),
+    "the dead event carries the observed detail",
+    JSON.stringify(staleEvent),
+  );
+
+  await call("ensureWorktree", { taskId: "wrong1" });
+  const wrongLane = path.join(dir, ".pi", "factory", "worktrees", "wrong1");
+  runGit(wrongLane, ["checkout", "-q", "-b", "side-track"]);
+  const wrong = await call("ensureWorktree", { taskId: "wrong1" });
+  record(
+    wrong.startsWith("Refused:") && wrong.includes("on branch side-track") && wrong.includes("expected factory/wrong1"),
+    "a worktree on another branch is refused with the observed branch",
+    wrong,
+  );
+  record(
+    (await readTaskFile(dir, "wrong1")).lane?.state === "dead",
+    "the wrong-branch worktree is recorded dead",
+    JSON.stringify((await readTaskFile(dir, "wrong1")).lane),
+  );
+});
+
+test("cleanup records a removed lane and an incomplete removal truthfully", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+
+  // Dead lane: the directory is gone but the branch keeps a commit; cleanup does not fail.
+  await call("ensureWorktree", { taskId: "clgit1" });
+  const deadLane = path.join(dir, ".pi", "factory", "worktrees", "clgit1");
+  fs.writeFileSync(path.join(deadLane, "kept.txt"), "kept\n");
+  runGit(deadLane, ["add", "-A"]);
+  runGit(deadLane, ["commit", "-q", "-m", "feat: kept"]);
+  const deadTip = runGit(deadLane, ["rev-parse", "HEAD"]).trim();
+  fs.rmSync(deadLane, { recursive: true, force: true });
+  runGit(dir, ["worktree", "prune"]);
+  const cleaned = await call("cleanupTask", { taskId: "clgit1" });
+  record(
+    cleaned.includes("resources released; it is still running."),
+    "cleanup of an already-missing lane does not fail",
+    cleaned,
+  );
+  const deadRecord = await readTaskFile(dir, "clgit1");
+  record(
+    deadRecord.lane?.state === "removed" && deadRecord.lane?.tip === deadTip,
+    "an already-missing lane is recorded removed with its last tip",
+    JSON.stringify(deadRecord.lane),
+  );
+  const deadCleanup = (await readLedgerFile(dir)).events.find(
+    (event) => event.taskId === "clgit1" && event.kind === "cleanup",
+  );
+  record(
+    deadCleanup?.note?.includes(deadTip) && deadCleanup?.note?.includes("already-gone"),
+    "the cleanup event records the path, tip, and that it was already gone",
+    JSON.stringify(deadCleanup),
+  );
+
+  // Incomplete: a locked worktree survives `worktree remove --force`, and cleanup says so.
+  await call("ensureWorktree", { taskId: "clgit2" });
+  const lockedLane = path.join(dir, ".pi", "factory", "worktrees", "clgit2");
+  runGit(dir, ["worktree", "lock", "--reason", "test lock", lockedLane]);
+  const incomplete = await call("cleanupTask", { taskId: "clgit2" });
+  record(
+    incomplete.includes("Cleanup incomplete") && incomplete.includes("resources were not released"),
+    "an incomplete removal is reported, not claimed",
+    incomplete,
+  );
+  record(fs.existsSync(lockedLane), "the locked lane is still present", "locked lane missing");
+  const stuck = await readTaskFile(dir, "clgit2");
+  record(stuck.lane?.state === "dead", "the surviving lane is recorded dead", JSON.stringify(stuck.lane));
+  const stuckEvent = (await readLedgerFile(dir)).events.find(
+    (event) => event.taskId === "clgit2" && event.kind === "cleanup",
+  );
+  record(stuckEvent?.note?.startsWith("incomplete "), "the cleanup event says the removal was incomplete", JSON.stringify(stuckEvent));
+});
+
+test("runCheck refuses a lane that is not the task's worktree", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+  await call("ensureWorktree", { taskId: "rcgit1" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "rcgit1");
+  runGit(lane, ["checkout", "-q", "-b", "side-track"]);
+  const out = await call("runCheck", { taskId: "rcgit1" });
+  record(
+    out.startsWith("Refused: the recorded lane") && out.includes("side-track") && out.includes('ensureWorktree("rcgit1")'),
+    "runCheck refuses a lane on another branch instead of measuring it",
+    out,
+  );
+  record(
+    (await readTaskFile(dir, "rcgit1")).check === null,
+    "no check is recorded from an invalid lane",
+    JSON.stringify((await readTaskFile(dir, "rcgit1")).check),
   );
 });
 
@@ -2047,6 +2304,31 @@ function runGit(dir, args, env = {}) {
   const res = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", env: { ...cleanEnv(), ...env } });
   if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
   return res.stdout;
+}
+
+// Lane diagnosis is real git state: worktrees, common dirs, branch tips, and locks. The stub
+// cannot express those, so the lane cases below run the extension's scripts against this repository.
+function gitLaneRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-lane-"));
+  dirs.push(dir);
+  runGit(dir, ["init", "-q", "-b", "main"]);
+  runGit(dir, ["config", "user.name", "Test Dev"]);
+  runGit(dir, ["config", "user.email", "dev@example.com"]);
+  fs.writeFileSync(path.join(dir, "README.md"), "# repo\n");
+  runGit(dir, ["add", "-A"]);
+  runGit(dir, ["commit", "-q", "-m", "init"]);
+  return dir;
+}
+
+// The harness's bash tool, backed by the real shell: stdout and stderr together, as the tool's
+// text result. `onCommand` observes every command the extension issued.
+function realBash(dir, onCommand) {
+  return (command) => {
+    const res = spawnSync("bash", ["-c", command], { encoding: "utf8", cwd: dir, env: cleanEnv() });
+    const output = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+    if (onCommand) onCommand(command, output);
+    return output;
+  };
 }
 
 function runGuard(args, cwd, env = {}) {
@@ -2987,28 +3269,46 @@ test("check-commits.sh defaults the repo argument to the cwd", async () => {
   record(res.stdout.includes("range clean: no commits in range"), "the cwd-default run measures the repo", res.stdout);
 });
 
-// A fake git that owns a set of worktree lanes. Answers the WT marker the factory script
-// prints, registers lanes on add, and drops them on remove. CHECK scripts fall through to
-// the given check stub; anything else behaves like a normal repo.
-function laneStub(lanes = new Set(), { base = "master", check = null } = {}) {
+// A fake git that owns a set of worktree lanes. Answers the LANE diagnosis the factory asks
+// for, answers the WT markers on add, registers lanes on add, and drops them on remove.
+// `branches` carries a branch with a tip but no lane, for the resume path; real worktree state
+// (different branches, other repositories) is covered by the real-git cases, not this stub.
+function laneStub(
+  lanes = new Set(),
+  { base = "master", check = null, branches = new Map(), head = "1111111111111111111111111111111111111111", baseCommit = "2222222222222222222222222222222222222222" } = {},
+) {
   const runCheck = check || ((command) => defaultBashResult(command));
+  const branchOf = new Map();
   return (command) => {
     const text = String(command ?? "");
     if (text.includes("printf 'CHECK:")) return runCheck(command);
+    if (text.includes("printf 'LANE:")) {
+      const lane = text.match(/LANE='([^']+)'/)?.[1] ?? "";
+      const branch = text.match(/BR='([^']+)'/)?.[1] ?? "";
+      const explicit = text.match(/BASE='([^']*)'/);
+      const resolved = explicit ? explicit[1] : base;
+      const defaultLine = `DEFAULTBASE:${resolved}\n`;
+      if (lanes.has(lane))
+        return `${defaultLine}LANE:live\nBRANCH:${branchOf.get(lane) ?? branch}\nHEAD:${head}`;
+      if (branches.has(branch)) return `${defaultLine}LANE:missing\nTIP:${branches.get(branch)}\nSLOT:`;
+      return `${defaultLine}LANE:missing\nTIP:\nSLOT:`;
+    }
     if (!text.includes("worktree")) return defaultBashResult(command);
     // Match add before remove: both commands contain "worktree".
-    const add = text.match(/worktree add '([^']+)' -B '([^']+)'/);
+    const add = text.match(/worktree add '([^']+)' (-B )?'([^']+)'/);
     if (add) {
       const explicit = text.match(/BASE='([^']*)'/);
       const resolved = explicit ? explicit[1] : base;
       if (!resolved) return "WT:no-base";
       if (lanes.has(add[1])) return `WT:exists:${resolved}`;
       lanes.add(add[1]);
-      return `WT:0:${resolved}\nPreparing worktree (new branch '${add[2]}')`;
+      branchOf.set(add[1], add[3]);
+      return `WT:0:${resolved}\nWTBASE:${baseCommit}\nWTTIP:${head}\nPreparing worktree (new branch '${add[3]}')`;
     }
     const remove = text.match(/worktree remove --force '([^']+)'/);
     if (remove) {
       lanes.delete(remove[1]);
+      branchOf.delete(remove[1]);
       return `Removing ${remove[1]}`;
     }
     return defaultBashResult(command);
