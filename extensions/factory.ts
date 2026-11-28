@@ -628,7 +628,7 @@ async function probeLane(ctx: any, lane: string, branch: string, explicitBase?: 
 }
 
 /** The add script's markers: exit code and ref, plus the base commit and the lane tip it saw. */
-type LaneAdd = { code: string; ref: string; baseCommit: string | null; tip: string | null; output: string };
+type LaneAdd = { code: string; ref: string; baseCommit: string | null; tip: string | null; pruned: boolean; output: string };
 
 function parseLaneAdd(text: string): LaneAdd | null {
   const lines = text.split("\n");
@@ -643,10 +643,24 @@ function parseLaneAdd(text: string): LaneAdd | null {
   };
   const output = lines
     .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith("WT:") && !line.startsWith("WTBASE:") && !line.startsWith("WTTIP:"))
+    .filter(
+      (line) =>
+        line &&
+        !line.startsWith("WT:") &&
+        !line.startsWith("WTBASE:") &&
+        !line.startsWith("WTTIP:") &&
+        !line.startsWith("WTPRUNED:"),
+    )
     .slice(-3)
     .join("\n");
-  return { code: parsed[1], ref: parsed[2], baseCommit: field("WTBASE"), tip: field("WTTIP"), output };
+  return {
+    code: parsed[1],
+    ref: parsed[2],
+    baseCommit: field("WTBASE"),
+    tip: field("WTTIP"),
+    pruned: field("WTPRUNED") === "1",
+    output,
+  };
 }
 
 function laneCreateScript(dir: string, lane: string, branch: string, explicitBase?: string): string {
@@ -663,9 +677,17 @@ function laneCreateScript(dir: string, lane: string, branch: string, explicitBas
 
 function laneResumeScript(dir: string, lane: string, branch: string): string {
   return [
-    `OUT=$(git -C '${dir}' worktree add '${lane}' '${branch}' 2>&1); CODE=$?`,
+    `BR='${branch}'`,
+    `DIR='${dir}'`,
+    // A registration for this lane path whose directory is gone blocks `worktree add`
+    // ("missing but already registered worktree"). Prune that stale administrative record,
+    // never a directory, and let the plain add retry. A present directory is never pruned.
+    `REG=$(git -C "$DIR" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | grep -cxF '${lane}')`,
+    `PRUNED=0`,
+    `if [ "$REG" != "0" ] && [ ! -e '${lane}' ]; then git -C "$DIR" worktree prune 2>/dev/null; PRUNED=1; fi`,
+    `OUT=$(git -C "$DIR" worktree add '${lane}' "$BR" 2>&1); CODE=$?`,
     `TIP=$(git -C '${lane}' rev-parse HEAD 2>/dev/null)`,
-    `printf 'WT:%s:%s\\nWTTIP:%s\\n' "$CODE" "$branch" "$TIP"`,
+    `printf 'WT:%s:%s\\nWTTIP:%s\\nWTPRUNED:%s\\n' "$CODE" "$BR" "$TIP" "$PRUNED"`,
     `printf '%s\\n' "$OUT" | tail -3`,
   ].join("\n");
 }
@@ -765,19 +787,30 @@ function classifySession(session: SessionSnapshot): SessionVerdict {
   return { state: "live", label: status };
 }
 
+/**
+ * The stored verdict as a refusal detail. The role is printed too: a receipt that backs a
+ * different role must name that cause instead of echoing the approval's own commit and ok.
+ */
 function describeSessionResult(result: { role?: string; commit?: string | null; ok?: boolean | null } | null): string {
   if (!result) return "no stored verdict";
-  return `commit ${result.commit ?? "none"}, ok=${result.ok === null || result.ok === undefined ? "none" : result.ok}`;
+  return `role ${result.role ?? "unknown"}, commit ${result.commit ?? "none"}, ok=${result.ok === null || result.ok === undefined ? "none" : result.ok}`;
 }
 
 type ReceiptCheck = { ok: true } | { ok: false; detail: string };
 
 /**
- * An approval is evidence only through the role session it names: the session must exist, be
- * terminal, and have recorded exactly this role, commit, and ok. A bare approval from before
- * durable sessions has no sessionTaskId and therefore never passes.
+ * An approval is evidence only through the role session it names: the session must belong to the
+ * gated task and role, be terminal, and have recorded exactly this role, commit, and ok. A bare
+ * approval from before durable sessions has no sessionTaskId and therefore never passes, and a
+ * receipt borrowed from another task's session is refused by task, not by its own verdict.
  */
-async function approvalReceipt(scopeDir: string, role: ApprovalRole, approval: Approval): Promise<ReceiptCheck> {
+async function approvalReceipt(
+  scopeDir: string,
+  taskId: string,
+  role: ApprovalRole,
+  approval: Approval,
+  anchorTaskId: number | null,
+): Promise<ReceiptCheck> {
   if (typeof approval.sessionTaskId !== "number")
     return { ok: false, detail: `has a ${role} approval at ${approval.commit} with no role session receipt` };
   const session = await readSession(scopeDir, approval.sessionTaskId);
@@ -785,6 +818,30 @@ async function approvalReceipt(scopeDir: string, role: ApprovalRole, approval: A
     return {
       ok: false,
       detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is missing`,
+    };
+  // The session's own creation-time input is the link to the task: the approval's self-report is
+  // not evidence that the session belongs here.
+  const sessionTask = session.input?.taskId ?? null;
+  if (sessionTask !== taskId)
+    return {
+      ok: false,
+      detail:
+        sessionTask === null
+          ? `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} records no task input, so it cannot back an approval for "${taskId}"`
+          : `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} belongs to task "${sessionTask}", not "${taskId}"`,
+    };
+  const sessionRole = session.input?.role ?? null;
+  if (sessionRole !== role)
+    return {
+      ok: false,
+      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is a ${sessionRole ?? "different"}-role session, not ${role}`,
+    };
+  // The owner is the anchor the session was created under; when both sides record one, it must be
+  // this task's anchor too, so a session moved between anchors is not a receipt.
+  if (session.owner !== null && anchorTaskId !== null && session.owner !== anchorTaskId)
+    return {
+      ok: false,
+      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} was opened under anchor ${session.owner}, not this task's anchor ${anchorTaskId}`,
     };
   const verdict = classifySession(session);
   if (verdict.state !== "terminal")
@@ -832,7 +889,7 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
       };
     if (docs.commit !== task.commit)
       return { ok: false, reason: `Task "${taskId}" docs approval is stale at ${docs.commit} vs ${task.commit} ${disp}. Next: recordApproval("${taskId}","docs-updater",${task.commit},true).` };
-    const docsReceipt = await approvalReceipt(scopeDir, "docs-updater", docs);
+    const docsReceipt = await approvalReceipt(scopeDir, taskId, "docs-updater", docs, task.anchorTaskId);
     if (!docsReceipt.ok)
       return {
         ok: false,
@@ -843,7 +900,7 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
   if (!review) return { ok: false, reason: `Task "${taskId}" lacks reviewer approval ${disp}. Next: launchAgent("${taskId}","reviewer"), then recordApproval("${taskId}","reviewer",${task.commit},true).` };
   if (review.commit !== task.commit)
     return { ok: false, reason: `Task "${taskId}" reviewer approval is stale at ${review.commit} vs ${task.commit} ${disp}. Next: recordApproval("${taskId}","reviewer",${task.commit},true).` };
-  const reviewReceipt = await approvalReceipt(scopeDir, "reviewer", review);
+  const reviewReceipt = await approvalReceipt(scopeDir, taskId, "reviewer", review, task.anchorTaskId);
   if (!reviewReceipt.ok)
     return {
       ok: false,
@@ -853,7 +910,7 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
   if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval ${disp}. Next: launchAgent("${taskId}","verifier"), then runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
   if (verify.commit !== task.commit)
     return { ok: false, reason: `Task "${taskId}" verifier approval is stale at ${verify.commit} vs ${task.commit} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
-  const verifyReceipt = await approvalReceipt(scopeDir, "verifier", verify);
+  const verifyReceipt = await approvalReceipt(scopeDir, taskId, "verifier", verify, task.anchorTaskId);
   if (!verifyReceipt.ok)
     return {
       ok: false,
@@ -870,7 +927,7 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
   return { ok: true, reason: `Task "${taskId}" meets the merge gate at ${task.commit}${task.baseBranch ? ` on base ${task.baseBranch}` : ""}.` };
 }
 
-async function missingApprovals(task: Task, scopeDir: string): Promise<string[]> {
+async function missingApprovals(taskId: string, task: Task, scopeDir: string): Promise<string[]> {
   const roles: ApprovalRole[] = ["reviewer", "verifier"];
   if (task.size === "architecture") roles.push("docs-updater");
   const missing: string[] = [];
@@ -882,7 +939,7 @@ async function missingApprovals(task: Task, scopeDir: string): Promise<string[]>
       missing.push(role);
       continue;
     }
-    const receipt = await approvalReceipt(scopeDir, role, approval);
+    const receipt = await approvalReceipt(scopeDir, taskId, role, approval, task.anchorTaskId);
     if (!receipt.ok) missing.push(role);
   }
   if (checkRequirement(task, scopeDir, task.commit)) missing.push("check");
@@ -1392,19 +1449,29 @@ export default function factory(pi: ExtensionAPI): void {
             state: "dead",
           });
         const add = parseLaneAdd(resumed.text);
-        if (!add || add.code !== "0" || !add.tip) {
-          const detail = (add?.output || resumed.text).slice(-300) || "no WT line";
+        // Record the exact add failure and refuse with the next action: the stale registration
+        // this call pruned, the remaining git obstruction, or the branch itself.
+        const refuseResume = async (detail: string, pruned: boolean) => {
           await recordLane({
             state: "dead",
             tip: probe.branchTip,
             baseBranch: task?.baseBranch ?? params.base ?? probe.defaultBase,
             event: { kind: "lane-dead", commit: task?.commit ?? null, note: `resume failed at ${lane}: ${detail}` },
           });
+          const hint = pruned
+            ? `The stale registration for ${lane} was pruned in this call; if it still fails, run git worktree prune in ${ctx.cwd} or remove that entry from git worktree list --porcelain, then`
+            : `If git worktree list --porcelain still names ${lane}, run git worktree prune in ${ctx.cwd}; otherwise inspect branch ${branch}; then`;
           return textResult(
-            `Refused: the lane at ${lane} could not be resumed on branch ${branch} (${detail}). The branch is untouched at ${shortSha(probe.branchTip)}. Next: inspect the branch, then call ensureWorktree("${params.taskId}") again.`,
+            `Refused: the lane at ${lane} could not be resumed on branch ${branch} (${detail}). The branch is untouched at ${shortSha(probe.branchTip)}. ${hint} call ensureWorktree("${params.taskId}") again.`,
             { taskId: params.taskId, lane, state: "dead", branch },
           );
-        }
+        };
+        if (!add) return refuseResume("no WT line", false);
+        if (add.code !== "0" || !add.tip) return refuseResume((add.output || resumed.text).slice(-300) || "no WT line", add.pruned);
+        // The marker's ref is the branch the add actually asked git for: it must be this lane's
+        // branch, not an unset shell variable expanded to nothing.
+        if (add.ref !== branch)
+          return refuseResume(`the add reported branch ${add.ref || "(none)"}, expected ${branch}`, add.pruned);
         if (add.tip !== probe.branchTip) {
           const detail = `resumed HEAD ${shortSha(add.tip)} does not match branch tip ${shortSha(probe.branchTip)}`;
           await recordLane({
@@ -1422,10 +1489,14 @@ export default function factory(pi: ExtensionAPI): void {
           state: "live",
           tip: add.tip,
           baseBranch: task?.baseBranch ?? params.base ?? probe.defaultBase,
-          event: { kind: "lane-resumed", commit: task?.commit ?? null, note: `lane=${lane} tip=${add.tip}` },
+          event: {
+            kind: "lane-resumed",
+            commit: task?.commit ?? null,
+            note: `lane=${lane} branch=${add.ref} tip=${add.tip}${add.pruned ? " pruned stale registration" : ""}`,
+          },
         });
         return textResult(
-          `Lane resumed for "${params.taskId}" at ${lane} on branch ${branch} (tip ${shortSha(add.tip)}, event-${result.eventCount}). The branch's commits are intact; work there and runCheck defaults to it.`,
+          `Lane resumed for "${params.taskId}" at ${lane} on branch ${add.ref} (tip ${shortSha(add.tip)}, event-${result.eventCount}). The branch's commits are intact; work there and runCheck defaults to it.`,
           { taskId: params.taskId, lane, state: "live", tip: add.tip },
         );
       }
@@ -2079,7 +2150,7 @@ export default function factory(pi: ExtensionAPI): void {
             `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, dispatched: ${taskRoles(t).length ? taskRoles(t).join(", ") : "none"}, ${
               t.status === "merged" || t.status === "abandoned"
                 ? "closed"
-                : `missing: ${(await missingApprovals(t, ctx.cwd)).join(", ") || "none"}`
+                : `missing: ${(await missingApprovals(id, t, ctx.cwd)).join(", ") || "none"}`
             }${lane}${base}`,
           );
         }

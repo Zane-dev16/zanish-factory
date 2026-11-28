@@ -570,7 +570,7 @@ test("duplicate dispatch keeps both role sessions and an approval closes the new
   const again = await call("recordApproval", { taskId: "dup1", role: "reviewer", commit: "fedcba9", ok: false });
   record(
     again.startsWith("Refused:") &&
-      again.includes("already recorded commit abcdef1, ok=true") &&
+      again.includes("already recorded role reviewer, commit abcdef1, ok=true") &&
       again.includes('launchAgent("dup1","reviewer")') &&
       again.includes('recordApproval("dup1","reviewer",fedcba9,false)'),
     "a closed session refuses a different verdict and names the relaunch",
@@ -631,7 +631,7 @@ test("a false verdict needs a new role run to become a pass", async () => {
 
   const flip = await call("recordApproval", { taskId: "rv1", role: "verifier", commit: "abcdef1", ok: true });
   record(
-    flip.startsWith("Refused:") && flip.includes("already recorded commit abcdef1, ok=false") && flip.includes('launchAgent("rv1","verifier")'),
+    flip.startsWith("Refused:") && flip.includes("already recorded role verifier, commit abcdef1, ok=false") && flip.includes('launchAgent("rv1","verifier")'),
     "a false verdict cannot be flipped without a new role run",
     flip,
   );
@@ -753,7 +753,7 @@ test("the merge gate reads the terminal session, not the approval alone", async 
   });
   const mismatched = await call("canMerge", { taskId: "fg1" });
   record(
-    mismatched.includes(`whose role session ${liveSession.taskId} recorded commit abcdef1, ok=false`),
+    mismatched.includes(`whose role session ${liveSession.taskId} recorded role reviewer, commit abcdef1, ok=false`),
     "a terminal session's different verdict is refused even when the approval claims a pass",
     mismatched,
   );
@@ -762,6 +762,95 @@ test("the merge gate reads the terminal session, not the approval alone", async 
     notices.some((n) => n.includes("fg1: reviewing, small, abcdef1, dispatched: builder, reviewer, missing: reviewer, verifier")),
     "the listing agrees with the gate about a mismatched receipt",
     JSON.stringify(notices),
+  );
+});
+
+test("a role-session receipt cannot be borrowed across tasks", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  const { call, run, notices } = harness(dir, { hasUI: true });
+  const durable = durableOf(mod);
+
+  // Task A earns a genuine terminal verifier receipt at abcdef1.
+  await call("planVerdict", { taskId: "borrow1a", size: "small", why: "owns a receipt" });
+  await call("launchAgent", { taskId: "borrow1a", role: "builder", task: "build" });
+  await call("launchAgent", { taskId: "borrow1a", role: "verifier", task: "verify" });
+  await call("setStatus", { taskId: "borrow1a", status: "reviewing", commit: "abcdef1" });
+  await call("launchAgent", { taskId: "borrow1a", role: "reviewer", task: "review" });
+  await call("recordApproval", { taskId: "borrow1a", role: "reviewer", commit: "abcdef1", ok: true });
+  const approved = await call("recordApproval", { taskId: "borrow1a", role: "verifier", commit: "abcdef1", ok: true });
+  record(
+    approved.startsWith('Recorded verifier approval for "borrow1a" at abcdef1: ok=true.'),
+    "task A records a genuine verifier approval",
+    approved,
+  );
+  const aVerifier = await waitForRoleSession(dir, "borrow1a", "verifier");
+  record(
+    aVerifier?.status === "terminal" &&
+      aVerifier.state?.outcome?.result?.commit === "abcdef1" &&
+      aVerifier.state?.outcome?.result?.ok === true &&
+      aVerifier.input?.taskId === "borrow1a",
+    "task A's verifier session is terminal at the approved commit with its own input",
+    JSON.stringify({ status: aVerifier?.status, result: aVerifier?.state?.outcome?.result, input: aVerifier?.input }),
+  );
+  const ownGate = await call("canMerge", { taskId: "borrow1a" });
+  record(ownGate === 'Task "borrow1a" meets the merge gate at abcdef1.', "the genuine receipt still gates its own task", ownGate);
+
+  // Task B launches only builder and reviewer: it never earned a verifier session.
+  await call("planVerdict", { taskId: "borrow1b", size: "small", why: "borrows a receipt" });
+  await call("launchAgent", { taskId: "borrow1b", role: "builder", task: "build" });
+  await call("launchAgent", { taskId: "borrow1b", role: "reviewer", task: "review" });
+  await call("setStatus", { taskId: "borrow1b", status: "reviewing", commit: "abcdef1" });
+  await call("recordApproval", { taskId: "borrow1b", role: "reviewer", commit: "abcdef1", ok: true });
+  const bSessionsBefore = (await readTaskFile(dir, "borrow1b")).sessions.length;
+
+  // The forged approval claims task A's verifier receipt for task B at the same commit and ok.
+  await durable.updateTask(dir, "borrow1b", (t) => {
+    t.approvals = t.approvals
+      .filter((a) => a.role !== "verifier")
+      .concat({ role: "verifier", commit: "abcdef1", ok: true, sessionTaskId: aVerifier.taskId });
+  });
+  const gate = await call("canMerge", { taskId: "borrow1b" });
+  record(
+    gate.startsWith('Task "borrow1b" has a verifier approval at abcdef1') &&
+      gate.includes(`whose role session ${aVerifier.taskId} belongs to task "borrow1a", not "borrow1b"`) &&
+      gate.includes('launchAgent("borrow1b","verifier")'),
+    "a receipt borrowed from another task is refused by the task it belongs to",
+    gate,
+  );
+  const refusedMerge = await call("mergeTask", { taskId: "borrow1b" });
+  const afterMerge = await readTaskFile(dir, "borrow1b");
+  record(
+    refusedMerge === gate && afterMerge.status === "reviewing" && afterMerge.commit === "abcdef1",
+    "a refused merge does not flip the task's status",
+    JSON.stringify({ refusedMerge, status: afterMerge.status }),
+  );
+  await run("factory", "tasks");
+  record(
+    notices.some((n) => n.includes("borrow1b: reviewing, small, abcdef1, dispatched: builder, reviewer, missing: verifier")),
+    "the listing agrees that the borrowed verifier receipt is missing",
+    JSON.stringify(notices.filter((n) => n.startsWith("borrow1"))),
+  );
+  const bSessionsAfter = (await readTaskFile(dir, "borrow1b")).sessions;
+  record(
+    bSessionsAfter.length === bSessionsBefore && bSessionsAfter.every((session) => session.role !== "verifier"),
+    "the refused gate opened no verifier session for task B",
+    JSON.stringify(bSessionsAfter.map((session) => `${session.role}:${session.taskId}`)),
+  );
+
+  // A session of the right task but the wrong role is refused by the role it actually recorded.
+  const bBuilder = (await readTaskFile(dir, "borrow1b")).sessions.find((session) => session.role === "builder");
+  await durable.updateTask(dir, "borrow1b", (t) => {
+    t.approvals = t.approvals
+      .filter((a) => a.role !== "reviewer")
+      .concat({ role: "reviewer", commit: "abcdef1", ok: true, sessionTaskId: bBuilder.taskId });
+  });
+  const roleGate = await call("canMerge", { taskId: "borrow1b" });
+  record(
+    roleGate.includes(`whose role session ${bBuilder.taskId} is a builder-role session, not reviewer`),
+    "a different-role receipt is refused with the role it recorded",
+    roleGate,
   );
 });
 
@@ -2210,6 +2299,9 @@ test("a dead lane resumes at its branch tip and keeps the commits", async () => 
     "ensureWorktree resumes the missing lane at the branch tip",
     resumed,
   );
+  // The resume marker's ref is the branch the add asked git for; an unbound shell variable
+  // would print an empty ref here instead of the lane's branch.
+  record(resumed.includes("on branch factory/res1"), "the resume marker names the branch it checked out", resumed);
   record(fs.existsSync(path.join(lane, "kept.txt")), "the committed file is back in the resumed lane", "kept.txt missing");
   record(runGit(lane, ["rev-parse", "HEAD"]).trim() === tip, "the resumed worktree is at the saved branch tip", runGit(lane, ["rev-parse", "HEAD"]).trim());
   record(
@@ -2227,7 +2319,7 @@ test("a dead lane resumes at its branch tip and keeps the commits", async () => 
   const dead = events.find((event) => event.kind === "lane-dead");
   const back = events.find((event) => event.kind === "lane-resumed");
   record(
-    dead?.note?.includes(tip.slice(0, 7)) && back?.note?.includes(tip),
+    dead?.note?.includes(tip.slice(0, 7)) && back?.note?.includes(tip) && back?.note?.includes("branch=factory/res1"),
     "the ledger records dead with the last tip and resumed with the recovered tip",
     JSON.stringify({ dead, back }),
   );
@@ -2436,30 +2528,50 @@ test("an obstructed lane is recorded dead and never forced", async () => {
   record(clashEvent?.note?.includes("checked out at"), "the obstruction event names where the branch lives", JSON.stringify(clashEvent));
   record(runGit(other, ["rev-parse", "HEAD"]).trim() === clashTip, "the other checkout is untouched", runGit(other, ["rev-parse", "HEAD"]).trim());
 
-  // A stale registration for this very lane path makes the resume add fail; record its output.
+  // A stale registration for this very lane path blocks a plain add. The resume prunes that
+  // administrative record (never a directory) and checks the branch out at its tip.
   await call("ensureWorktree", { taskId: "staleadd1" });
   const staleLane = path.join(dir, ".pi", "factory", "worktrees", "staleadd1");
-  const staleTip = runGit(dir, ["rev-parse", "refs/heads/factory/staleadd1"]).trim();
+  fs.writeFileSync(path.join(staleLane, "kept.txt"), "kept\n");
+  runGit(staleLane, ["add", "-A"]);
+  runGit(staleLane, ["commit", "-q", "-m", "feat: kept behind a stale registration"]);
+  const staleTip = runGit(staleLane, ["rev-parse", "HEAD"]).trim();
   fs.rmSync(staleLane, { recursive: true, force: true }); // the registration is deliberately left behind
-  const failed = await call("ensureWorktree", { taskId: "staleadd1" });
   record(
-    failed.startsWith("Refused:") && failed.includes("could not be resumed") && failed.includes("staleadd1"),
-    "a failed add is refused with its output",
-    failed,
+    runGit(dir, ["worktree", "list", "--porcelain"]).includes(staleLane),
+    "the removed lane path is still registered, which is the obstruction",
+    runGit(dir, ["worktree", "list", "--porcelain"]),
+  );
+  const resumedStale = await call("ensureWorktree", { taskId: "staleadd1" });
+  record(
+    resumedStale.includes('Lane resumed for "staleadd1"') && resumedStale.includes(`(tip ${staleTip.slice(0, 7)},`),
+    "a stale registration is pruned and the lane resumes at its branch tip",
+    resumedStale,
+  );
+  record(
+    fs.existsSync(path.join(staleLane, "kept.txt")) && runGit(staleLane, ["rev-parse", "HEAD"]).trim() === staleTip,
+    "the stale registration's committed work is back and the worktree is at the saved tip",
+    runGit(staleLane, ["rev-parse", "HEAD"]).trim(),
   );
   const stale = await readTaskFile(dir, "staleadd1");
-  record(stale.lane?.state === "dead", "the failed resume leaves the lane recorded dead", JSON.stringify(stale.lane));
+  record(stale.lane?.state === "live" && stale.lane?.tip === staleTip, "the pruned lane is recorded live at the recovered tip", JSON.stringify(stale.lane));
   const staleEvents = (await readLedgerFile(dir)).events.filter(
-    (event) => event.taskId === "staleadd1" && event.kind === "lane-dead",
+    (event) => event.taskId === "staleadd1" && (event.kind === "lane-dead" || event.kind === "lane-resumed"),
   );
   record(
-    staleEvents.some((event) => event.note?.includes("resume failed")),
-    "the exact add failure is recorded",
-    JSON.stringify(staleEvents.map((event) => event.note)),
+    staleEvents.some((event) => event.kind === "lane-dead" && event.note?.includes(staleTip.slice(0, 7))) &&
+      staleEvents.some(
+        (event) =>
+          event.kind === "lane-resumed" &&
+          event.note?.includes(staleTip) &&
+          event.note?.includes("pruned stale registration"),
+      ),
+    "the ledger records dead then resumed with the tip and the prune",
+    JSON.stringify(staleEvents.map((event) => `${event.kind}: ${event.note}`)),
   );
   record(
     runGit(dir, ["rev-parse", "refs/heads/factory/staleadd1"]).trim() === staleTip,
-    "the branch tip is untouched by the failed add",
+    "the branch tip is untouched by the pruned resume",
     runGit(dir, ["rev-parse", "refs/heads/factory/staleadd1"]).trim(),
   );
 });

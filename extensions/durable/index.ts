@@ -219,12 +219,22 @@ export async function updateTask(
 
 export type CreatedRoleSession = { task: LedgerTask; session: LedgerSession };
 
+/**
+ * The creation-time input a role session was opened with: it names the factory task and role the
+ * session belongs to, so a receipt cannot be borrowed across tasks.
+ */
+export type SessionInput = { taskId: string | null; role: string | null; lane: string | null; anchorTaskId: number | null };
+
 /** One committed `factory.role` task record, as the gate reads a session receipt. */
 export type SessionSnapshot = {
   taskId: number;
   kind: string | null;
   status: string | null;
   abortRequested: boolean;
+  /** The owning task: the factory task's durable anchor the session was created under. */
+  owner: number | null;
+  /** The task and role this session was opened for; null when the record carries no input. */
+  input: SessionInput | null;
   outcome: { status?: string; result?: { role?: string; commit?: string | null; ok?: boolean | null } | null; reason?: string; error?: { message?: string } } | null;
 };
 
@@ -238,6 +248,18 @@ export async function readSession(scopeDir: string, sessionTaskId: number): Prom
   const record = await store.harness.getTask(sessionTaskId as any, store.runtime.context);
   if (!record) return null;
   const state = record.state ?? {};
+  // SAFETY: the input is the JSON the role definition was created with; each field is narrowed
+  // below instead of trusting the declared input type.
+  const rawInput = (record as any).input ?? null;
+  const input: SessionInput | null =
+    rawInput && typeof rawInput === "object"
+      ? {
+          taskId: typeof rawInput.taskId === "string" ? rawInput.taskId : null,
+          role: typeof rawInput.role === "string" ? rawInput.role : null,
+          lane: typeof rawInput.lane === "string" ? rawInput.lane : null,
+          anchorTaskId: typeof rawInput.anchorTaskId === "number" ? rawInput.anchorTaskId : null,
+        }
+      : null;
   // SAFETY: the outcome is a discriminated runtime union whose shape the tool writes; each
   // field is narrowed below instead of trusting the declared result type.
   const raw = (state as any).outcome ?? null;
@@ -261,6 +283,9 @@ export async function readSession(scopeDir: string, sessionTaskId: number): Prom
     kind: record.kind ?? null,
     status: state.status ?? null,
     abortRequested: record.abortRequested === true,
+    // SAFETY: the owner is the branded numeric id of the owning task, read as plain data here.
+    owner: typeof record.owner === "number" ? record.owner : null,
+    input,
     outcome,
   };
 }
