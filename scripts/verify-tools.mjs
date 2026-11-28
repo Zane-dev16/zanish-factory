@@ -2576,6 +2576,172 @@ test("an obstructed lane is recorded dead and never forced", async () => {
   );
 });
 
+test("a prune that clears nothing is reported with the real obstruction", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+
+  await call("ensureWorktree", { taskId: "lockres1" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "lockres1");
+  fs.writeFileSync(path.join(lane, "kept.txt"), "kept\n");
+  runGit(lane, ["add", "-A"]);
+  runGit(lane, ["commit", "-q", "-m", "feat: kept under a lock"]);
+  const tip = runGit(lane, ["rev-parse", "HEAD"]).trim();
+  // A locked registration survives `worktree prune` even with its directory gone: the resume
+  // prunes, nothing is cleared, and the add is still blocked.
+  runGit(dir, ["worktree", "lock", "--reason", "held elsewhere", lane]);
+  fs.rmSync(lane, { recursive: true, force: true });
+  record(
+    runGit(dir, ["worktree", "list", "--porcelain"]).includes("locked held elsewhere"),
+    "the locked registration is still listed after its directory is gone",
+    runGit(dir, ["worktree", "list", "--porcelain"]),
+  );
+
+  const refused = await call("ensureWorktree", { taskId: "lockres1" });
+  record(
+    refused.startsWith("Refused:") && refused.includes("could not be resumed on branch factory/lockres1"),
+    "a locked registration refuses the resume",
+    refused,
+  );
+  record(
+    refused.includes("locked worktree") && refused.includes(`git worktree unlock '${lane}'`),
+    "the refusal names the locked registration git reported and an action that can clear it",
+    refused,
+  );
+  record(
+    refused.includes("The prune in this call did not clear the record") && !refused.includes("was pruned in this call"),
+    "the refusal carries the prune result and never claims a prune that cleared nothing",
+    refused,
+  );
+  const event = (await readLedgerFile(dir)).events.find(
+    (event) => event.taskId === "lockres1" && event.kind === "lane-dead" && event.note?.startsWith("resume failed at "),
+  );
+  record(
+    event?.note?.includes("locked worktree") && event?.note?.includes("prune did not clear it"),
+    "the dead event carries the real obstruction and the prune result",
+    JSON.stringify(event),
+  );
+  record(
+    runGit(dir, ["rev-parse", "refs/heads/factory/lockres1"]).trim() === tip,
+    "the branch tip is untouched by the refused resume",
+    runGit(dir, ["rev-parse", "refs/heads/factory/lockres1"]).trim(),
+  );
+  record(!fs.existsSync(lane), "the refused resume created no directory at the lane path", String(fs.existsSync(lane)));
+});
+
+test("a resume blocked by the lane path itself is refused and leaves it alone", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+
+  await call("ensureWorktree", { taskId: "symres1" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "symres1");
+  fs.writeFileSync(path.join(lane, "kept.txt"), "kept\n");
+  runGit(lane, ["add", "-A"]);
+  runGit(lane, ["commit", "-q", "-m", "feat: kept behind the obstruction"]);
+  const tip = runGit(lane, ["rev-parse", "HEAD"]).trim();
+  fs.rmSync(lane, { recursive: true, force: true });
+  runGit(dir, ["worktree", "prune"]);
+  // A dangling symlink answers `[ -e ]` with false, so the resume is reached; `worktree add`
+  // still refuses a path that exists, and no prune can clear it.
+  const target = path.join(dir, "not-a-lane");
+  fs.symlinkSync(target, lane);
+
+  const refused = await call("ensureWorktree", { taskId: "symres1" });
+  record(
+    refused.startsWith(`Refused: the lane at ${lane} could not be resumed on branch factory/symres1`),
+    "the resume failure is refused with the lane and branch",
+    refused,
+  );
+  record(
+    refused.includes("already exists") && refused.includes("move it aside"),
+    "the refusal names the obstruction git reported and an action that can work",
+    refused,
+  );
+  record(
+    !refused.includes("was pruned in this call") && !refused.includes("git worktree prune"),
+    "no prune is claimed or suggested when no prune was attempted",
+    refused,
+  );
+  const event = (await readLedgerFile(dir)).events.find(
+    (event) => event.taskId === "symres1" && event.kind === "lane-dead" && event.note?.startsWith("resume failed at "),
+  );
+  record(
+    event?.note?.startsWith(`resume failed at ${lane}:`) && event?.note?.includes("already exists"),
+    "the ledger records the failed resume with git's own output",
+    JSON.stringify(event),
+  );
+  record(
+    runGit(dir, ["rev-parse", "refs/heads/factory/symres1"]).trim() === tip,
+    "the branch tip is unchanged by the failed resume",
+    runGit(dir, ["rev-parse", "refs/heads/factory/symres1"]).trim(),
+  );
+  record(
+    fs.lstatSync(lane).isSymbolicLink() && fs.readlinkSync(lane) === target && !fs.existsSync(target),
+    "the obstruction is left exactly as it was found",
+    fs.readlinkSync(lane),
+  );
+  const after = await readTaskFile(dir, "symres1");
+  record(
+    after.lane?.state === "dead" && after.lane?.tip === tip,
+    "the task records a dead lane at the surviving branch tip",
+    JSON.stringify(after.lane),
+  );
+});
+
+test("a lane whose parent path is blocked is reported as not created", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+  // `.pi/factory/worktrees` is a file: `worktree add` cannot make the lane directory.
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "blkadd1");
+  fs.mkdirSync(path.join(dir, ".pi", "factory"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory", "worktrees"), "a file where the lane directory belongs\n");
+
+  const blocked = await call("ensureWorktree", { taskId: "blkadd1" });
+  record(
+    blocked.startsWith(`Lane not created at ${lane} from main: exit 128.`),
+    "the create failure names the lane, the base, and the exit code",
+    blocked,
+  );
+  record(
+    blocked.includes("could not create leading directories") && blocked.includes('ensureWorktree("blkadd1")'),
+    "the create failure carries git's output and a next step",
+    blocked,
+  );
+  // `-B` writes the branch before git checks the path, so the refusal must name what it left
+  // behind instead of claiming that no branch was touched.
+  const createdBranch = blocked.includes("git created branch factory/blkadd1 at ");
+  record(
+    createdBranch && !blocked.includes("no branch was touched"),
+    "the refusal names the branch git created instead of claiming none was touched",
+    blocked,
+  );
+  record(
+    createdBranch && runGit(dir, ["rev-parse", "refs/heads/factory/blkadd1"]).trim() === runGit(dir, ["rev-parse", "HEAD"]).trim(),
+    "the named branch really exists at the base after the refused create",
+    runGit(dir, ["rev-parse", "refs/heads/factory/blkadd1"]).trim(),
+  );
+  const task = await readTaskFile(dir, "blkadd1");
+  record(
+    task.lane?.state === "dead" && task.lane?.tip === null,
+    "the task is recorded with a dead lane and no tip",
+    JSON.stringify(task.lane),
+  );
+  const event = (await readLedgerFile(dir)).events.find(
+    (event) => event.taskId === "blkadd1" && event.kind === "lane-dead",
+  );
+  record(
+    event?.note?.startsWith(`create failed at ${lane}:`),
+    "the ledger records the create failure at the lane",
+    JSON.stringify(event),
+  );
+  record(!fs.existsSync(lane), "no lane directory exists after the refused create", String(fs.existsSync(lane)));
+});
+
 test("a nested-spawn failure still records the role session", async () => {
   const dir = workspace();
   fakeVerify(dir);

@@ -628,7 +628,19 @@ async function probeLane(ctx: any, lane: string, branch: string, explicitBase?: 
 }
 
 /** The add script's markers: exit code and ref, plus the base commit and the lane tip it saw. */
-type LaneAdd = { code: string; ref: string; baseCommit: string | null; tip: string | null; pruned: boolean; output: string };
+type LaneAdd = {
+  code: string;
+  ref: string;
+  baseCommit: string | null;
+  tip: string | null;
+  /** The branch ref after the attempt: `-B` writes it before the path check, so a failure can leave one. */
+  branchTip: string | null;
+  /** True only when this call pruned the stale registration and it is verifiably gone. */
+  pruned: boolean;
+  /** Why the prune did not clear the registration, when one was attempted and it survived. */
+  pruneFailure: string | null;
+  output: string;
+};
 
 function parseLaneAdd(text: string): LaneAdd | null {
   const lines = text.split("\n");
@@ -649,7 +661,9 @@ function parseLaneAdd(text: string): LaneAdd | null {
         !line.startsWith("WT:") &&
         !line.startsWith("WTBASE:") &&
         !line.startsWith("WTTIP:") &&
-        !line.startsWith("WTPRUNED:"),
+        !line.startsWith("WTBR:") &&
+        !line.startsWith("WTPRUNED:") &&
+        !line.startsWith("WTPRUNEFAIL:"),
     )
     .slice(-3)
     .join("\n");
@@ -658,7 +672,11 @@ function parseLaneAdd(text: string): LaneAdd | null {
     ref: parsed[2],
     baseCommit: field("WTBASE"),
     tip: field("WTTIP"),
+    branchTip: field("WTBR"),
+    // The flag is the verified effect, not the exit code: a prune that left the record behind
+    // (a locked worktree, for one) did not clear the obstruction this script exists to clear.
     pruned: field("WTPRUNED") === "1",
+    pruneFailure: field("WTPRUNEFAIL"),
     output,
   };
 }
@@ -670,7 +688,10 @@ function laneCreateScript(dir: string, lane: string, branch: string, explicitBas
     `BASEC=$(git -C '${dir}' rev-parse "$BASE^{commit}" 2>/dev/null)`,
     `OUT=$(git -C '${dir}' worktree add '${lane}' -B '${branch}' "$BASE" 2>&1); CODE=$?`,
     `TIP=$(git -C '${lane}' rev-parse HEAD 2>/dev/null)`,
-    `printf 'WT:%s:%s\\nWTBASE:%s\\nWTTIP:%s\\n' "$CODE" "$BASE" "$BASEC" "$TIP"`,
+    // `-B` writes the branch before git checks the path, so a failed add can leave a branch
+    // behind. Read it after the attempt instead of asserting that nothing was touched.
+    `BRTIP=$(git -C '${dir}' rev-parse --verify --quiet 'refs/heads/${branch}^{commit}' 2>/dev/null)`,
+    `printf 'WT:%s:%s\\nWTBASE:%s\\nWTTIP:%s\\nWTBR:%s\\n' "$CODE" "$BASE" "$BASEC" "$TIP" "$BRTIP"`,
     `printf '%s\\n' "$OUT" | tail -3`,
   ].join("\n");
 }
@@ -684,12 +705,45 @@ function laneResumeScript(dir: string, lane: string, branch: string): string {
     // never a directory, and let the plain add retry. A present directory is never pruned.
     `REG=$(git -C "$DIR" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | grep -cxF '${lane}')`,
     `PRUNED=0`,
-    `if [ "$REG" != "0" ] && [ ! -e '${lane}' ]; then git -C "$DIR" worktree prune 2>/dev/null; PRUNED=1; fi`,
+    `PRUNE_DETAIL=`,
+    // A prune exit status alone is not clearance: a locked registration survives a successful
+    // prune. Re-read the list, and report the registration as pruned only when it is gone.
+    `if [ "$REG" != "0" ] && [ ! -e '${lane}' ]; then`,
+    `  PO=$(git -C "$DIR" worktree prune 2>&1); PC=$?`,
+    `  REG=$(git -C "$DIR" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | grep -cxF '${lane}')`,
+    `  if [ "$PC" = "0" ] && [ "$REG" = "0" ]; then PRUNED=1; else`,
+    `    if [ -n "$PO" ]; then PRUNE_DETAIL=$PO; else PRUNE_DETAIL="git worktree prune exited $PC and the registration for the lane survived"; fi`,
+    `  fi`,
+    `fi`,
+    `PRUNE_DETAIL=$(printf '%s' "$PRUNE_DETAIL" | tr '\\n\\t' '  ' | cut -c1-200)`,
     `OUT=$(git -C "$DIR" worktree add '${lane}' "$BR" 2>&1); CODE=$?`,
     `TIP=$(git -C '${lane}' rev-parse HEAD 2>/dev/null)`,
-    `printf 'WT:%s:%s\\nWTTIP:%s\\nWTPRUNED:%s\\n' "$CODE" "$BR" "$TIP" "$PRUNED"`,
+    `printf 'WT:%s:%s\\nWTTIP:%s\\nWTPRUNED:%s\\nWTPRUNEFAIL:%s\\n' "$CODE" "$BR" "$TIP" "$PRUNED" "$PRUNE_DETAIL"`,
     `printf '%s\\n' "$OUT" | tail -3`,
   ].join("\n");
+}
+
+/**
+ * The next action that can clear a lane-resume refusal. Git's own add output names the
+ * obstruction, so the action is chosen from it: re-running a prune that already ran, or that
+ * cannot drop a locked record, is an action that has already failed.
+ */
+function resumeNextAction(lane: string, branch: string, dir: string, detail: string): string {
+  if (/locked worktree/i.test(detail))
+    return `git keeps a locked registration at ${lane}; unlock it and prune it (git worktree unlock '${lane}', then git worktree prune in ${dir}).`;
+  if (/already registered/i.test(detail))
+    return `git still registers a worktree at ${lane}; inspect it with git worktree list --porcelain in ${dir} and remove that entry.`;
+  if (/already exists/i.test(detail))
+    return `something other than this lane's worktree occupies ${lane}; move it aside (or delete it if it holds no work).`;
+  if (/already used by worktree|already checked out/i.test(detail))
+    return `the branch is live in another checkout; release that checkout (git worktree remove --force on it, or merge it).`;
+  if (/could not create leading directories|not a directory|is a directory/i.test(detail))
+    return `the path above ${lane} cannot hold a directory; move the file that occupies it aside.`;
+  if (/invalid reference|not a valid|unknown revision|no commits/i.test(detail))
+    return `branch ${branch} is not usable as written; inspect it with git branch --list '${branch}'.`;
+  if (/permission denied|read-only file system/i.test(detail))
+    return `the filesystem refuses the write named above; fix that permission in ${dir}.`;
+  return `inspect the obstruction git reported above (branch ${branch} is intact).`;
 }
 
 async function runLaneScript(ctx: any, script: string): Promise<{ ok: true; text: string } | { ok: false; text: string }> {
@@ -1451,27 +1505,37 @@ export default function factory(pi: ExtensionAPI): void {
         const add = parseLaneAdd(resumed.text);
         // Record the exact add failure and refuse with the next action: the stale registration
         // this call pruned, the remaining git obstruction, or the branch itself.
-        const refuseResume = async (detail: string, pruned: boolean) => {
+        const refuseResume = async (detail: string, attempted: LaneAdd | null) => {
+          const pruned = attempted?.pruned === true;
+          const pruneFailure = attempted?.pruneFailure ?? null;
           await recordLane({
             state: "dead",
             tip: probe.branchTip,
             baseBranch: task?.baseBranch ?? params.base ?? probe.defaultBase,
-            event: { kind: "lane-dead", commit: task?.commit ?? null, note: `resume failed at ${lane}: ${detail}` },
+            event: {
+              kind: "lane-dead",
+              commit: task?.commit ?? null,
+              note: `resume failed at ${lane}: ${detail}${pruneFailure ? ` (prune did not clear it: ${pruneFailure})` : ""}`,
+            },
           });
-          const hint = pruned
-            ? `The stale registration for ${lane} was pruned in this call; if it still fails, run git worktree prune in ${ctx.cwd} or remove that entry from git worktree list --porcelain, then`
-            : `If git worktree list --porcelain still names ${lane}, run git worktree prune in ${ctx.cwd}; otherwise inspect branch ${branch}; then`;
+          // A prune is reported only when this call verifiably cleared the stale registration.
+          // A failed or surviving prune is carried as the reason, never offered again as advice.
+          let pruneNote = "";
+          if (pruned)
+            pruneNote = `The stale registration for ${lane} was pruned in this call, so the remaining obstruction is not that record. `;
+          else if (pruneFailure)
+            pruneNote = `The prune in this call did not clear the record for ${lane} (${pruneFailure}). `;
           return textResult(
-            `Refused: the lane at ${lane} could not be resumed on branch ${branch} (${detail}). The branch is untouched at ${shortSha(probe.branchTip)}. ${hint} call ensureWorktree("${params.taskId}") again.`,
+            `Refused: the lane at ${lane} could not be resumed on branch ${branch} (${detail}). The branch is untouched at ${shortSha(probe.branchTip)}. ${pruneNote}Next: ${resumeNextAction(lane, branch, safeQuote(ctx.cwd), detail)} Then call ensureWorktree("${params.taskId}") again.`,
             { taskId: params.taskId, lane, state: "dead", branch },
           );
         };
-        if (!add) return refuseResume("no WT line", false);
-        if (add.code !== "0" || !add.tip) return refuseResume((add.output || resumed.text).slice(-300) || "no WT line", add.pruned);
+        if (!add) return refuseResume("no WT line", null);
+        if (add.code !== "0" || !add.tip) return refuseResume((add.output || resumed.text).slice(-300) || "no WT line", add);
         // The marker's ref is the branch the add actually asked git for: it must be this lane's
         // branch, not an unset shell variable expanded to nothing.
         if (add.ref !== branch)
-          return refuseResume(`the add reported branch ${add.ref || "(none)"}, expected ${branch}`, add.pruned);
+          return refuseResume(`the add reported branch ${add.ref || "(none)"}, expected ${branch}`, add);
         if (add.tip !== probe.branchTip) {
           const detail = `resumed HEAD ${shortSha(add.tip)} does not match branch tip ${shortSha(probe.branchTip)}`;
           await recordLane({
@@ -1523,8 +1587,12 @@ export default function factory(pi: ExtensionAPI): void {
           baseBranch: add.ref || task?.baseBranch || params.base || probe.defaultBase,
           event: { kind: "lane-dead", commit: task?.commit ?? null, note: `create failed at ${lane}: ${detail}` },
         });
+        // Name what git actually left behind: `-B` creates the branch before the path check.
+        const branchNote = add.branchTip
+          ? `git created branch ${branch} at ${shortSha(add.branchTip)} before the failure, so it survives this refusal.`
+          : `branch ${branch} does not exist.`;
         return textResult(
-          `Lane not created at ${lane} from ${add.ref || "no base"}: exit ${add.code}.\n${detail}\nThe task is recorded with a dead lane and no branch was touched. Next: fix the reported obstruction, then call ensureWorktree("${params.taskId}") again.`,
+          `Lane not created at ${lane} from ${add.ref || "no base"}: exit ${add.code}.\n${detail}\nThe task is recorded with a dead lane. ${branchNote} Next: fix the reported obstruction, then call ensureWorktree("${params.taskId}") again.`,
           { taskId: params.taskId, lane, state: "dead" },
         );
       }
