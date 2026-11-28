@@ -6,6 +6,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
   DurableUnavailableError,
+  ROLE_TASK_KIND,
   closeStores,
   createRoleSession,
   eventTail,
@@ -872,6 +873,13 @@ async function approvalReceipt(
     return {
       ok: false,
       detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is missing`,
+    };
+  // The record kind is the first thing that can disqualify a receipt: a durable task of another
+  // kind (a factory.task anchor, for one) is not a role session, whatever its input says.
+  if (session.kind !== ROLE_TASK_KIND)
+    return {
+      ok: false,
+      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is a ${session.kind ?? "kindless"} record, not a ${ROLE_TASK_KIND} session`,
     };
   // The session's own creation-time input is the link to the task: the approval's self-report is
   // not evidence that the session belongs here.
@@ -1846,6 +1854,13 @@ export default function factory(pi: ExtensionAPI): void {
       if (!session)
         return textResult(
           `Refused: the newest ${params.role} session ${newest.taskId} for task "${params.taskId}" has no durable record, so it cannot back an approval. ${repair}`,
+          { taskId: params.taskId, role: params.role },
+        );
+      // A record of another kind is not a role session: name the kind instead of judging it as if
+      // it were a role that recorded nothing.
+      if (session.kind !== ROLE_TASK_KIND)
+        return textResult(
+          `Refused: the newest ${params.role} session ${newest.taskId} for task "${params.taskId}" is a ${session.kind ?? "kindless"} record, not a ${ROLE_TASK_KIND} session, so it cannot produce an approval. ${repair}`,
           { taskId: params.taskId, role: params.role },
         );
       const verdict = classifySession(session);

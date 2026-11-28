@@ -8,7 +8,7 @@ import type {
   RoleSettleValue,
   TaskStatus,
 } from "./definitions.ts";
-import { emptyLedgerTask, taskRoles } from "./definitions.ts";
+import { emptyLedgerTask, taskRoles, ROLE_TASK_KIND } from "./definitions.ts";
 import { storeFor, resolveScopeDir, storePath, DurableUnavailableError, INSTALL_LINE, closeStores } from "./store.ts";
 
 /**
@@ -20,7 +20,7 @@ import { storeFor, resolveScopeDir, storePath, DurableUnavailableError, INSTALL_
  * a worker role is one `factory.role` task owned by the task's `factory.task` anchor.
  */
 export type { LedgerApproval, LedgerBlocker, LedgerCheck, LedgerEvent, LedgerTask, FactoryLedger, TaskStatus, TaskSize, ApprovalRole, LedgerSession, RoleLaunch, RoleSettleValue } from "./definitions.ts";
-export { DurableUnavailableError, INSTALL_LINE, closeStores, resolveScopeDir, storeFor, storePath, taskRoles };
+export { DurableUnavailableError, INSTALL_LINE, ROLE_TASK_KIND, closeStores, resolveScopeDir, storeFor, storePath, taskRoles };
 
 export type LedgerSnapshot = FactoryLedger;
 

@@ -854,6 +854,64 @@ test("a role-session receipt cannot be borrowed across tasks", async () => {
   );
 });
 
+test("an approval receipt must be a role session, not just any task record", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  const { call } = harness(dir, { hasUI: true });
+  const durable = durableOf(mod);
+
+  await call("planVerdict", { taskId: "kind1", size: "small", why: "forged kind" });
+  for (const role of ["builder", "reviewer"]) await call("launchAgent", { taskId: "kind1", role, task: "do" });
+  await call("setStatus", { taskId: "kind1", status: "reviewing", commit: "abcdef1" });
+  await call("recordApproval", { taskId: "kind1", role: "reviewer", commit: "abcdef1", ok: true });
+  const seed = await readTaskFile(dir, "kind1");
+  const anchor = seed.anchorTaskId;
+  record(typeof anchor === "number", "the task has a durable anchor to point the forged approval at", JSON.stringify(anchor));
+
+  // The forged verifier receipt names the task's own `factory.task` anchor. Its input names this
+  // very task, so only the record kind can tell that it is not a role session.
+  await durable.updateTask(dir, "kind1", (t) => {
+    t.approvals = t.approvals
+      .filter((a) => a.role !== "verifier")
+      .concat({ role: "verifier", commit: "abcdef1", ok: true, sessionTaskId: anchor });
+  });
+  const gate = await call("canMerge", { taskId: "kind1" });
+  record(
+    gate.startsWith('Task "kind1" has a verifier approval at abcdef1') &&
+      gate.includes(`whose role session ${anchor} is a factory.task record, not a factory.role session`) &&
+      gate.includes('launchAgent("kind1","verifier")'),
+    "the gate names a non-role record by its kind, not as a role",
+    gate,
+  );
+  const merge = await call("mergeTask", { taskId: "kind1" });
+  record(
+    merge === gate && (await readTaskFile(dir, "kind1")).status === "reviewing",
+    "the kind-refused gate blocks the merge without changing the task",
+    JSON.stringify({ merge, status: (await readTaskFile(dir, "kind1")).status }),
+  );
+
+  // recordApproval reads the same receipt, so it must name the kind too instead of treating the
+  // anchor as a role session that recorded nothing.
+  await durable.updateTask(dir, "kind1", (t) => {
+    t.sessions.push({ role: "verifier", taskId: anchor, at: "2026-01-01T00:00:00.000Z", lane: null, launch: "handoff" });
+  });
+  const approvalsBefore = JSON.stringify((await readTaskFile(dir, "kind1")).approvals);
+  const approved = await call("recordApproval", { taskId: "kind1", role: "verifier", commit: "abcdef1", ok: true });
+  record(
+    approved.startsWith(
+      `Refused: the newest verifier session ${anchor} for task "kind1" is a factory.task record, not a factory.role session`,
+    ),
+    "recordApproval names a non-role receipt by its kind",
+    approved,
+  );
+  record(
+    JSON.stringify((await readTaskFile(dir, "kind1")).approvals) === approvalsBefore,
+    "the kind refusal records no approval",
+    JSON.stringify((await readTaskFile(dir, "kind1")).approvals),
+  );
+});
+
 test("a merged task refuses a new role session", async () => {
   const dir = workspace();
   fakeVerify(dir);
