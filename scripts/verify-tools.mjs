@@ -265,6 +265,25 @@ function fakeRepo(dir) {
   );
 }
 
+// JSON fixtures and probe stdout are test-owned, but a malformed value should name what broke
+// instead of surfacing a bare parser error from a bare JSON.parse.
+function readJson(file) {
+  const label = typeof file === "string" ? file : String(file);
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    throw new Error(`invalid JSON at ${label}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function parseJson(text, label) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error(`invalid JSON in ${label}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 function readConfig(dir) {
   try {
     return JSON.parse(fs.readFileSync(path.join(dir, ".pi", "factory.json"), "utf8"));
@@ -300,6 +319,47 @@ async function waitForAnchor(dir, taskId, wanted, factory = mod) {
     anchor = await readAnchor(dir, taskId, factory);
   }
   return anchor;
+}
+
+// One role session's committed `factory.role` record, read through the sandbox module that wrote it.
+async function readRoleSession(dir, taskId, role, factory = mod) {
+  const task = await readTaskFile(dir, taskId, factory);
+  const session = task.sessions.filter((entry) => entry.role === role).at(-1);
+  if (!session) return null;
+  const store = await durableOf(factory).storeFor(dir);
+  const record = await store.harness.getTask(session.taskId, store.runtime.context);
+  return { ...session, kind: record?.kind, owner: record?.owner, input: record?.input, status: record?.state?.status, state: record?.state };
+}
+
+async function readRoleSessions(dir, taskId, factory = mod) {
+  const task = await readTaskFile(dir, taskId, factory);
+  const store = await durableOf(factory).storeFor(dir);
+  const out = [];
+  for (const session of task.sessions) {
+    const record = await store.harness.getTask(session.taskId, store.runtime.context);
+    out.push({ ...session, kind: record?.kind, owner: record?.owner, input: record?.input, status: record?.state?.status, state: record?.state });
+  }
+  return out;
+}
+
+async function waitForRoleSession(dir, taskId, role, wanted = "terminal", factory = mod) {
+  let session = await readRoleSession(dir, taskId, role, factory);
+  for (let attempt = 0; attempt < 100 && session?.status !== wanted; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    session = await readRoleSession(dir, taskId, role, factory);
+  }
+  return session;
+}
+
+/** Wait until no role session is pending or running, so a second process cannot claim one. */
+async function waitForSessionsQuiet(dir, taskId, factory = mod) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const sessions = await readRoleSessions(dir, taskId, factory);
+    if (sessions.length && sessions.every((session) => session.status === "sleeping" || session.status === "terminal"))
+      return sessions;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return readRoleSessions(dir, taskId, factory);
 }
 
 const cases = [];
@@ -355,10 +415,24 @@ test("builder waits for a size verdict", async () => {
   record(allowed.includes('Launched builder via delegate for "v1"'), "builder allowed after a verdict", allowed);
 
   const state = await readTaskFile(dir, "v1");
+  const session = await readRoleSession(dir, "v1", "builder");
   record(
-    JSON.stringify(state.dispatched) === JSON.stringify(["builder"]),
-    "launchAgent records the dispatched role once",
-    JSON.stringify(state.dispatched),
+    state.sessions.length === 1 &&
+      state.sessions[0].role === "builder" &&
+      typeof state.sessions[0].taskId === "number" &&
+      state.sessions[0].lane === null &&
+      state.sessions[0].launch === "nested",
+    "launchAgent opens one role session, records its id, the lane, and the nested delivery",
+    JSON.stringify(state.sessions),
+  );
+  record(
+    session?.kind === "factory.role" &&
+      session?.owner === state.anchorTaskId &&
+      session?.input?.taskId === "v1" &&
+      session?.input?.role === "builder" &&
+      session?.input?.anchorTaskId === state.anchorTaskId,
+    "the session is a factory.role task owned by the task's durable anchor",
+    JSON.stringify({ kind: session?.kind, owner: session?.owner, input: session?.input }),
   );
 });
 
@@ -389,7 +463,7 @@ test("architecture verdict refuses the builder without a plan", async () => {
   );
 });
 
-test("approvals only count from a dispatched role", async () => {
+test("approvals only count from a launched role", async () => {
   const dir = workspace();
   const { call } = harness(dir);
   await call("planVerdict", { taskId: "l1", size: "small", why: "typo" });
@@ -399,16 +473,33 @@ test("approvals only count from a dispatched role", async () => {
   record(
     refused ===
       'Refused: role "reviewer" was never dispatched for task "l1". Dispatch it with launchAgent before approving its work.',
-    "approval refused for an undispatched role",
+    "approval refused for a role with no role session",
     refused,
+  );
+  record(
+    (await readTaskFile(dir, "l1")).approvals.length === 0,
+    "a refused approval records nothing",
+    JSON.stringify((await readTaskFile(dir, "l1")).approvals),
   );
 
   await call("launchAgent", { taskId: "l1", role: "reviewer", task: "review" });
+  const before = await readRoleSession(dir, "l1", "reviewer");
   const ok = await call("recordApproval", { taskId: "l1", role: "reviewer", commit: "abcdef1", ok: true });
   record(
     ok === 'Recorded reviewer approval for "l1" at abcdef1: ok=true.',
-    "approval allowed once the role is dispatched",
+    "approval allowed once the role session exists",
     ok,
+  );
+  const settled = await waitForRoleSession(dir, "l1", "reviewer");
+  record(
+    before?.status === "sleeping" &&
+      settled?.status === "terminal" &&
+      settled.state?.outcome?.status === "completed" &&
+      settled.state?.outcome?.result?.role === "reviewer" &&
+      settled.state?.outcome?.result?.commit === "abcdef1" &&
+      settled.state?.outcome?.result?.ok === true,
+    "the approval settles the live session with { role, commit, ok } as its terminal outcome",
+    JSON.stringify({ before: before?.status, after: settled?.state?.outcome }),
   );
 
   await call("launchAgent", { taskId: "l1", role: "docs-updater", task: "document" });
@@ -417,6 +508,92 @@ test("approvals only count from a dispatched role", async () => {
     docs === 'Recorded docs-updater approval for "l1" at abcdef1: ok=true.',
     "a docs-updater approval round-trips",
     docs,
+  );
+});
+
+test("duplicate dispatch keeps both role sessions and an approval closes the newest", async () => {
+  const dir = workspace();
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "dup1", size: "small", why: "duplicate probe" });
+  await call("setStatus", { taskId: "dup1", status: "reviewing", commit: "abcdef1" });
+  await call("launchAgent", { taskId: "dup1", role: "reviewer", task: "review once" });
+  await call("launchAgent", { taskId: "dup1", role: "reviewer", task: "review twice" });
+
+  const before = await readTaskFile(dir, "dup1");
+  record(
+    before.sessions.length === 2 && before.sessions.every((session) => session.role === "reviewer"),
+    "duplicate dispatch keeps both role sessions",
+    JSON.stringify(before.sessions),
+  );
+  record(
+    !("dispatched" in before) && before.sessions.every((session) => typeof session.taskId === "number"),
+    "the ledger task carries sessions instead of a dispatch array",
+    JSON.stringify(Object.keys(before)),
+  );
+  const gate = await call("canMerge", { taskId: "dup1" });
+  record(
+    gate.includes("(dispatched: reviewer)"),
+    "the gate's role label deduplicates duplicate sessions in dispatch order",
+    gate,
+  );
+
+  const ok = await call("recordApproval", { taskId: "dup1", role: "reviewer", commit: "abcdef1", ok: true });
+  record(ok === 'Recorded reviewer approval for "dup1" at abcdef1: ok=true.', "the approval records", ok);
+  const newest = await waitForRoleSession(dir, "dup1", "reviewer");
+  const after = await readRoleSessions(dir, "dup1");
+  record(
+    after[0]?.status === "sleeping" &&
+      newest?.status === "terminal" &&
+      newest.state?.outcome?.result?.commit === "abcdef1",
+    "the approval closes the newest live session and leaves the older one live",
+    JSON.stringify(after.map((session) => `${session.taskId}:${session.status}`)),
+  );
+
+  // Re-approval: the newest session is already terminal, so the approval lands and the receipt stays.
+  const again = await call("recordApproval", { taskId: "dup1", role: "reviewer", commit: "fedcba9", ok: false });
+  record(again === 'Recorded reviewer approval for "dup1" at fedcba9: ok=false.', "a re-approval records after the session closed", again);
+  const receipt = await readRoleSessions(dir, "dup1");
+  const stored = await readTaskFile(dir, "dup1");
+  record(
+    receipt[1]?.status === "terminal" &&
+      receipt[1].state?.outcome?.result?.commit === "abcdef1" &&
+      receipt[1].state?.outcome?.result?.ok === true,
+    "a re-approval keeps the closed session's durable receipt",
+    JSON.stringify(receipt[1]?.state?.outcome),
+  );
+  record(
+    stored.approvals.length === 1 && stored.approvals[0].commit === "fedcba9" && stored.approvals[0].ok === false,
+    "the re-approval replaces the prior approval from that role",
+    JSON.stringify(stored.approvals),
+  );
+});
+
+test("a merged task refuses a new role session", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "mg1", size: "small", why: "merged probe" });
+  for (const role of ["builder", "verifier", "reviewer"])
+    await call("launchAgent", { taskId: "mg1", role, task: "do" });
+  await call("setStatus", { taskId: "mg1", status: "reviewing", commit: "abcdef1" });
+  await call("recordApproval", { taskId: "mg1", role: "reviewer", commit: "abcdef1", ok: true });
+  await call("recordApproval", { taskId: "mg1", role: "verifier", commit: "abcdef1", ok: true });
+  const merged = await call("mergeTask", { taskId: "mg1" });
+  record(merged === 'Task "mg1" meets the merge gate at abcdef1.', "the task merges", merged);
+
+  const before = await readTaskFile(dir, "mg1");
+  const refused = await call("launchAgent", { taskId: "mg1", role: "planner", task: "plan" });
+  record(
+    refused ===
+      'Refused: task "mg1" is merged. Its factory task is terminal, so it cannot own a new role session. Next: open a new task.',
+    "a merged task refuses a new role session with a terminal-task message",
+    refused,
+  );
+  const after = await readTaskFile(dir, "mg1");
+  record(
+    after.sessions.length === before.sessions.length,
+    "a refused launch records no session",
+    JSON.stringify(after.sessions.map((session) => session.role)),
   );
 });
 
@@ -651,6 +828,8 @@ test("each factory task owns a durable task that settles with it", async () => {
   record(typeof live.id === "number", "the ledger records the anchor task id", JSON.stringify(live.id));
 
   for (const role of ["builder", "verifier", "reviewer"]) await call("launchAgent", { taskId: "anch1", role, task: "do" });
+  // A planner is never approved, so it is still live when the task merges: the merge must close it.
+  await call("launchAgent", { taskId: "anch1", role: "planner", task: "plan" });
   await call("setStatus", { taskId: "anch1", status: "reviewing", commit: "abcdef1" });
   await call("runCheck", { taskId: "anch1" });
   await call("recordApproval", { taskId: "anch1", role: "reviewer", commit: "abcdef1", ok: true });
@@ -663,15 +842,34 @@ test("each factory task owns a durable task that settles with it", async () => {
     "the settled anchor records the status it settled at",
     JSON.stringify(settled.state?.outcome),
   );
+  const mergedPlanner = await waitForRoleSession(dir, "anch1", "planner");
+  record(
+    mergedPlanner?.status === "terminal" &&
+      mergedPlanner.state?.outcome?.status === "completed" &&
+      mergedPlanner.state?.outcome?.result?.role === "planner" &&
+      mergedPlanner.state?.outcome?.result?.ok === true &&
+      mergedPlanner.state?.outcome?.result?.commit === "abcdef1",
+    "merging closes a still-live role session at the merged commit",
+    JSON.stringify(mergedPlanner?.state?.outcome),
+  );
 
   // Abandonment settles too, and a task moved back out of a terminal status gets a new anchor.
   await call("planVerdict", { taskId: "anch2", size: "small", why: "anchor probe" });
+  await call("launchAgent", { taskId: "anch2", role: "reviewer", task: "review" });
   await call("setStatus", { taskId: "anch2", status: "abandoned" });
   const abandoned = await waitForAnchor(dir, "anch2", "terminal");
   record(
     abandoned.state?.outcome?.result?.status === "abandoned",
     "abandoning the factory task settles its anchor",
     JSON.stringify(abandoned.state?.outcome),
+  );
+  const abandonedRole = await waitForRoleSession(dir, "anch2", "reviewer");
+  record(
+    abandonedRole?.status === "terminal" &&
+      abandonedRole.state?.outcome?.status === "aborted" &&
+      abandonedRole.state?.outcome?.reason === "task abandoned",
+    "abandoning closes a live role session as aborted with the reason",
+    JSON.stringify(abandonedRole?.state?.outcome),
   );
   await call("setStatus", { taskId: "anch2", status: "running" });
   const revived = await waitForAnchor(dir, "anch2", "sleeping");
@@ -689,10 +887,34 @@ test("the store reopens in a second process with the same task, approvals and ch
   await call("runCheck", { taskId: "s2p" });
   await call("recordApproval", { taskId: "s2p", role: "reviewer", commit: "abcdef1", ok: true });
   await call("recordApproval", { taskId: "s2p", role: "verifier", commit: "abcdef1", ok: true });
+  // A second process resumes before it reads; leave it no live task to claim or it contends for
+  // the writer lock (see the report's finding). All sessions parked or terminal means quiet.
+  const quiet = await waitForSessionsQuiet(dir, "s2p");
+  record(
+    quiet.length === 3 && quiet.every((session) => session.status === "sleeping" || session.status === "terminal"),
+    "all role sessions are parked or terminal before the second process opens the store",
+    JSON.stringify(quiet.map((session) => `${session.role}:${session.status}`)),
+  );
 
   const res = spawnSync(process.execPath, [PROBE, "read", dir, "s2p"], { encoding: "utf8", env: cleanEnv() });
   record(res.status === 0, "the second process reads the store and exits cleanly", res.stderr || `status ${res.status}`);
-  const out = JSON.parse(String(res.stdout).trim().split("\n").at(-1) || "{}");
+  const out = parseJson(String(res.stdout).trim().split("\n").at(-1) || "{}", "second-process stdout");
+  record(
+    out.sessions?.length === 3 &&
+      out.sessions.every((session) => session.kind === "factory.role") &&
+      out.sessions.map((session) => session.role).join(",") === "builder,verifier,reviewer",
+    "the second process sees every role session and its factory.role task",
+    JSON.stringify(out.sessions?.map((session) => ({ role: session.role, kind: session.kind, status: session.status }))),
+  );
+  const reopenedReviewer = out.sessions?.find((session) => session.role === "reviewer");
+  record(
+    reopenedReviewer?.status === "terminal" &&
+      reopenedReviewer.state?.outcome?.result?.role === "reviewer" &&
+      reopenedReviewer.state?.outcome?.result?.commit === "abcdef1" &&
+      reopenedReviewer.state?.outcome?.result?.ok === true,
+    "the approved role session is terminal with its receipt in the second process",
+    JSON.stringify(reopenedReviewer?.state?.outcome),
+  );
   record(
     out.task?.status === "reviewing" && out.task?.commit === "abcdef1" && out.task?.size === "small",
     "the second process sees the same task, status, size, and commit",
@@ -715,12 +937,12 @@ test("a crash after a commit reopens intact", async () => {
   const dir = workspace();
   const crash = spawnSync(process.execPath, [PROBE, "write", dir, "crash1"], { encoding: "utf8", env: cleanEnv() });
   record(crash.status === 0, "the crashing writer commits and exits without close", crash.stderr || `status ${crash.status}`);
-  const written = JSON.parse(String(crash.stdout).trim().split("\n").at(-1) || "{}");
+  const written = parseJson(String(crash.stdout).trim().split("\n").at(-1) || "{}", "crash writer stdout");
   record(written.task?.status === "reviewing" && written.eventCount === 1, "the writer committed the task and its event", JSON.stringify(written.task?.status));
 
   const read = spawnSync(process.execPath, [PROBE, "read", dir, "crash1"], { encoding: "utf8", env: cleanEnv() });
   record(read.status === 0, "a later process reopens the crashed store", read.stderr || `status ${read.status}`);
-  const out = JSON.parse(String(read.stdout).trim().split("\n").at(-1) || "{}");
+  const out = parseJson(String(read.stdout).trim().split("\n").at(-1) || "{}", "reopen reader stdout");
   record(
     out.task?.status === "reviewing" && out.task?.commit === "abcdef1" && out.task?.why === "durable probe",
     "the committed task is intact after the crash",
@@ -1093,9 +1315,11 @@ test("launch carries the role brief to a registered agent", async () => {
 
   const handedOff = await readTaskFile(dir, "r2");
   record(
-    JSON.stringify(handedOff.dispatched) === JSON.stringify(["builder"]),
-    "a handoff launch still records the dispatch",
-    JSON.stringify(handedOff.dispatched),
+    handedOff.sessions.length === 1 &&
+      handedOff.sessions[0].role === "builder" &&
+      handedOff.sessions[0].launch === "handoff",
+    "a handoff launch still records the role session",
+    JSON.stringify(handedOff.sessions),
   );
 });
 
@@ -1105,14 +1329,14 @@ test("a known launch failure is reported, not retried", async () => {
   const { call, subagentCalls } = harness(dir);
   await call("planVerdict", { taskId: "k1", size: "small", why: "probe" });
   const first = await call("launchAgent", { taskId: "k1", role: "builder", task: "MAKE-IT-FAIL" });
-  record(first.includes("directly with the subagent tool"), "the first failure still hands off a direct launch", first.slice(0, 120));
-  record(first.includes("Dispatch LATCHED for builder"), "the first failure latches the dispatch", first.slice(-260));
+  record(first.includes("Directly with the subagent tool") || first.includes("directly with the subagent tool"), "the first failure still hands off a direct launch", first.slice(0, 120));
+  record(first.includes("Dispatch RECORDED for builder"), "the first failure still records the role session", first.slice(-260));
 
   const attempts = subagentCalls.filter((c) => c.name === "subagent").length;
   const second = await call("launchAgent", { taskId: "k1", role: "verifier", task: "verify" });
   record(
-    second.includes("Dispatch LATCHED for verifier"),
-    "a later launch in the same scope still latches the dispatch",
+    second.includes("Dispatch RECORDED for verifier"),
+    "a later launch in the same scope still records its role session",
     second.slice(0, 80),
   );
   record(
@@ -1343,8 +1567,8 @@ test("runCheck says when no check is configured", async () => {
   await call("planVerdict", { taskId: "rc0", size: "small", why: "probe" });
   const out = await call("runCheck", { taskId: "rc0" });
   record(
-    out.includes("No check configured") && out.includes("rests on the dispatch latch alone"),
-    "runCheck says the gate rests on the dispatch latch",
+    out.includes("No check configured") && out.includes("rests on the recorded role session alone"),
+    "runCheck says the gate rests on the recorded role session",
     out,
   );
   record(out.includes('{"check": {"command": "npm test"}}'), "runCheck shows the exact JSON to add", out);
@@ -1446,7 +1670,7 @@ test("a passing check at the commit allows the verifier approval", async () => {
   );
 });
 
-test("no configured check leaves the verifier gate on the dispatch latch", async () => {
+test("no configured check leaves the verifier gate on the recorded role session", async () => {
   const dir = workspace();
   fakeVerify(dir);
   const { call } = harness(dir);
@@ -1454,8 +1678,8 @@ test("no configured check leaves the verifier gate on the dispatch latch", async
   await call("launchAgent", { taskId: "gv4", role: "verifier", task: "verify" });
   const ok = await call("recordApproval", { taskId: "gv4", role: "verifier", commit: "abcdef1", ok: true });
   record(
-    ok.includes("Recorded verifier approval") && ok.includes("rests on the dispatch latch"),
-    "an unchecked scope allows the approval and says it rests on the dispatch latch",
+    ok.includes("Recorded verifier approval") && ok.includes("rests on the recorded role session"),
+    "an unchecked scope allows the approval and says it rests on the recorded role session",
     ok,
   );
 });
@@ -1642,30 +1866,42 @@ test("ensureWorktree refuses a hostile base", async () => {
   );
 });
 
-test("a nested-spawn failure still latches the dispatch", async () => {
+test("a nested-spawn failure still records the role session", async () => {
   const dir = workspace();
   fakeVerify(dir);
   withCheck(dir);
   const { call, subagentCalls } = harness(dir, { bashResult: checkStub({ commit: "abcdef1" }), subagentFails: true });
-  await call("planVerdict", { taskId: "lat1", size: "small", why: "latch probe" });
+  await call("planVerdict", { taskId: "lat1", size: "small", why: "handoff probe" });
   const first = await call("launchAgent", { taskId: "lat1", role: "builder", task: "build" });
-  record(first.includes("Dispatch LATCHED for builder"), "builder latch survives a nested-spawn failure", first.slice(0, 200));
+  record(first.includes("Dispatch RECORDED for builder"), "builder session survives a nested-spawn failure", first.slice(0, 200));
   const attempts = subagentCalls.filter((c) => c.name === "subagent").length;
   const second = await call("launchAgent", { taskId: "lat1", role: "verifier", task: "verify" });
-  record(second.includes("Dispatch LATCHED for verifier"), "second launch still latches the dispatch", second.slice(0, 80));
+  record(second.includes("Dispatch RECORDED for verifier"), "second launch records its own role session", second.slice(0, 80));
   record(second.includes("directly with the subagent tool"), "second launch still hands off a direct launch", second.slice(0, 120));
   record(
     subagentCalls.filter((c) => c.name === "subagent").length === attempts,
-    "the latched launch never retries the nested path",
+    "the handed-off launch never retries the nested path",
     String(subagentCalls.length),
   );
-  const latched = await readTaskFile(dir, "lat1");
-  record(JSON.stringify(latched.dispatched) === JSON.stringify(["builder", "verifier"]), "both roles stay latched", JSON.stringify(latched.dispatched));
+  const recorded = await readTaskFile(dir, "lat1");
+  record(
+    recorded.sessions.length === 2 &&
+      recorded.sessions.map((session) => session.role).join(",") === "builder,verifier" &&
+      recorded.sessions.every((session) => session.launch === "handoff"),
+    "both roles have their own session, each marked as handed off",
+    JSON.stringify(recorded.sessions),
+  );
   await call("setStatus", { taskId: "lat1", status: "reviewing", commit: "abcdef1" });
   await call("launchAgent", { taskId: "lat1", role: "reviewer", task: "review" });
   await call("runCheck", { taskId: "lat1" });
   const ok = await call("recordApproval", { taskId: "lat1", role: "verifier", commit: "abcdef1", ok: true });
-  record(ok === 'Recorded verifier approval for "lat1" at abcdef1: ok=true.', "verifier approval accepted after a latched dispatch and passing check", ok);
+  record(ok === 'Recorded verifier approval for "lat1" at abcdef1: ok=true.', "verifier approval accepted after a handed-off launch and passing check", ok);
+  const settled = await waitForRoleSession(dir, "lat1", "verifier");
+  record(
+    settled?.status === "terminal" && settled.state?.outcome?.result?.ok === true,
+    "the verifier approval settled its role session",
+    JSON.stringify(settled?.state?.outcome),
+  );
 });
 
 test("cleanupTask is resource-only and keeps the status", async () => {
@@ -1780,7 +2016,7 @@ test("every granted builder skill is referenced in the builder brief", () => {
 });
 
 test("the commit protocol is not registered in pi.skills", () => {
-  const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const pkg = readJson(new URL("../package.json", import.meta.url));
   const skills = Array.isArray(pkg?.pi?.skills) ? pkg.pi.skills : [];
   record(!skills.some((s) => String(s).includes("commit-protocol")), "pi.skills does not register the commit protocol", JSON.stringify(skills));
   record(skills.length >= 1, "pi.skills still registers the shared role skills", String(skills.length));
@@ -1871,7 +2107,7 @@ test("the guard accepts the recorded identity in hook and range mode", async () 
 test("a custom commitScopes set opens its scopes and keeps others closed", async () => {
   const repo = tempGitRepo();
   const cfg = path.join(repo, ".pi", "factory.json");
-  const seeded = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  const seeded = readJson(cfg);
   fs.writeFileSync(cfg, `${JSON.stringify({ ...seeded, commitScopes: ["api", "cli"] }, null, 2)}\n`);
   runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
   fs.writeFileSync(path.join(repo, "MSG"), "feat(api): open the scope\n");
@@ -1913,7 +2149,7 @@ test("absent or invalid commitScopes keeps the default set", async () => {
   const invalid = [[], ["Factory"], [123], "factory", ["", "docs"], ["docs!"], ["docs", 7]];
   for (const bad of invalid) {
     const cfg = path.join(repo, ".pi", "factory.json");
-    const seeded = JSON.parse(fs.readFileSync(cfg, "utf8"));
+    const seeded = readJson(cfg);
     fs.writeFileSync(cfg, `${JSON.stringify({ ...seeded, commitScopes: bad }, null, 2)}\n`);
     fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): still default\n");
     const res = runGuard(["--message-file", path.join(repo, "MSG")], repo);
@@ -2219,7 +2455,7 @@ test("a stale check-commits.sh line is repaired to the running package", async (
     await run("setup-factory");
   });
   const cfg = path.join(repo, ".pi", "factory.json");
-  const config = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  const config = readJson(cfg);
   config.check.command = config.check.command.replace(SANDBOX_CHECK, "/old/package/scripts/check-commits.sh");
   fs.writeFileSync(cfg, `${JSON.stringify(config, null, 2)}\n`);
   const logs = await withLogs(async () => {
@@ -2261,7 +2497,7 @@ test("update with neither recorded nor git identity writes nothing and prints th
   runGit(repo, ["config", "--unset", "user.name"]);
   runGit(repo, ["config", "--unset", "user.email"]);
   const cfg = path.join(repo, ".pi", "factory.json");
-  const seeded = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  const seeded = readJson(cfg);
   delete seeded.identity;
   fs.writeFileSync(cfg, `${JSON.stringify(seeded, null, 2)}\n`);
   const bytes = fs.readFileSync(cfg, "utf8");
@@ -2283,7 +2519,7 @@ test("a non-editable check command is left alone and the range line is printed",
   const repo = existingFactoryRepo();
   runGit(repo, ["config", "core.hooksPath", SANDBOX_HOOKS]); // pre-wired so hooks stay unchanged
   const cfg = path.join(repo, ".pi", "factory.json");
-  const config = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  const config = readJson(cfg);
   config.check = { command: "npm test" };
   config.commitScopes = ["api", "cli", "factory"]; // already recorded, so nothing else changes
   fs.writeFileSync(cfg, `${JSON.stringify(config, null, 2)}\n`);
@@ -2313,7 +2549,7 @@ test("a check script inside a nested repo is protected from the range wiring", a
   runGit(outer, ["commit", "-q", "-m", "feat(factory): seed"]);
   runGit(outer, ["config", "core.hooksPath", SANDBOX_HOOKS]);
   const cfg = path.join(outer, ".pi", "factory.json");
-  const seeded = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  const seeded = readJson(cfg);
   fs.writeFileSync(cfg, `${JSON.stringify({ ...seeded, check: { command: "bash vendor-tool/run.sh" }, commitScopes: ["factory"] }, null, 2)}\n`);
   const bytes = fs.readFileSync(cfg, "utf8");
   const logs = await withLogs(async () => {
@@ -2695,7 +2931,7 @@ test("check-commits.sh fails a bypassed identity and names the offender", async 
 test("check-commits.sh fails an undeclared scope in a custom-scope workspace", async () => {
   const repo = tempGitRepo();
   const cfg = path.join(repo, ".pi", "factory.json");
-  const seeded = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  const seeded = readJson(cfg);
   fs.writeFileSync(cfg, `${JSON.stringify({ ...seeded, commitScopes: ["api"] }, null, 2)}\n`);
   runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
   fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");

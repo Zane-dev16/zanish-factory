@@ -21,6 +21,18 @@ export type LedgerCheck = {
   summary: string;
 };
 export type LedgerBlocker = { what: string; why: string; needed: string; next: string } | null;
+/** How a role session was launched: attempted nested, or handed to the head as a direct launch. */
+export type RoleLaunch = "attempting" | "nested" | "handoff";
+/** One `launchAgent` call: a durable `factory.role` task linked to the factory task's anchor. */
+export type LedgerSession = {
+  role: string;
+  /** Numeric id of the `factory.role` task that records this role's run. */
+  taskId: number;
+  at: string;
+  /** The task's recorded lane when the session opened, so the worker's tree is on the record. */
+  lane: string | null;
+  launch: RoleLaunch;
+};
 export type LedgerTask = {
   status: TaskStatus;
   size: TaskSize | null;
@@ -30,8 +42,8 @@ export type LedgerTask = {
   check: LedgerCheck | null;
   worktreePath: string | null;
   commit: string | null;
-  /** Temporary latch for this ticket; role tasks replace it in durable-dispatch. */
-  dispatched: string[];
+  /** Every role session this factory task opened, in dispatch order. Duplicates are kept. */
+  sessions: LedgerSession[];
   blocker: LedgerBlocker;
   /** Durable `factory.task` tracking this factory task; null until the record is first written. */
   anchorTaskId: number | null;
@@ -44,11 +56,29 @@ export type FactoryLedger = { tasks: Record<string, LedgerTask>; events: LedgerE
 export const LEDGER_KIND = "factory.ledger";
 export const FACTORY_TASK_KIND = "factory.task";
 export const SETTLE_SIGNAL = "factory.settle";
+export const ROLE_TASK_KIND = "factory.role";
+export const ROLE_SETTLE_SIGNAL = "factory.role.settle";
 export const LEDGER_VERSION = 1;
 
 export type FactoryTaskInput = { taskId: string };
 export type FactoryTaskState = { phase: "live" } | { phase: "settle" };
 export type FactoryTaskResult = { status: TaskStatus } | null;
+
+/**
+ * A role session's settle signal. A completed session records `{ role, commit, ok }`; an
+ * aborted one records why it closed (the factory task was abandoned, or the session was
+ * closed from the outside), so no live session outlives its factory task.
+ */
+export type RoleSettleValue = {
+  role: string;
+  close: "completed" | "aborted";
+  commit?: string;
+  ok?: boolean;
+  reason?: string;
+};
+export type RoleTaskInput = { taskId: string; role: string; lane: string | null; at: string; anchorTaskId: number | null };
+export type RoleTaskState = { phase: "live" } | { phase: "settle" };
+export type RoleTaskResult = { role: string; commit: string | null; ok: boolean | null } | null;
 
 /**
  * Everything pi-durable hands a task handler is structurally typed; the durable module
@@ -57,9 +87,14 @@ export type FactoryTaskResult = { status: TaskStatus } | null;
  */
 export type DurableModule = {
   defineDoc: (definition: any) => ConversationDocToken<FactoryLedger>;
-  defineTask: (definition: any) => Task<FactoryTaskInput, FactoryTaskState, FactoryTaskResult, object>;
-  defineSignal: (definition: any) => SignalToken<{ status: string }>;
+  defineTask: (definition: any) => any;
+  defineSignal: (definition: any) => SignalToken<any>;
 };
+
+/** Roles a task launched, in first-launch order, deduplicated: the label the gate still prints. */
+export function taskRoles(task: Pick<LedgerTask, "sessions">): string[] {
+  return [...new Set(task.sessions.map((session) => session.role))];
+}
 
 /** A fresh task record, before any tool has touched it. */
 export function emptyLedgerTask(now: string): LedgerTask {
@@ -72,7 +107,7 @@ export function emptyLedgerTask(now: string): LedgerTask {
     check: null,
     worktreePath: null,
     commit: null,
-    dispatched: [],
+    sessions: [],
     blocker: null,
     anchorTaskId: null,
     updatedAt: now,
@@ -83,6 +118,8 @@ export type FactoryDefinitions = {
   ledger: ConversationDocToken<FactoryLedger>;
   task: Task<FactoryTaskInput, FactoryTaskState, FactoryTaskResult, object>;
   settle: SignalToken<{ status: string }>;
+  role: Task<RoleTaskInput, RoleTaskState, RoleTaskResult, object>;
+  roleSettle: SignalToken<RoleSettleValue>;
 };
 
 /**
@@ -139,5 +176,78 @@ export function defineFactoryDefinitions(durable: DurableModule): FactoryDefinit
     abort: (_task: unknown, runtime: any, context: any) =>
       runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
   });
-  return { ledger, task, settle };
+  const roleSettle = durable.defineSignal({
+    name: ROLE_SETTLE_SIGNAL,
+    version: 1,
+    schema: {
+      type: "object",
+      properties: {
+        role: { type: "string" },
+        close: { type: "string", enum: ["completed", "aborted"] },
+        commit: { type: "string" },
+        ok: { type: "boolean" },
+        reason: { type: "string" },
+      },
+      required: ["role", "close"],
+      additionalProperties: false,
+    },
+  });
+  // A worker role: one task per `launchAgent` call. It owns no process while live: the live
+  // phase commits a signal-only sleep, and the settle phase records the delivered close.
+  const role = durable.defineTask({
+    name: ROLE_TASK_KIND,
+    version: 1,
+    initial: () => ({ phase: "live" }),
+    phases: {
+      live: (_task: unknown, runtime: any, context: any) =>
+        runtime.commit(
+          () => ({
+            status: "sleeping",
+            signals: [roleSettle.key("settle")],
+            checkpoint: { phase: "settle" },
+          }),
+          context,
+        ),
+      settle: async (_task: unknown, runtime: any, context: any) => {
+        const received = await runtime.readSignal(roleSettle, "settle", context);
+        const value = received && "value" in received ? (received.value as RoleSettleValue) : null;
+        if (!value) {
+          await runtime.commit(
+            () => ({
+              status: "terminal",
+              outcome: { status: "aborted", reason: "role session settled without a signal" },
+            }),
+            context,
+          );
+          return;
+        }
+        if (value.close === "aborted") {
+          await runtime.commit(
+            () => ({
+              status: "terminal",
+              outcome: { status: "aborted", reason: value.reason ?? "role session closed" },
+            }),
+            context,
+          );
+          return;
+        }
+        await runtime.commit(
+          () => ({
+            status: "terminal",
+            outcome: {
+              status: "completed",
+              result: { role: value.role, commit: value.commit ?? null, ok: value.ok ?? null },
+            },
+          }),
+          context,
+        );
+      },
+    },
+    abort: (_task: unknown, runtime: any, context: any) =>
+      runtime.commit(
+        () => ({ status: "terminal", outcome: { status: "aborted", reason: "role session aborted" } }),
+        context,
+      ),
+  });
+  return { ledger, task, settle, role, roleSettle };
 }

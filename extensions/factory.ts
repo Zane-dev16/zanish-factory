@@ -7,15 +7,19 @@ import { Type } from "typebox";
 import {
   DurableUnavailableError,
   closeStores,
+  createRoleSession,
   eventTail,
+  markRoleSessionLaunch,
   readLedger,
   readTask,
   resolveScopeDir,
   storePath,
+  taskRoles,
   updateTask,
   type LedgerApproval as Approval,
   type LedgerBlocker as Blocker,
   type LedgerCheck as CheckRun,
+  type LedgerSession,
   type LedgerSnapshot,
   type LedgerTask as Task,
 } from "./durable/index.ts";
@@ -572,8 +576,9 @@ function hasVerificationSkill(scopeDir: string): boolean {
 }
 
 function canMerge(taskId: string, task: Task | null, scopeDir: string): { ok: boolean; reason: string } {
-  const dispatchedLabel = task ? (task.dispatched.length ? task.dispatched.join(", ") : "none") : "none";
-  const disp = `(dispatched: ${dispatchedLabel})`;
+  // The label is the old latch's wording, derived now from the durable role sessions.
+  const roles = task ? taskRoles(task) : [];
+  const disp = `(dispatched: ${roles.length ? roles.join(", ") : "none"})`;
   if (!task) return { ok: false, reason: `Unknown task "${taskId}" ${disp}. Next: ensureWorktree("${taskId}"), then planVerdict("${taskId}","small"|"architecture",why).` };
   if (task.status === "paused") return { ok: false, reason: `Task "${taskId}" is paused ${disp}. Next: setStatus("${taskId}","running"), then canMerge("${taskId}").` };
   if (task.status === "abandoned")
@@ -585,7 +590,7 @@ function canMerge(taskId: string, task: Task | null, scopeDir: string): { ok: bo
       ok: false,
       reason: `Task "${taskId}" has no size verdict ${disp}. Next: planVerdict("${taskId}","small"|"architecture",why).`,
     };
-  if (!task.dispatched.includes("builder"))
+  if (!roles.includes("builder"))
     return { ok: false, reason: `Task "${taskId}" never dispatched a builder ${disp}. Next: launchAgent("${taskId}","builder").` };
   if (task.size === "architecture") {
     if (!planExists(scopeDir, taskId))
@@ -708,7 +713,7 @@ function headSection(scopeDir: string, config: string, taskZero: string): string
     `Factory config: ${config}`,
     `Agreed roles for this repo: ${agreedRoles(config).join(", ")}. Optional roles are opted in for consequential requests; the human can override per request.`,
     `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work: builders and verifiers are refused until that verdict is recorded. Then dispatch each role with launchAgent. A role's approval only counts after you dispatched that role.`,
-    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent records the role dispatch and returns the child launch; a failed spawn does not undo the dispatch; call it once per gated role, then issue the child launch it returns; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never dispatched. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): launchAgent briefs carry that path and runCheck defaults to it, so never run git worktree add yourself and rarely pass cwd. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary. When this repo has a check, a verifier approval needs a passing check at that exact commit, run in the task's recorded lane (runCheck's default).`,
+    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent opens one durable role session per call and returns the child launch; a failed spawn does not close the session; call it once per gated role, then issue the child launch it returns; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never launched. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): launchAgent briefs carry that path and runCheck defaults to it, so never run git worktree add yourself and rarely pass cwd. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary. When this repo has a check, a verifier approval needs a passing check at that exact commit, run in the task's recorded lane (runCheck's default).`,
     `Skill scoping. launchAgent passes each role an explicit skill list and no child inherits the session's shared catalog: builder gets reuse-first, model-the-domain, diagnose-fix, prototype-variants; head gets maintain-factory, addressing-blockers, create-verification; verifier, reviewer, planner, docs-updater, and evaluator get none. When a handoff asks you to issue the child launch yourself, pass exactly the skill value it gives you - never skill:true, never omit it. Catalog isolation is the guarantee: a role-private skill delivered by path never enters the shared skill list, so a child receives it only when a brief names it. It is not a filesystem boundary: a child with read or bash can still find and open the file, from a briefed path or by searching the checkout. Do not claim stronger isolation.`,
     `Commit protocol: ${commitProtocolPath()}. Read it before any commit. It adds the recorded factory identity (the guard compares git config and every commit against the identity in .pi/factory.json), the per-workspace scope set (commitScopes in that same config, defaulting to factory, docs, agents, skills), the local hook, and the pre-merge range check to the identity and message standards of /root/.agents/skills/standard-commit/SKILL.md. Builders get this same path in their launch brief.`,
     `Code tasks open PRs and merge with gh without routine permission prompts.`,
@@ -843,7 +848,7 @@ export default function factory(pi: ExtensionAPI): void {
       const task = await readTask(ctx.cwd, params.taskId);
       if (task && (task.status === "paused" || task.status === "abandoned"))
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
-      if (task?.size && task.size !== params.size && task.dispatched.some((r) => r === "builder" || r === "verifier"))
+      if (task?.size && task.size !== params.size && taskRoles(task).some((role) => role === "builder" || role === "verifier"))
         return textResult(
           `Refused: "${params.taskId}" already dispatched a ${task.size === "architecture" ? "builder" : "builder"} under a "${task.size}" verdict. A verdict cannot shrink after build work starts.`,
           { taskId: params.taskId, size: task.size },
@@ -879,6 +884,13 @@ export default function factory(pi: ExtensionAPI): void {
       const current = await readTask(ctx.cwd, params.taskId);
       if (current && (current.status === "paused" || current.status === "abandoned"))
         return textResult(`Refused: task "${params.taskId}" is ${current.status}.`, { taskId: params.taskId });
+      // A merged task's anchor is terminal, and a terminal task cannot own new work. Refuse before
+      // opening a session rather than fail the commit with a raw owner error.
+      if (current?.status === "merged")
+        return textResult(
+          `Refused: task "${params.taskId}" is merged. Its factory task is terminal, so it cannot own a new role session. Next: open a new task.`,
+          { taskId: params.taskId, role: params.role },
+        );
       if ((params.role === "builder" || params.role === "verifier") && !hasVerificationSkill(ctx.cwd))
         return textResult(
           `Refused: no verification skill for ${ctx.cwd}. Generate one with the create-verification skill first. Expected ${path.join(ctx.cwd, ".pi", "skills")}/verify-*/SKILL.md.`,
@@ -894,10 +906,43 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: this request is architecture-sized and has no plan for "${params.taskId}". Launch the planner first. Expected ${planPath(ctx.cwd, params.taskId)}.`,
           { taskId: params.taskId, role: params.role },
         );
-      // A handoff the head must issue itself still counts: the head issues it right after.
-      const recorded = current?.dispatched.includes(params.role)
-        ? current
-        : (await updateTask(ctx.cwd, params.taskId, (t) => { if (!t.dispatched.includes(params.role)) t.dispatched.push(params.role); })).task;
+      // One durable role session per call, opened before the spawn attempt: a failed spawn still
+      // leaves the role legally dispatched, and every call keeps its own session (no dedupe).
+      const knownHandoff = childLaunchFails.has(resolveScopeDir(ctx.cwd));
+      let session: LedgerSession;
+      let recorded: Task;
+      try {
+        const created = await createRoleSession(
+          ctx.cwd,
+          params.taskId,
+          params.role,
+          current?.worktreePath ?? null,
+          knownHandoff ? "handoff" : "attempting",
+        );
+        session = created.session;
+        recorded = created.task;
+      } catch (error) {
+        if (error instanceof DurableUnavailableError) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        // Only the ownership refusal this tool can explain becomes a terminal-task refusal;
+        // any other failure is a real error and must not be dressed up as a closed task.
+        if (!/^Task owner \d+ (is |does not exist)/.test(message)) throw error;
+        return textResult(
+          `Refused: no role session could be opened for ${params.role} on "${params.taskId}" (${message}). A terminal or closed factory task cannot take new work; the launch was not dispatched.`,
+          { taskId: params.taskId, role: params.role },
+        );
+      }
+      const roles = taskRoles(recorded);
+      // Delivery mode is bookkeeping on the already-durable session; a failed note never fails the launch.
+      const markLaunch = async (launch: "nested" | "handoff") => {
+        if (session.launch === launch) return;
+        try {
+          await markRoleSessionLaunch(ctx.cwd, params.taskId, session.taskId, launch);
+          session.launch = launch;
+        } catch {
+          // the session exists; only the delivery label is missing
+        }
+      };
       const agentName = subagentName(ctx.cwd);
       const brief = roleBrief(params.role);
       const plan = ROLE_SKILLS[params.role] ?? { skills: false, protocol: false };
@@ -922,10 +967,18 @@ export default function factory(pi: ExtensionAPI): void {
       const missing = brief ? "" : ` (no role brief found for ${params.role})`;
       const skillInstruction = `skill=${JSON.stringify(skillValue)}`;
       const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, ${skillInstruction}, and this exact task text:\n\n${composed}`;
-      const details = { taskId: params.taskId, role: params.role, dispatched: recorded.dispatched, directLaunch: { agent: agentName, task: composed, skill: skillValue } };
+      const details = {
+        taskId: params.taskId,
+        role: params.role,
+        dispatched: roles,
+        session: { role: session.role, taskId: session.taskId },
+        directLaunch: { agent: agentName, task: composed, skill: skillValue },
+      };
       // A child already failed in this process for this scope: retrying spends turns on a known wall.
-      if (childLaunchFails.has(resolveScopeDir(ctx.cwd)))
-        return textResult(`Nested spawn path unavailable in this process. Dispatch LATCHED for ${params.role}: approvals from this role are legal now. Do not retry the nested path; issue the direct launch below. ${handoff}`, details);
+      if (knownHandoff) {
+        await markLaunch("handoff");
+        return textResult(`Nested spawn path unavailable in this process. Dispatch RECORDED for ${params.role}: the durable role session is open, so approvals from this role are legal now. Do not retry the nested path; issue the direct launch below. ${handoff}`, details);
+      }
       try {
         // Foreground: the head needs the verdict in hand, and background children are a host
         // capability that can be missing. A blocked launch reports the raw result instead of nothing.
@@ -936,11 +989,13 @@ export default function factory(pi: ExtensionAPI): void {
           // here, and the handoff below is the design rather than a workaround. The head issues the
           // exact launch itself.
           childLaunchFails.add(resolveScopeDir(ctx.cwd));
+          await markLaunch("handoff");
           return textResult(
-            `Nested launch unavailable (${toolText(outcome) || "no message"}). Dispatch LATCHED for ${params.role}: the dispatch is recorded before the spawn attempt, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`,
+            `Nested launch unavailable (${toolText(outcome) || "no message"}). Dispatch RECORDED for ${params.role}: the durable role session is open, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`,
             details,
           );
         }
+        await markLaunch("nested");
         const out = toolText(outcome) || "no text result";
         return textResult(`Launched ${params.role} via ${agentName}${missing} for "${params.taskId}": ${out}`, {
           taskId: params.taskId,
@@ -948,7 +1003,8 @@ export default function factory(pi: ExtensionAPI): void {
         });
       } catch (e: any) {
         childLaunchFails.add(resolveScopeDir(ctx.cwd));
-        return textResult(`Nested launch unavailable (${e?.message ?? "no message"}). Dispatch LATCHED for ${params.role}: the dispatch is recorded before the spawn attempt, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`, details);
+        await markLaunch("handoff");
+        return textResult(`Nested launch unavailable (${e?.message ?? "no message"}). Dispatch RECORDED for ${params.role}: the durable role session is open, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`, details);
       }
     },
   }));
@@ -984,7 +1040,7 @@ export default function factory(pi: ExtensionAPI): void {
       } catch {
         // no lane directory yet: create it below
       }
-      if (!ctx.tools.map((t) => t.name).includes("bash"))
+      if (!ctx.tools.map((t: any) => t.name).includes("bash"))
         return textResult(
           `No bash tool in this session. Open the lane manually: git worktree add '${safeQuote(lane)}' -B '${safeQuote(branch)}' <base>. Nothing recorded.`,
           { taskId: params.taskId },
@@ -1147,7 +1203,7 @@ export default function factory(pi: ExtensionAPI): void {
       const command = checkCommand(ctx.cwd);
       if (!command)
         return textResult(
-          `No check configured for ${ctx.cwd}. The verifier gate therefore rests on the dispatch latch alone. Add {"check": {"command": "npm test"}} to ${configPath(ctx.cwd)} to require a passing check at the approved commit.`,
+          `No check configured for ${ctx.cwd}. The verifier gate therefore rests on the recorded role session alone. Add {"check": {"command": "npm test"}} to ${configPath(ctx.cwd)} to require a passing check at the approved commit.`,
           { taskId: params.taskId, configured: false },
         );
       const cwd = params.cwd ?? task.worktreePath ?? ctx.cwd;
@@ -1253,8 +1309,11 @@ export default function factory(pi: ExtensionAPI): void {
         return textResult(`Refused: "${params.commit}" is not a git commit (7 to 40 hex characters).`, {
           taskId: params.taskId,
         });
-      // Anti-self-review latch: an approval only counts from a role the head actually dispatched.
-      if (!task.dispatched.includes(params.role))
+      // Anti-self-review gate: an approval only counts from a role the head actually launched.
+      // The newest session is the one this approval closes; a terminal one keeps its receipt.
+      const sessions = task.sessions.filter((session) => session.role === params.role);
+      const newest = sessions.at(-1);
+      if (!newest)
         return textResult(
           `Refused: role "${params.role}" was never dispatched for task "${params.taskId}". Dispatch it with launchAgent before approving its work.`,
           { taskId: params.taskId, role: params.role },
@@ -1270,16 +1329,27 @@ export default function factory(pi: ExtensionAPI): void {
             { taskId: params.taskId, role: params.role, commit: params.commit },
           );
       }
-      await updateTask(ctx.cwd, params.taskId, (t) => {
-        t.approvals = t.approvals.filter((a) => a.role !== params.role);
-        t.approvals.push({ role: params.role, commit: params.commit, ok: params.ok });
-      });
-      const latchNote =
+      await updateTask(
+        ctx.cwd,
+        params.taskId,
+        (t) => {
+          t.approvals = t.approvals.filter((a) => a.role !== params.role);
+          t.approvals.push({ role: params.role, commit: params.commit, ok: params.ok });
+        },
+        {
+          // Same commit: the approval and the role session's terminal receipt land together.
+          settleSession: {
+            taskId: newest.taskId,
+            value: { role: params.role, close: "completed", commit: params.commit, ok: params.ok },
+          },
+        },
+      );
+      const sessionNote =
         params.role === "verifier" && params.ok === true && !configuredCheck
-          ? ` This approval rests on the dispatch latch because no check is configured for this scope.`
+          ? ` This approval rests on the recorded role session because no check is configured for this scope.`
           : "";
       return textResult(
-        `Recorded ${params.role} approval for "${params.taskId}" at ${params.commit}: ok=${params.ok}.${latchNote}`,
+        `Recorded ${params.role} approval for "${params.taskId}" at ${params.commit}: ok=${params.ok}.${sessionNote}`,
         { taskId: params.taskId, role: params.role, commit: params.commit, ok: params.ok },
       );
     },
@@ -1332,7 +1402,7 @@ export default function factory(pi: ExtensionAPI): void {
       if (target) {
         if (!isWorktreePathSafe(target))
           return textResult(`Refused: invalid worktree path "${target}".`, { taskId: params.taskId });
-        if (ctx.tools.map((t) => t.name).includes("bash")) {
+        if (ctx.tools.map((t: any) => t.name).includes("bash")) {
           const dir = safeQuote(ctx.cwd);
           const wt = safeQuote(target);
           const outcome = await ctx.executeTool("bash", {
@@ -1475,7 +1545,7 @@ export default function factory(pi: ExtensionAPI): void {
 
   pi.registerCommand("factory", {
     description: "Toggle factory mode (on | off | status | tasks). Every message then runs through the head.",
-    handler: async (args, ctx) => {
+    handler: async (args: any, ctx: any) => {
       const cmd = args.trim().toLowerCase();
       if (cmd === "status") {
         emit(ctx, `Factory mode ${modeOn ? "on" : "off"} for ${ctx.cwd}. Durable store: ${storePath(ctx.cwd)}.`);
@@ -1517,7 +1587,7 @@ export default function factory(pi: ExtensionAPI): void {
           }
           emit(
             ctx,
-            `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, dispatched: ${t.dispatched.length ? t.dispatched.join(", ") : "none"}, ${
+            `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, dispatched: ${taskRoles(t).length ? taskRoles(t).join(", ") : "none"}, ${
               t.status === "merged" || t.status === "abandoned"
                 ? "closed"
                 : `missing: ${missingApprovals(t, ctx.cwd).join(", ") || "none"}`
@@ -1542,7 +1612,7 @@ export default function factory(pi: ExtensionAPI): void {
 
   pi.registerCommand("setup-factory", {
     description: "Create or update the factory in this directory",
-    handler: async (_args, ctx) => {
+    handler: async (_args: any, ctx: any) => {
       if (factoryExists(ctx.cwd)) {
         await updateFactory(ctx);
         return;
@@ -1633,7 +1703,7 @@ async function createFactory(
     ctx,
     facts.check
       ? `Check recorded: ${facts.check}. A verifier approval now needs a passing runCheck at that exact commit.`
-      : `No check found (no scripts/prove.sh, no package.json test script), so the verifier gate stays on the dispatch latch.`,
+      : `No check found (no scripts/prove.sh, no package.json test script), so the verifier gate stays on the recorded role session.`,
   );
   if (facts.check && rangeWiring) {
     if (rangeWiring.action === "appended" || rangeWiring.action === "replaced")

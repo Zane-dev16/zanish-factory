@@ -36,7 +36,7 @@ Track tasks with `setStatus(taskId, status)`. Statuses are running, verifying, r
 
 Enforce with `canMerge(taskId)` before any merge, and call `mergeTask(taskId)` only after the commit is actually on the base branch. `mergeTask` verifies reachability and refuses otherwise, so a status flip can never stand in for a merge git never did. Review approval is the merge minimum. Flows that include verification require both reviewer and verifier approvals. Architecture-sized work also needs a docs-updater approval, because a plan and a public surface both changed. Each approval records the exact commit it covers. New commits invalidate stale approvals. Never report success while required approvals are missing or failures stand.
 
-When `.pi/factory.json` configures a `check`, a verifier approval needs a passing `runCheck(taskId)` at that exact commit, run in the task's recorded lane (runCheck's default). A check that ran on a dirty tree proves nothing about the commit. With no check configured, the verifier gate rests on the dispatch latch alone.
+When `.pi/factory.json` configures a `check`, a verifier approval needs a passing `runCheck(taskId)` at that exact commit, run in the task's recorded lane (runCheck's default). A check that ran on a dirty tree proves nothing about the commit. With no check configured, the verifier gate rests on the recorded role session alone.
 
 ## Cleanup
 

@@ -8,6 +8,9 @@ import {
   type FactoryTaskInput,
   type FactoryTaskResult,
   type FactoryTaskState,
+  type RoleTaskInput,
+  type RoleTaskResult,
+  type RoleTaskState,
 } from "./definitions.ts";
 
 /**
@@ -75,7 +78,7 @@ async function loadRuntime(): Promise<DurableRuntime> {
     const durableModule = durable as any;
     const definitions = defineFactoryDefinitions(durableModule);
     const registry = durableModule.createRegistry();
-    registry.install({ name: "factory", tasks: [definitions.task] });
+    registry.install({ name: "factory", tasks: [definitions.task, definitions.role] });
     return {
       durable: durableModule,
       sqlite: sqlite as any,
@@ -181,4 +184,4 @@ export async function closeStores(): Promise<void> {
 }
 
 /** Task input type re-exported for readers of the module. */
-export type { FactoryTaskInput, FactoryTaskResult, FactoryTaskState };
+export type { FactoryTaskInput, FactoryTaskResult, FactoryTaskState, RoleTaskInput, RoleTaskResult, RoleTaskState };

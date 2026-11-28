@@ -1,24 +1,47 @@
-import type { LedgerEvent, LedgerTask, FactoryLedger, TaskStatus } from "./definitions.ts";
-import { emptyLedgerTask } from "./definitions.ts";
+import type {
+  FactoryDefinitions,
+  FactoryLedger,
+  LedgerEvent,
+  LedgerSession,
+  LedgerTask,
+  RoleLaunch,
+  RoleSettleValue,
+  TaskStatus,
+} from "./definitions.ts";
+import { emptyLedgerTask, taskRoles } from "./definitions.ts";
 import { storeFor, resolveScopeDir, storePath, DurableUnavailableError, INSTALL_LINE, closeStores } from "./store.ts";
 
 /**
  * Ledger operations. Every mutating factory tool goes through `updateTask`, which writes the
  * ledger document, the task entry, its anchor task, and the event in ONE `conversation.commit`:
  * a status, an approval, the event, and the anchor settle either all land or none do.
+ *
+ * Mapping: the head is the scope ledger conversation; a task's lane is its recorded worktree;
+ * a worker role is one `factory.role` task owned by the task's `factory.task` anchor.
  */
-export type { LedgerApproval, LedgerBlocker, LedgerCheck, LedgerEvent, LedgerTask, FactoryLedger, TaskStatus, TaskSize, ApprovalRole } from "./definitions.ts";
-export { DurableUnavailableError, INSTALL_LINE, closeStores, resolveScopeDir, storeFor, storePath };
+export type { LedgerApproval, LedgerBlocker, LedgerCheck, LedgerEvent, LedgerTask, FactoryLedger, TaskStatus, TaskSize, ApprovalRole, LedgerSession, RoleLaunch, RoleSettleValue } from "./definitions.ts";
+export { DurableUnavailableError, INSTALL_LINE, closeStores, resolveScopeDir, storeFor, storePath, taskRoles };
 
 export type LedgerSnapshot = FactoryLedger;
 
-export type TaskChange = (task: LedgerTask) => void | Promise<void>;
+export type TaskChangeContext = {
+  /** The commit's transaction, so a change can create owned work before the commit closes. */
+  tx: any;
+  /** Live `factory.task` anchor for this commit; role sessions attach to it as owned children. */
+  anchorTaskId: number;
+  roleTask: FactoryDefinitions["role"];
+};
+export type TaskChange = (task: LedgerTask, context: TaskChangeContext) => void | Promise<void>;
 export type TaskEvent = { kind: string; commit?: string | null; note?: string };
+/** One live role session to settle in this commit, carrying the value its own task records. */
+export type SessionSignal = { taskId: number; value: RoleSettleValue };
 export type UpdateOptions = {
   /** Event appended to the ledger list in the same commit. */
   event?: TaskEvent;
   /** Status delivered to the anchor task in the same commit; the anchor then completes. */
   settle?: TaskStatus;
+  /** Settle this role session in the same commit (recordApproval). A terminal one is kept as is. */
+  settleSession?: SessionSignal;
 };
 export type UpdateResult = { task: LedgerTask; eventCount: number };
 
@@ -28,16 +51,30 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-// Drafts are Chord proxies with their own ops; a commit result is handed back as plain JSON.
+// Drafts are Chord proxies with their own ops; JSON round-trips them into plain data. The input
+// is always JSON.stringify's own output, but a non-plain value is reported instead of escaping
+// as a parser error.
 function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+  try {
+    return JSON.parse(JSON.stringify(value)) as T;
+  } catch (error) {
+    throw new Error(`Factory ledger value is not plain JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** A ledger written before role sessions existed has no `sessions` list; treat it as empty. */
+function normalizeTask(task: LedgerTask): void {
+  if (!Array.isArray(task.sessions)) task.sessions = [];
 }
 
 /** Committed ledger for a scope; an untouched scope reads as the empty ledger, writing nothing. */
 export async function readLedger(scopeDir: string): Promise<LedgerSnapshot> {
   const store = await storeFor(scopeDir);
   const snapshot = await store.harness.snapshot(store.runtime.definitions.ledger, store.root.id, store.runtime.context);
-  return snapshot ? clone(snapshot as FactoryLedger) : { tasks: {}, events: [] };
+  const ledger = snapshot ? clone(snapshot as FactoryLedger) : { tasks: {}, events: [] };
+  if (!ledger.tasks) ledger.tasks = {};
+  for (const task of Object.values(ledger.tasks)) normalizeTask(task);
+  return ledger;
 }
 
 export async function readTask(scopeDir: string, taskId: string): Promise<LedgerTask | null> {
@@ -65,8 +102,9 @@ export function eventTail(ledger: LedgerSnapshot, taskId: string, n = 20): strin
 
 /**
  * Apply `change` to one task in a single commit: the ledger write, the anchor creation when the
- * task is new, the optional settle signal, and the optional event are stored together. The
- * callback runs against the transaction's own draft, so it reads what the commit will write.
+ * task is new, the optional anchor settle, the optional role-session settles, and the optional
+ * event are stored together. The callback runs against the transaction's own draft, so it reads
+ * what the commit will write, and it may create owned work (a role session) under the anchor.
  */
 export async function updateTask(
   scopeDir: string,
@@ -75,30 +113,67 @@ export async function updateTask(
   options: UpdateOptions = {},
 ): Promise<UpdateResult> {
   const store = await storeFor(scopeDir);
-  const { ledger, task: factoryTask, settle } = store.runtime.definitions;
+  const { ledger, task: factoryTask, settle, role: roleTask, roleSettle } = store.runtime.definitions;
   return store.root.commit(
     async (tx: any) => {
       const doc = (await tx.doc(ledger, store.root.id)) as FactoryLedger;
       // Assign, then read back through the draft: only the draft proxy records ops, so mutating
       // a locally built object would be visible now and gone after the next open.
       if (!doc.tasks[taskId]) doc.tasks[taskId] = emptyLedgerTask(nowIso());
+      normalizeTask(doc.tasks[taskId]);
       const task = doc.tasks[taskId];
       // A terminal anchor cannot be revived, so a task moved back out of a terminal status gets
       // a new one. The record is read before any table write, as tx.signal() requires.
       const anchor = task.anchorTaskId ? await tx.task(task.anchorTaskId) : undefined;
       const anchorTerminal = anchor?.state?.status === "terminal";
-      // tx.signal() reads the task table, so it must run before this commit's first table write.
-      if (options.settle && task.anchorTaskId && !anchorTerminal) {
-        try {
-          await tx.signal(task.anchorTaskId, settle, "settle", { status: options.settle });
-        } catch {
-          // an anchor that is already terminal refuses the signal; the ledger write still stands
+      // Create the anchor before the change, so the change can attach owned work to it. The
+      // revival branch is also re-checked after the change: a task moved out of a terminal status
+      // needs its new anchor, and that decision depends on the status the change writes.
+      const anchorNeedsCreate = !task.anchorTaskId || (anchorTerminal && !TERMINAL_STATUSES.has(task.status));
+      // tx.signal() stages a table write, so every target is read first and every delivery is
+      // issued before any other table write. Concurrent delivery is what lets several sessions
+      // close in this one commit (front-loaded via Promise.all, as tx.signal() itself notes).
+      const targets: { taskId: number; token: any; key: string; value: unknown }[] = [];
+      if (options.settle && task.anchorTaskId && !anchorTerminal)
+        targets.push({ taskId: task.anchorTaskId, token: settle, key: "settle", value: { status: options.settle } });
+      if (options.settleSession)
+        targets.push({ taskId: options.settleSession.taskId, token: roleSettle, key: "settle", value: options.settleSession.value });
+      // A terminal factory task closes its live role sessions in this commit: merged records a
+      // completed session at the merged commit, abandoned records the abort and its reason.
+      if (options.settle === "merged" || options.settle === "abandoned") {
+        for (const session of task.sessions) {
+          const value: RoleSettleValue =
+            options.settle === "merged"
+              ? { role: session.role, close: "completed", ok: true, ...(task.commit ? { commit: task.commit } : {}) }
+              : { role: session.role, close: "aborted", reason: "task abandoned" };
+          targets.push({ taskId: session.taskId, token: roleSettle, key: "settle", value });
         }
       }
-      await change(task);
-      task.updatedAt = nowIso();
+      if (targets.length) {
+        const records = await Promise.all(targets.map((target) => tx.task(target.taskId)));
+        const live = targets.filter((_target, index) => {
+          const record = records[index];
+          return (
+            record !== undefined &&
+            record.state.status !== "terminal" &&
+            record.state.status !== "completing" &&
+            !record.abortRequested
+          );
+        });
+        // A target that closed between the read and this commit is skipped, not an error: the
+        // ledger write still stands and a re-approval keeps its durable receipt.
+        await Promise.all(live.map((target) => tx.signal(target.taskId, target.token, target.key, target.value).catch(() => null)));
+      }
       let createdAnchor: number | null = null;
-      if (!task.anchorTaskId || (anchorTerminal && !TERMINAL_STATUSES.has(task.status))) {
+      if (anchorNeedsCreate) {
+        task.anchorTaskId = await tx.createTask(factoryTask, { taskId }, { ownership: { kind: "conversation" } });
+        createdAnchor = task.anchorTaskId;
+      }
+      await change(task, { tx, anchorTaskId: task.anchorTaskId as number, roleTask });
+      task.updatedAt = nowIso();
+      // The revival branch only applies when this commit did not already create the anchor: a
+      // terminal anchor and a status the change writes as live needs a fresh one, once.
+      if (!createdAnchor && (!task.anchorTaskId || (anchorTerminal && !TERMINAL_STATUSES.has(task.status)))) {
         task.anchorTaskId = await tx.createTask(factoryTask, { taskId }, { ownership: { kind: "conversation" } });
         createdAnchor = task.anchorTaskId;
       }
@@ -119,11 +194,53 @@ export async function updateTask(
     // (tx.signal() reads the table first), so it delivers the signal in a commit of its own.
     if (options.settle && result.createdAnchor) {
       try {
-        await store.harness.signal(result.createdAnchor, settle, "settle", { status: options.settle }, store.runtime.context);
+        await store.harness.signal(result.createdAnchor as any, settle, "settle", { status: options.settle }, store.runtime.context);
       } catch {
         // the anchor is already terminal or gone; the ledger status stands either way
       }
     }
     return { task: result.task, eventCount: result.eventCount };
+  });
+}
+
+export type CreatedRoleSession = { task: LedgerTask; session: LedgerSession };
+
+/**
+ * Open one role session for a `launchAgent` call: a `factory.role` task owned by the factory
+ * task's live anchor, recorded on the ledger task in the same commit. The session exists before
+ * the spawn attempt, so a failed spawn still leaves the role legally dispatched.
+ */
+export async function createRoleSession(
+  scopeDir: string,
+  taskId: string,
+  role: string,
+  lane: string | null,
+  launch: RoleLaunch,
+): Promise<CreatedRoleSession> {
+  const at = nowIso();
+  let session: LedgerSession | null = null;
+  const result = await updateTask(scopeDir, taskId, async (task, context) => {
+    const roleTaskId = await context.tx.createTask(
+      context.roleTask,
+      { taskId, role, lane, at, anchorTaskId: context.anchorTaskId },
+      { ownership: { kind: "task", taskId: context.anchorTaskId } },
+    );
+    session = { role, taskId: roleTaskId, at, lane, launch };
+    task.sessions.push(session);
+  });
+  if (!session) throw new Error(`No role session was created for "${taskId}" (${role}).`);
+  return { task: result.task, session };
+}
+
+/** Record how a session was delivered: a nested spawn, or the direct launch handed to the head. */
+export async function markRoleSessionLaunch(
+  scopeDir: string,
+  taskId: string,
+  sessionTaskId: number,
+  launch: RoleLaunch,
+): Promise<void> {
+  await updateTask(scopeDir, taskId, (task) => {
+    const session = task.sessions.find((entry) => entry.taskId === sessionTaskId);
+    if (session) session.launch = launch;
   });
 }

@@ -18,7 +18,12 @@ function fail(message) {
 const [command, scopeArg, taskId = "probe"] = process.argv.slice(2);
 if (!command || !scopeArg) fail("usage: durable-probe.mjs write|read <scope-dir> [task-id]");
 const scopeDir = path.resolve(scopeArg);
-const durable = await import(new URL(`file://${DURABLE}`).href);
+let durable;
+try {
+  durable = await import(new URL(`file://${DURABLE}`).href);
+} catch (error) {
+  fail(`cannot load the durable module at ${DURABLE}: ${error instanceof Error ? error.message : String(error)}`);
+}
 
 if (command === "write") {
   const commit = "abcdef1";
@@ -55,8 +60,16 @@ if (command === "write") {
 if (command === "read") {
   const task = await durable.readTask(scopeDir, taskId);
   const ledger = await durable.readLedger(scopeDir);
+  // Role sessions are separate durable tasks; read them too, so a second process proves the
+  // worker records, not just the ids the ledger copied.
+  const store = await durable.storeFor(scopeDir);
+  const sessions = [];
+  for (const session of task?.sessions ?? []) {
+    const record = await store.harness.getTask(session.taskId, store.runtime.context);
+    sessions.push({ ...session, kind: record?.kind, status: record?.state?.status, state: record?.state });
+  }
   process.stdout.write(
-    `${JSON.stringify({ task, events: ledger.events.filter((event) => event.taskId === taskId) })}\n`,
+    `${JSON.stringify({ task, events: ledger.events.filter((event) => event.taskId === taskId), sessions })}\n`,
   );
   await durable.closeStores();
   process.exit(0);
