@@ -1,0 +1,121 @@
+# Durable factory engine
+
+The factory keeps task state in `@earendil-works/pi-durable` 1.6.0. This document is the shipped
+model for operators and verifiers; the package gate and the acceptance evidence are the proof.
+
+## Authority split
+
+One authority per fact:
+
+| Fact | Authority | Notes |
+| --- | --- | --- |
+| Task lifecycle, size, approvals, check, lane, role sessions, events | `<scope>/.pi/factory/durable/factory.sqlite` (WAL sidecars) | One pi-durable ledger per scope. Written only by the factory tools. |
+| Commits, branches, worktrees, base-branch ancestry | git | `mergeTask` confirms the approved SHA is on the recorded base; `ensureWorktree` reads the branch tip; `cleanupTask` proves the worktree is gone. |
+| Model turns and chat | Pi sessions | The durable `Harness` is opened with a providerless `createModels()` (empty catalog) and never generates. |
+| Writes to the ledger | Factory tools only | No agent writes task state by hand; there is no JSON, markdown, or dual-write fallback. |
+
+Mapping: the **head** is the scope ledger conversation; a **lane** is the task's one `lane`
+record (path, branch, base, tip, state); a **worker** is one `factory.role` session.
+
+## Task state
+
+- Store: `<scope>/.pi/factory/durable/factory.sqlite` (plus `-wal`/`-shm`). Created on first
+  factory call; `.pi` is untracked, so state is never committed.
+- The engine writes no per-task markdown log. `setStatus` pause/resume reads the last 20 ledger
+  events plus `git log --oneline -5`.
+- The pre-rebase per-task JSON path is no longer read or written. There is no migration, no
+  compatibility reader, and no dual write. Old files left in a checkout are inert and safe to
+  delete; `/factory tasks` reads only the durable store.
+
+## Role sessions and the merge gate
+
+- Every `launchAgent` call opens one `factory.role` session before the spawn attempt, owned by
+  the task's `factory.task` anchor. The session sleeps on a signal while live and records a
+  terminal outcome (role, commit, ok) when it settles.
+- `recordApproval` requires a session for that role and settles the newest live one in the same
+  commit. A terminal session with the same verdict is idempotent; a different commit or `ok`
+  needs a new role run. `ok:false` is a valid verdict.
+- `canMerge` re-reads the approval's `sessionTaskId`: the session must exist, be terminal, and
+  match this task, role, owner/anchor, commit, and `ok:true`. A bare approval, a live session, a
+  receipt borrowed from another task, or a mismatched verdict is refused.
+- A verifier approval still needs the configured check to have passed at that exact commit,
+  recorded by `runCheck` in the task's lane on a clean tree. Architecture-sized work also needs a
+  docs-updater receipt. `merged` and `abandoned` close live sessions; `paused` leaves them.
+- Tool names and parameters are unchanged from the pre-rebase factory.
+
+## Lanes
+
+- One `lane` record per task: path, branch, base branch/commit, last observed tip, and state
+  (`live`, `dead`, `removed`). The base is recorded on the first successful open and never
+  silently changed.
+- `ensureWorktree` probes git rather than trusting a directory. A live worktree on the expected
+  branch is refreshed. A missing lane with an existing branch is recorded `dead` and resumed at
+  the branch tip with a plain `git worktree add <lane> <branch>`: no `-B`, no force. Only the
+  lane's own stale registration is pruned. A stale directory, wrong branch, foreign repository,
+  or branch checked out elsewhere is recorded dead and refused untouched.
+- `runCheck` refuses a missing, dead, wrong-branch, or foreign lane instead of measuring the
+  scope directory.
+- `cleanupTask` records the final tip, prunes, and records `removed` only when the path is
+  actually gone. A survivor is recorded `dead` and reported as incomplete. Status is preserved;
+  terminal tasks also close any stray live session.
+- `mergeTask` uses the recorded base unless an explicit base is passed (a conflicting base is
+  refused), verifies the commit is on it, records the merge event, and flips the status.
+
+## Install and pin
+
+- Run `npm install` in the package checkout. If pi-durable is missing, every tool fails closed
+  with the install line (`npm install @earendil-works/pi-durable@1.6.0`) and nothing falls back
+  to another store.
+- `package.json` pins `@earendil-works/pi-durable` **1.6.0**. This build used the vendored 1.6.0
+  tree because the registry was unreachable at build time; the registry was not verified, and
+  there is no lockfile. 1.6.1 is published but unverified here. Bump the pin manually after
+  reading pi-durable's CHANGELOG Breaking Changes and rerunning the gate; never auto-update.
+- The providerless harness is proven by `scripts/durable-probe.mjs` and the verifier probes
+  (`planVerdict` + `canMerge` with zero providers). The gate suite does not yet include that
+  providerless case.
+
+## Acceptance (2026-11-28)
+
+Two full dummy-repo E2Es from clean, then one real task, all on the new engine. The dummy runs
+loaded the rebase checkout with `pi -e <rebase>/extensions/factory.ts` and used top-level
+builder/verifier/reviewer processes because the nested subagent path is unavailable.
+
+- **Run 1, `/tmp/durable-acc1`:** setup `951f8c2`, task zero generated `verify-greet`, builder
+  `87759dc`, verifier VERIFIED, `runCheck` clean at the exact commit, reviewer APPROVE,
+  `canMerge`, fast-forward to `main`, `mergeTask`, `cleanupTask`; `./test.sh` 4 PASS.
+- **Run 2, `/tmp/durable-acc2`:** setup `2c027a6`, builder `607f975`, verifier VERIFIED,
+  `runCheck` clean, reviewer APPROVE, fast-forward, `mergeTask` (recorded base `main`),
+  `cleanupTask`; `./test.sh` 5 PASS.
+- **Real task `durable-lane-repair`:** `65c6342` + `a167f1c` on `factory/durable-rebase`; gate
+  **154 static / 509 behavioral**, verifier VERIFIED, reviewer APPROVE, `mergeTask` with no
+  explicit base (used the recorded `factory/durable-rebase`), lane cleaned. It fixed the
+  `durable-gates` prune/hint Lows, added failure-branch tests, named non-role receipts, and
+  fixed the false “no branch was touched” create refusal.
+
+Evidence: `.pi/factory/evidence/durable-acceptance-20261128/` (dummy setup/task/verifier/reviewer
+logs, run 1 flat and run 2 under `acc2/`); `.pi/factory/evidence/durable-gates-*`,
+`durable-gates-reverify-*`, `durable-lane-repair-verify/`, and `durable-lane-repair-review/`.
+The evidence tree is untracked by design.
+
+## Old-path removal
+
+The old JSON/latch engine was deleted only after both dummy runs and the real task passed:
+
+- Package `main` was fast-forwarded `d2dc4c0..a167f1c`; the old engine is gone from the current
+  tree (history keeps it).
+- Workspace `master` moved the gitlink to `a167f1c` in `20404a5`.
+- The obsolete wrapper lanes were removed, never merged: worktrees and branches
+  `factory/durable-layer` (workspace) and `factory/durable-layer-pkg` (nested package).
+- No push was performed. The old per-task JSON files left in a checkout are inert; the active
+  store is the durable one.
+
+## Known limits
+
+- `/setup-factory` update mode keeps the recorded check and does not re-inspect a newly added
+  `scripts/prove.sh`; a fresh setup with the script present does record it.
+- `recordApproval` waits up to 2 s for the terminal receipt it just signalled. On timeout the
+  approval is still recorded and `canMerge` refuses until the session is terminal (fail-closed).
+- The locked-worktree refusal hint depends on git's English wording; older git gets the truthful
+  generic fallback.
+- Two task ids that sanitize to the same `safeTaskId` share a lane path and branch; the lane
+  record is keyed by the task, so colliding ids must be avoided.
