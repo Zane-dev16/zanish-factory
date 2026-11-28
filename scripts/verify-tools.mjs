@@ -2303,6 +2303,35 @@ test("a worktree of another repository is diagnosed dead", async () => {
   record(fs.existsSync(path.join(lane, "README.md")), "the other repository's worktree is untouched", "foreign worktree missing");
 });
 
+test("a refused lane does not pin the base", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  runGit(dir, ["branch", "rebase/base", "main"]);
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "deadbase1");
+  fs.mkdirSync(lane, { recursive: true });
+  fs.writeFileSync(path.join(lane, "stale.txt"), "x\n");
+
+  const refused = await call("ensureWorktree", { taskId: "deadbase1" });
+  record(refused.startsWith("Refused:"), "the stale lane is refused", refused);
+  const dead = await readTaskFile(dir, "deadbase1");
+  record(
+    dead.baseBranch === null && dead.lane?.state === "dead" && typeof dead.lane?.baseBranch === "string",
+    "a refused lane records the observed base on the lane but does not pin the task",
+    JSON.stringify({ base: dead.baseBranch, lane: dead.lane }),
+  );
+
+  fs.rmSync(lane, { recursive: true, force: true });
+  const created = await call("ensureWorktree", { taskId: "deadbase1", base: "rebase/base" });
+  record(created.includes("from rebase/base"), "the first successful open may still choose the base", created);
+  record(
+    (await readTaskFile(dir, "deadbase1")).baseBranch === "rebase/base",
+    "the successful open pins the base",
+    (await readTaskFile(dir, "deadbase1")).baseBranch,
+  );
+});
+
 test("cleanup records a removed lane and an incomplete removal truthfully", async () => {
   const dir = gitLaneRepo();
   fakeVerify(dir);

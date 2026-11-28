@@ -83,6 +83,7 @@ has "$EXT" 'resume failed at' && ok "a failed lane add is recorded with its outp
 has "$EXT" 'checked out at' && ok "a branch checked out elsewhere is named and refused" || no "a branch checked out elsewhere is named and refused"
 has "$EXT" 'different repository' && ok "a foreign worktree is named as a different repository" || no "a foreign worktree is named as a different repository"
 has "$EXT" 'Nothing was deleted or repaired' && ok "a dead lane is refused, never auto-repaired" || no "a dead lane is refused, never auto-repaired"
+has "$EXT" 'recordedBase' && ok "only a live lane pins the task's base" || no "only a live lane pins the task's base"
 has "$DURABLE_INDEX" 'options.settle === "merged" || options.settle === "abandoned"' && ok "a terminal task closes its live sessions" || no "a terminal task closes its live sessions"
 has "$DURABLE_DEFS" 'factory.ledger' && ok "the ledger document kind is named" || no "the ledger document kind is named"
 has "$DURABLE_INDEX" 'root.commit' && ok "each ledger change is one atomic commit" || no "each ledger change is one atomic commit"

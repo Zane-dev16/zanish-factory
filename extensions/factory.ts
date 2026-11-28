@@ -1306,11 +1306,14 @@ export default function factory(pi: ExtensionAPI): void {
           ctx.cwd,
           params.taskId,
           (t) => {
-            t.baseBranch = t.baseBranch ?? next.baseBranch;
+            const recordedBase = t.baseBranch ?? next.baseBranch;
+            // Only a live lane pins the task's base: a refused open must not make a later, valid
+            // explicit base look like a change to an already-recorded fact.
+            if (next.state === "live") t.baseBranch = recordedBase;
             t.lane = {
               path: lane,
               branch,
-              baseBranch: t.lane?.baseBranch ?? t.baseBranch,
+              baseBranch: t.lane?.baseBranch ?? recordedBase,
               baseCommit: t.lane?.baseCommit ?? next.baseCommit ?? null,
               tip: next.tip,
               state: next.state,
