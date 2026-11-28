@@ -11,17 +11,19 @@ import {
   eventTail,
   markRoleSessionLaunch,
   readLedger,
+  readSession,
   readTask,
   resolveScopeDir,
   storePath,
   taskRoles,
   updateTask,
+  waitForSessionTerminal,
   type LedgerApproval as Approval,
-  type LedgerBlocker as Blocker,
   type LedgerCheck as CheckRun,
   type LedgerSession,
   type LedgerSnapshot,
   type LedgerTask as Task,
+  type SessionSnapshot,
 } from "./durable/index.ts";
 
 type ApprovalRole = "reviewer" | "verifier" | "docs-updater";
@@ -736,7 +738,70 @@ function hasVerificationSkill(scopeDir: string): boolean {
   return verificationSkillPath(scopeDir) !== null;
 }
 
-function canMerge(taskId: string, task: Task | null, scopeDir: string): { ok: boolean; reason: string } {
+/** A role session's verdict as the gate reads it: live, terminal with a receipt, or blocked. */
+type SessionVerdict =
+  | { state: "live"; label: string }
+  | { state: "terminal"; label: string; result: { role?: string; commit?: string | null; ok?: boolean | null } | null }
+  | { state: "blocked"; label: string };
+
+function classifySession(session: SessionSnapshot): SessionVerdict {
+  const status = session.status ?? "missing";
+  const outcome = session.outcome;
+  if (status === "terminal" || status === "completing") {
+    if (!outcome) return { state: "blocked", label: `${status} without an outcome` };
+    if (outcome.status === "completed" && status === "terminal")
+      return { state: "terminal", label: "terminal", result: outcome.result ?? null };
+    if (outcome.status === "aborted")
+      return { state: "blocked", label: `aborted${outcome.reason ? ` (${outcome.reason})` : ""}` };
+    if (outcome.status === "failed")
+      return { state: "blocked", label: `failed (${outcome.error?.message ?? "no message"})` };
+    if (outcome.status === "faulted")
+      return { state: "blocked", label: `faulted (${outcome.error?.message ?? "no message"})` };
+    if (outcome.status === "orphaned")
+      return { state: "blocked", label: `orphaned (${outcome.reason ?? "no definition"})` };
+    return { state: "blocked", label: `${status} (${outcome.status})` };
+  }
+  if (session.abortRequested) return { state: "blocked", label: "abort-marked" };
+  return { state: "live", label: status };
+}
+
+function describeSessionResult(result: { role?: string; commit?: string | null; ok?: boolean | null } | null): string {
+  if (!result) return "no stored verdict";
+  return `commit ${result.commit ?? "none"}, ok=${result.ok === null || result.ok === undefined ? "none" : result.ok}`;
+}
+
+type ReceiptCheck = { ok: true } | { ok: false; detail: string };
+
+/**
+ * An approval is evidence only through the role session it names: the session must exist, be
+ * terminal, and have recorded exactly this role, commit, and ok. A bare approval from before
+ * durable sessions has no sessionTaskId and therefore never passes.
+ */
+async function approvalReceipt(scopeDir: string, role: ApprovalRole, approval: Approval): Promise<ReceiptCheck> {
+  if (typeof approval.sessionTaskId !== "number")
+    return { ok: false, detail: `has a ${role} approval at ${approval.commit} with no role session receipt` };
+  const session = await readSession(scopeDir, approval.sessionTaskId);
+  if (!session)
+    return {
+      ok: false,
+      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is missing`,
+    };
+  const verdict = classifySession(session);
+  if (verdict.state !== "terminal")
+    return {
+      ok: false,
+      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is ${verdict.label}`,
+    };
+  const result = verdict.result;
+  if (!result || result.role !== role || result.commit !== approval.commit || result.ok !== true)
+    return {
+      ok: false,
+      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} recorded ${describeSessionResult(result)}`,
+    };
+  return { ok: true };
+}
+
+async function canMerge(taskId: string, task: Task | null, scopeDir: string): Promise<{ ok: boolean; reason: string }> {
   // The label is the old latch's wording, derived now from the durable role sessions.
   const roles = task ? taskRoles(task) : [];
   const disp = `(dispatched: ${roles.length ? roles.join(", ") : "none"})`;
@@ -767,15 +832,33 @@ function canMerge(taskId: string, task: Task | null, scopeDir: string): { ok: bo
       };
     if (docs.commit !== task.commit)
       return { ok: false, reason: `Task "${taskId}" docs approval is stale at ${docs.commit} vs ${task.commit} ${disp}. Next: recordApproval("${taskId}","docs-updater",${task.commit},true).` };
+    const docsReceipt = await approvalReceipt(scopeDir, "docs-updater", docs);
+    if (!docsReceipt.ok)
+      return {
+        ok: false,
+        reason: `Task "${taskId}" ${docsReceipt.detail} ${disp}. Next: launchAgent("${taskId}","docs-updater"), then recordApproval("${taskId}","docs-updater",${task.commit},true).`,
+      };
   }
   const review = task.approvals.find((a) => a.role === "reviewer" && a.ok);
   if (!review) return { ok: false, reason: `Task "${taskId}" lacks reviewer approval ${disp}. Next: launchAgent("${taskId}","reviewer"), then recordApproval("${taskId}","reviewer",${task.commit},true).` };
   if (review.commit !== task.commit)
     return { ok: false, reason: `Task "${taskId}" reviewer approval is stale at ${review.commit} vs ${task.commit} ${disp}. Next: recordApproval("${taskId}","reviewer",${task.commit},true).` };
+  const reviewReceipt = await approvalReceipt(scopeDir, "reviewer", review);
+  if (!reviewReceipt.ok)
+    return {
+      ok: false,
+      reason: `Task "${taskId}" ${reviewReceipt.detail} ${disp}. Next: launchAgent("${taskId}","reviewer"), then recordApproval("${taskId}","reviewer",${task.commit},true).`,
+    };
   const verify = task.approvals.find((a) => a.role === "verifier" && a.ok);
   if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval ${disp}. Next: launchAgent("${taskId}","verifier"), then runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
   if (verify.commit !== task.commit)
     return { ok: false, reason: `Task "${taskId}" verifier approval is stale at ${verify.commit} vs ${task.commit} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
+  const verifyReceipt = await approvalReceipt(scopeDir, "verifier", verify);
+  if (!verifyReceipt.ok)
+    return {
+      ok: false,
+      reason: `Task "${taskId}" ${verifyReceipt.detail} ${disp}. Next: launchAgent("${taskId}","verifier"), then recordApproval("${taskId}","verifier",${task.commit},true).`,
+    };
   const gap = checkRequirement(task, scopeDir, task.commit);
   if (gap)
     return {
@@ -787,13 +870,21 @@ function canMerge(taskId: string, task: Task | null, scopeDir: string): { ok: bo
   return { ok: true, reason: `Task "${taskId}" meets the merge gate at ${task.commit}${task.baseBranch ? ` on base ${task.baseBranch}` : ""}.` };
 }
 
-function missingApprovals(task: Task, scopeDir: string): string[] {
+async function missingApprovals(task: Task, scopeDir: string): Promise<string[]> {
   const roles: ApprovalRole[] = ["reviewer", "verifier"];
   if (task.size === "architecture") roles.push("docs-updater");
-  const missing: string[] = roles.filter(
-    (role) => !task.approvals.some((a) => a.role === role && a.ok && a.commit === task.commit),
-  );
-  // The listing has to agree with the gate, or it sends a head at a merge that will be refused.
+  const missing: string[] = [];
+  // The listing has to agree with the gate, so it applies the same receipt rule to each role:
+  // a bare approval or a session that is missing or disagrees counts as missing.
+  for (const role of roles) {
+    const approval = task.approvals.find((a) => a.role === role && a.ok);
+    if (!approval || approval.commit !== task.commit) {
+      missing.push(role);
+      continue;
+    }
+    const receipt = await approvalReceipt(scopeDir, role, approval);
+    if (!receipt.ok) missing.push(role);
+  }
   if (checkRequirement(task, scopeDir, task.commit)) missing.push("check");
   return missing;
 }
@@ -1433,7 +1524,7 @@ export default function factory(pi: ExtensionAPI): void {
       "Check whether a task may merge. Review approval is the minimum; verified flows need both approvals on the exact commit.",
     parameters: Type.Object({ taskId: Type.String({ minLength: 1, description: "Factory task id" }) }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const gate = canMerge(params.taskId, await readTask(ctx.cwd, params.taskId), ctx.cwd);
+      const gate = await canMerge(params.taskId, await readTask(ctx.cwd, params.taskId), ctx.cwd);
       return textResult(gate.reason, { taskId: params.taskId, ok: gate.ok });
     },
   }));
@@ -1588,6 +1679,27 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: role "${params.role}" was never dispatched for task "${params.taskId}". Dispatch it with launchAgent before approving its work.`,
           { taskId: params.taskId, role: params.role },
         );
+      const repair = `Next: launchAgent("${params.taskId}","${params.role}"), then recordApproval("${params.taskId}","${params.role}",${params.commit},${params.ok}).`;
+      const session = await readSession(ctx.cwd, newest.taskId);
+      if (!session)
+        return textResult(
+          `Refused: the newest ${params.role} session ${newest.taskId} for task "${params.taskId}" has no durable record, so it cannot back an approval. ${repair}`,
+          { taskId: params.taskId, role: params.role },
+        );
+      const verdict = classifySession(session);
+      if (verdict.state === "blocked")
+        return textResult(
+          `Refused: the newest ${params.role} session ${newest.taskId} for task "${params.taskId}" is ${verdict.label}, so it cannot produce an approval. A relaunch is required. ${repair}`,
+          { taskId: params.taskId, role: params.role },
+        );
+      if (verdict.state === "terminal") {
+        const result = verdict.result;
+        if (!result || result.role !== params.role || result.commit !== params.commit || result.ok !== params.ok)
+          return textResult(
+            `Refused: the newest ${params.role} session ${newest.taskId} for task "${params.taskId}" already recorded ${describeSessionResult(result)}. A session's verdict cannot change; a different commit or ok needs a new role run. ${repair}`,
+            { taskId: params.taskId, role: params.role },
+          );
+      }
       // The merge gate's input is the approval itself: a self-reported verifier green is not proof
       // when this scope names a check, so require the check to have passed on the approved commit.
       const configuredCheck = checkCommand(ctx.cwd);
@@ -1608,14 +1720,15 @@ export default function factory(pi: ExtensionAPI): void {
           // instead of trusting this self-reported approval.
           t.approvals.push({ role: params.role, commit: params.commit, ok: params.ok, sessionTaskId: newest.taskId });
         },
-        {
-          // Same commit: the approval and the role session's terminal receipt land together.
-          settleSession: {
-            taskId: newest.taskId,
-            value: { role: params.role, close: "completed", commit: params.commit, ok: params.ok },
-          },
-        },
+        // A live session settles in this same commit; a terminal one already holds its matching
+        // verdict and is left alone (an idempotent re-record adds no signal).
+        verdict.state === "live"
+          ? { settleSession: { taskId: newest.taskId, value: { role: params.role, close: "completed", commit: params.commit, ok: params.ok } } }
+          : {},
       );
+      // The next call in a real flow is usually the gate, so wait for the receipt this commit
+      // just produced instead of leaving the caller to race the scheduler.
+      if (verdict.state === "live") await waitForSessionTerminal(ctx.cwd, newest.taskId);
       const sessionNote =
         params.role === "verifier" && params.ok === true && !configuredCheck
           ? ` This approval rests on the recorded role session because no check is configured for this scope.`
@@ -1645,7 +1758,7 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: task "${params.taskId}" is based on "${task.baseBranch}"; mergeTask was asked for "${params.base}". The recorded base cannot change. Next: call mergeTask("${params.taskId}") with no base.`,
           { taskId: params.taskId, ok: false, base: task.baseBranch },
         );
-      const gate = canMerge(params.taskId, task, ctx.cwd);
+      const gate = await canMerge(params.taskId, task, ctx.cwd);
       if (!gate.ok || !task) return textResult(gate.reason, { taskId: params.taskId, ok: false });
       const base = params.base ?? task.baseBranch ?? undefined;
       const reached = await commitOnBase(ctx, task.commit, base);
@@ -1919,7 +2032,7 @@ export default function factory(pi: ExtensionAPI): void {
             `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, dispatched: ${taskRoles(t).length ? taskRoles(t).join(", ") : "none"}, ${
               t.status === "merged" || t.status === "abandoned"
                 ? "closed"
-                : `missing: ${missingApprovals(t, ctx.cwd).join(", ") || "none"}`
+                : `missing: ${(await missingApprovals(t, ctx.cwd)).join(", ") || "none"}`
             }${lane}${base}`,
           );
         }

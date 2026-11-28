@@ -266,6 +266,26 @@ export async function readSession(scopeDir: string, sessionTaskId: number): Prom
 }
 
 /**
+ * Wait (bounded) for a settled role session to reach its terminal receipt. The settle signal is
+ * committed with the approval; the scheduler transitions the task on its next pass, so a gate
+ * call made right after the approval would otherwise refuse a receipt that is about to exist.
+ * A timeout returns the last observed session: the approval still stands, the gate still refuses.
+ */
+export async function waitForSessionTerminal(
+  scopeDir: string,
+  sessionTaskId: number,
+  timeoutMs = 2000,
+): Promise<SessionSnapshot | null> {
+  const deadline = Date.now() + timeoutMs;
+  let session = await readSession(scopeDir, sessionTaskId);
+  while (session && session.status !== "terminal" && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    session = await readSession(scopeDir, sessionTaskId);
+  }
+  return session;
+}
+
+/**
  * Open one role session for a `launchAgent` call: a `factory.role` task owned by the factory
  * task's live anchor, recorded on the ledger task in the same commit. The session exists before
  * the spawn attempt, so a failed spawn still leaves the role legally dispatched.

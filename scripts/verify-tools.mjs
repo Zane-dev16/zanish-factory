@@ -548,23 +548,220 @@ test("duplicate dispatch keeps both role sessions and an approval closes the new
     "the approval closes the newest live session and leaves the older one live",
     JSON.stringify(after.map((session) => `${session.taskId}:${session.status}`)),
   );
+  const firstStored = await readTaskFile(dir, "dup1");
+  record(
+    firstStored.approvals.length === 1 && firstStored.approvals[0].sessionTaskId === newest?.taskId,
+    "the approval names the session that produced the verdict",
+    JSON.stringify(firstStored.approvals),
+  );
 
-  // Re-approval: the newest session is already terminal, so the approval lands and the receipt stays.
+  // The same verdict from the same terminal session is an idempotent re-record, not a new run.
+  const idem = await call("recordApproval", { taskId: "dup1", role: "reviewer", commit: "abcdef1", ok: true });
+  record(idem === 'Recorded reviewer approval for "dup1" at abcdef1: ok=true.', "re-recording the same verdict is idempotent", idem);
+  const idemStored = await readTaskFile(dir, "dup1");
+  record(
+    idemStored.sessions.length === 2 && idemStored.approvals[0].sessionTaskId === newest?.taskId,
+    "the idempotent approval names the same terminal session and opens no new run",
+    JSON.stringify({ sessions: idemStored.sessions.length, approvals: idemStored.approvals }),
+  );
+
+  // A session that already produced a verdict cannot change it: a different commit or ok needs a
+  // new role run, and the refusal names both the old verdict and the repair.
   const again = await call("recordApproval", { taskId: "dup1", role: "reviewer", commit: "fedcba9", ok: false });
-  record(again === 'Recorded reviewer approval for "dup1" at fedcba9: ok=false.', "a re-approval records after the session closed", again);
+  record(
+    again.startsWith("Refused:") &&
+      again.includes("already recorded commit abcdef1, ok=true") &&
+      again.includes('launchAgent("dup1","reviewer")') &&
+      again.includes('recordApproval("dup1","reviewer",fedcba9,false)'),
+    "a closed session refuses a different verdict and names the relaunch",
+    again,
+  );
   const receipt = await readRoleSessions(dir, "dup1");
   const stored = await readTaskFile(dir, "dup1");
   record(
     receipt[1]?.status === "terminal" &&
       receipt[1].state?.outcome?.result?.commit === "abcdef1" &&
       receipt[1].state?.outcome?.result?.ok === true,
-    "a re-approval keeps the closed session's durable receipt",
+    "a refused re-approval keeps the closed session's durable receipt",
     JSON.stringify(receipt[1]?.state?.outcome),
   );
   record(
-    stored.approvals.length === 1 && stored.approvals[0].commit === "fedcba9" && stored.approvals[0].ok === false,
-    "the re-approval replaces the prior approval from that role",
+    stored.approvals.length === 1 && stored.approvals[0].commit === "abcdef1" && stored.approvals[0].ok === true,
+    "a refused re-approval leaves the prior approval in place",
     JSON.stringify(stored.approvals),
+  );
+
+  // A new launch opens a fresh session, which can record the new verdict.
+  await call("launchAgent", { taskId: "dup1", role: "reviewer", task: "review again" });
+  const fresh = await call("recordApproval", { taskId: "dup1", role: "reviewer", commit: "fedcba9", ok: false });
+  record(fresh === 'Recorded reviewer approval for "dup1" at fedcba9: ok=false.', "a new role run records a different verdict", fresh);
+  const replaced = await readTaskFile(dir, "dup1");
+  record(
+    replaced.approvals.length === 1 &&
+      replaced.approvals[0].commit === "fedcba9" &&
+      replaced.approvals[0].ok === false &&
+      replaced.approvals[0].sessionTaskId === replaced.sessions.at(-1).taskId,
+    "the new approval replaces the prior one and names the new session",
+    JSON.stringify(replaced.approvals),
+  );
+});
+
+test("a false verdict needs a new role run to become a pass", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "rv1", size: "small", why: "verdict probe" });
+  await call("setStatus", { taskId: "rv1", status: "reviewing", commit: "abcdef1" });
+  await call("launchAgent", { taskId: "rv1", role: "verifier", task: "verify" });
+
+  const no = await call("recordApproval", { taskId: "rv1", role: "verifier", commit: "abcdef1", ok: false });
+  record(no === 'Recorded verifier approval for "rv1" at abcdef1: ok=false.', "a false verdict is itself a valid approval", no);
+  const saved = await readTaskFile(dir, "rv1");
+  record(
+    saved.approvals.length === 1 && saved.approvals[0].ok === false && typeof saved.approvals[0].sessionTaskId === "number",
+    "the false approval carries its session receipt",
+    JSON.stringify(saved.approvals),
+  );
+  const settled = await waitForRoleSession(dir, "rv1", "verifier");
+  record(
+    settled?.status === "terminal" && settled.state?.outcome?.result?.ok === false,
+    "the false verdict settles the live session false",
+    JSON.stringify(settled?.state?.outcome),
+  );
+
+  const flip = await call("recordApproval", { taskId: "rv1", role: "verifier", commit: "abcdef1", ok: true });
+  record(
+    flip.startsWith("Refused:") && flip.includes("already recorded commit abcdef1, ok=false") && flip.includes('launchAgent("rv1","verifier")'),
+    "a false verdict cannot be flipped without a new role run",
+    flip,
+  );
+  const kept = await readTaskFile(dir, "rv1");
+  record(
+    kept.approvals.length === 1 && kept.approvals[0].ok === false,
+    "the refused flip leaves the false approval in place",
+    JSON.stringify(kept.approvals),
+  );
+
+  await call("launchAgent", { taskId: "rv1", role: "verifier", task: "verify again" });
+  const yes = await call("recordApproval", { taskId: "rv1", role: "verifier", commit: "abcdef1", ok: true });
+  record(
+    yes === 'Recorded verifier approval for "rv1" at abcdef1: ok=true. This approval rests on the recorded role session because no check is configured for this scope.',
+    "a new role run can pass after a false verdict",
+    yes,
+  );
+  const flipped = await readTaskFile(dir, "rv1");
+  record(
+    flipped.approvals.length === 1 &&
+      flipped.approvals[0].ok === true &&
+      flipped.approvals[0].sessionTaskId === flipped.sessions.at(-1).taskId,
+    "the pass replaces the false approval and names the new session",
+    JSON.stringify(flipped.approvals),
+  );
+});
+
+test("an aborted role session cannot back an approval", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "ab1", size: "small", why: "abort probe" });
+  await call("launchAgent", { taskId: "ab1", role: "reviewer", task: "review" });
+  await call("setStatus", { taskId: "ab1", status: "abandoned" });
+  const aborted = await waitForRoleSession(dir, "ab1", "reviewer");
+  record(
+    aborted?.status === "terminal" && aborted.state?.outcome?.status === "aborted",
+    "abandoning the task records an aborted session",
+    JSON.stringify(aborted?.state?.outcome),
+  );
+  await call("setStatus", { taskId: "ab1", status: "running" });
+
+  const refused = await call("recordApproval", { taskId: "ab1", role: "reviewer", commit: "abcdef1", ok: true });
+  record(
+    refused.startsWith("Refused:") &&
+      refused.includes("is aborted") &&
+      refused.includes("A relaunch is required") &&
+      refused.includes('launchAgent("ab1","reviewer")'),
+    "an aborted session is refused and names the relaunch",
+    refused,
+  );
+  record(
+    (await readTaskFile(dir, "ab1")).approvals.length === 0,
+    "an aborted session records no approval",
+    JSON.stringify((await readTaskFile(dir, "ab1")).approvals),
+  );
+
+  await call("launchAgent", { taskId: "ab1", role: "reviewer", task: "review again" });
+  const ok = await call("recordApproval", { taskId: "ab1", role: "reviewer", commit: "abcdef1", ok: true });
+  record(ok === 'Recorded reviewer approval for "ab1" at abcdef1: ok=true.', "a relaunched session can approve", ok);
+});
+
+test("the merge gate reads the terminal session, not the approval alone", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
+  const { call, run, notices } = harness(dir, { hasUI: true });
+  const durable = durableOf(mod);
+  await call("planVerdict", { taskId: "fg1", size: "small", why: "forged receipt" });
+  await call("launchAgent", { taskId: "fg1", role: "builder", task: "build" });
+  await call("setStatus", { taskId: "fg1", status: "reviewing", commit: "abcdef1" });
+
+  // A pre-session approval has no receipt and can never gate, even with dispatched roles forged.
+  await durable.updateTask(dir, "fg1", (t) => {
+    t.approvals = [{ role: "reviewer", commit: "abcdef1", ok: true }];
+    t.dispatched = ["reviewer", "verifier"];
+  });
+  const bare = await call("canMerge", { taskId: "fg1" });
+  record(
+    bare.startsWith('Task "fg1" has a reviewer approval at abcdef1 with no role session receipt') &&
+      bare.includes('launchAgent("fg1","reviewer")') &&
+      bare.includes('recordApproval("fg1","reviewer",abcdef1,true)'),
+    "an approval with no session receipt is refused with the repair",
+    bare,
+  );
+  const normalized = await readTaskFile(dir, "fg1");
+  record(
+    !("dispatched" in normalized) && !("worktreePath" in normalized),
+    "the old dispatch latch and bare path are deleted on read, never revived",
+    JSON.stringify(Object.keys(normalized)),
+  );
+  await run("factory", "tasks");
+  record(
+    notices.some((n) => n.includes("fg1: reviewing, small, abcdef1, dispatched: builder, missing: reviewer, verifier")),
+    "the listing agrees with the gate about the missing receipt",
+    JSON.stringify(notices),
+  );
+
+  // An approval naming a session that does not exist is not evidence.
+  await durable.updateTask(dir, "fg1", (t) => {
+    t.approvals = [{ role: "reviewer", commit: "abcdef1", ok: true, sessionTaskId: 987654 }];
+  });
+  const missing = await call("canMerge", { taskId: "fg1" });
+  record(missing.includes("whose role session 987654 is missing"), "an approval naming a missing session is refused", missing);
+
+  // A live session is not a terminal receipt, even if the approval claims one.
+  await call("launchAgent", { taskId: "fg1", role: "reviewer", task: "review" });
+  const liveSession = (await readTaskFile(dir, "fg1")).sessions.at(-1);
+  await durable.updateTask(dir, "fg1", (t) => {
+    t.approvals = [{ role: "reviewer", commit: "abcdef1", ok: true, sessionTaskId: liveSession.taskId }];
+  });
+  const live = await call("canMerge", { taskId: "fg1" });
+  record(live.includes(`whose role session ${liveSession.taskId} is sleeping`), "a live session is not a terminal receipt", live);
+
+  // A terminal session that recorded a different verdict cannot be presented as a pass.
+  await call("recordApproval", { taskId: "fg1", role: "reviewer", commit: "abcdef1", ok: false });
+  await durable.updateTask(dir, "fg1", (t) => {
+    t.approvals = [{ role: "reviewer", commit: "abcdef1", ok: true, sessionTaskId: liveSession.taskId }];
+  });
+  const mismatched = await call("canMerge", { taskId: "fg1" });
+  record(
+    mismatched.includes(`whose role session ${liveSession.taskId} recorded commit abcdef1, ok=false`),
+    "a terminal session's different verdict is refused even when the approval claims a pass",
+    mismatched,
+  );
+  await run("factory", "tasks");
+  record(
+    notices.some((n) => n.includes("fg1: reviewing, small, abcdef1, dispatched: builder, reviewer, missing: reviewer, verifier")),
+    "the listing agrees with the gate about a mismatched receipt",
+    JSON.stringify(notices),
   );
 });
 
@@ -927,6 +1124,26 @@ test("the store reopens in a second process with the same task, approvals and ch
     JSON.stringify(out.task?.approvals),
   );
   record(
+    out.task?.approvals?.every((approval) => typeof approval.sessionTaskId === "number"),
+    "the second process sees each approval's session receipt id",
+    JSON.stringify(out.task?.approvals),
+  );
+  const receipts = new Map((out.sessions ?? []).map((session) => [session.taskId, session]));
+  record(
+    out.task?.approvals?.every((approval) => {
+      const session = receipts.get(approval.sessionTaskId);
+      return (
+        session?.status === "terminal" &&
+        session.state?.outcome?.status === "completed" &&
+        session.state?.outcome?.result?.role === approval.role &&
+        session.state?.outcome?.result?.commit === approval.commit &&
+        session.state?.outcome?.result?.ok === approval.ok
+      );
+    }),
+    "the second process re-derives each approval from its terminal session receipt",
+    JSON.stringify(out.task?.approvals),
+  );
+  record(
     out.task?.check?.ok === true && out.task?.check?.commit === "abcdef1" && out.task?.check?.cwd === dir,
     "the second process sees the passing check, its commit, and its cwd",
     JSON.stringify(out.task?.check),
@@ -1018,6 +1235,8 @@ test("merge gate needs both approvals on one commit", async () => {
   const refused = await call("mergeTask", { taskId: "m1" });
   record(refused.includes("verifier approval is stale"), "stale verifier approval blocks the merge", refused);
 
+  // The first verifier session produced the stale verdict, so the new commit needs a new run.
+  await call("launchAgent", { taskId: "m1", role: "verifier", task: "verify the merge commit" });
   await call("recordApproval", { taskId: "m1", role: "verifier", commit: "abcdef1", ok: true });
   const merged = await call("mergeTask", { taskId: "m1" });
   record(merged.includes("meets the merge gate at abcdef1"), "merge passes on the exact commit", merged);
