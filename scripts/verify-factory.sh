@@ -81,6 +81,8 @@ has "$EXT" 'straySessions' && ok "cleanup closes stray live sessions on a termin
 has "$DURABLE_INDEX" 'settleSession?: SessionSignal | SessionSignal[]' && ok "cleanup settles several sessions in one commit" || no "cleanup settles several sessions in one commit"
 has "$EXT" 'resume failed at' && ok "a failed lane add is recorded with its output" || no "a failed lane add is recorded with its output"
 has "$EXT" 'checked out at' && ok "a branch checked out elsewhere is named and refused" || no "a branch checked out elsewhere is named and refused"
+has "$EXT" 'different repository' && ok "a foreign worktree is named as a different repository" || no "a foreign worktree is named as a different repository"
+has "$EXT" 'Nothing was deleted or repaired' && ok "a dead lane is refused, never auto-repaired" || no "a dead lane is refused, never auto-repaired"
 has "$DURABLE_INDEX" 'options.settle === "merged" || options.settle === "abandoned"' && ok "a terminal task closes its live sessions" || no "a terminal task closes its live sessions"
 has "$DURABLE_DEFS" 'factory.ledger' && ok "the ledger document kind is named" || no "the ledger document kind is named"
 has "$DURABLE_INDEX" 'root.commit' && ok "each ledger change is one atomic commit" || no "each ledger change is one atomic commit"

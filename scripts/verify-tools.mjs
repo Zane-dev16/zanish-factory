@@ -2278,6 +2278,31 @@ test("a stale directory or a wrong branch is diagnosed dead and refused", async 
   );
 });
 
+test("a worktree of another repository is diagnosed dead", async () => {
+  const dir = gitLaneRepo();
+  const other = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "other1");
+  fs.mkdirSync(path.dirname(lane), { recursive: true });
+  runGit(other, ["worktree", "add", "-q", lane, "-B", "factory/other1"]);
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+
+  const refused = await call("ensureWorktree", { taskId: "other1" });
+  record(
+    refused.startsWith("Refused:") && refused.includes("different repository"),
+    "a worktree of another repository is refused as a different repo",
+    refused,
+  );
+  const recorded = await readTaskFile(dir, "other1");
+  record(
+    recorded.lane?.state === "dead" && recorded.lane?.path === lane,
+    "the foreign worktree is recorded dead with its path",
+    JSON.stringify(recorded.lane),
+  );
+  record(fs.existsSync(path.join(lane, "README.md")), "the other repository's worktree is untouched", "foreign worktree missing");
+});
+
 test("cleanup records a removed lane and an incomplete removal truthfully", async () => {
   const dir = gitLaneRepo();
   fakeVerify(dir);
