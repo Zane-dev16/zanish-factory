@@ -2147,6 +2147,18 @@ test("the lane records its base and mergeTask verifies that base", async () => {
   const gate = await call("canMerge", { taskId: "basegit" });
   record(gate === `Task "basegit" meets the merge gate at ${laneTip} on base rebase/base.`, "canMerge reports the recorded base", gate);
 
+  const baseConflict = await call("mergeTask", { taskId: "basegit", base: "main" });
+  record(
+    baseConflict.startsWith("Refused:") && baseConflict.includes('is based on "rebase/base"') && baseConflict.includes('asked for "main"'),
+    "mergeTask refuses an explicit base that conflicts with the record",
+    baseConflict,
+  );
+  record(
+    (await readTaskFile(dir, "basegit")).status === "reviewing",
+    "the refused base conflict changes nothing",
+    (await readTaskFile(dir, "basegit")).status,
+  );
+
   const refused = await call("mergeTask", { taskId: "basegit" });
   record(
     refused.startsWith(`Refused: ${laneTip} is not on rebase/base.`) && !refused.includes(" is not on main."),

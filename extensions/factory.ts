@@ -1274,7 +1274,7 @@ export default function factory(pi: ExtensionAPI): void {
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       base: Type.Optional(
-        Type.String({ minLength: 1, description: "Base ref to open the lane from. Defaults to the repo default branch." }),
+        Type.String({ minLength: 1, description: "Base ref to open the lane from. Defaults to the base recorded on the task, then the repo default branch." }),
       ),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
@@ -1768,7 +1768,7 @@ export default function factory(pi: ExtensionAPI): void {
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       base: Type.Optional(
-        Type.String({ minLength: 1, description: "Base branch the commit must be on. Defaults to the repo default branch." }),
+        Type.String({ minLength: 1, description: "Base branch the commit must be on. Defaults to the base recorded on the task, then the repo default branch." }),
       ),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {

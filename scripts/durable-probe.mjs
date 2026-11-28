@@ -44,6 +44,8 @@ if (command === "write") {
       task.size = "small";
       task.why = "durable probe";
       task.commit = commit;
+      // Deliberately the pre-session approval shape: these rows have no session receipt, so the
+      // probe proves the store survives a crash without claiming the merge gate would accept them.
       task.approvals = [
         { role: "reviewer", commit, ok: true },
         { role: "verifier", commit, ok: true },
