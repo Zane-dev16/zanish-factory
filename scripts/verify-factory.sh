@@ -4,10 +4,8 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 pass=0
 fail=0
-xfail=0
 ok() { pass=$((pass + 1)); echo "PASS: $1"; }
 no() { fail=$((fail + 1)); echo "FAIL: $1"; }
-xno() { xfail=$((xfail + 1)); echo "XFAIL: $1"; }
 skip() { echo "SKIP: $1"; }
 has() { grep -qF "$2" "$1" 2>/dev/null; }
 
@@ -304,14 +302,13 @@ if command -v node >/dev/null 2>&1; then
   # Regression check: when `pi-subagents` IS registered (`pi.getAllTools()` contains `subagent`)
   # and nested `ctx.executeTool("subagent", ...)` returns Pi's `Tool subagent not found` (because
   # `subagent` is `exposure: "model-only"`), `launchAgent` must emit a direct-launch handoff rather
-  # than misreporting `pi-subagents` as missing. Currently expected-failing on main until the
-  # parallel dispatch fix (branch `factory/repair-dispatch`) lands; once it passes, drop XFAIL and
-  # promote to a hard gate failure so regressions fail closed.
+  # than misreporting `pi-subagents` as missing. Fixed in 8acc6e0; any failure is a genuine
+  # regression and must fail the gate hard.
   if [ -f "$HANDOFF_CHECK" ]; then
     if node "$HANDOFF_CHECK" "$ROOT" >/tmp/factory-handoff-check.log 2>&1; then
       ok "model-only subagent handoff check ($(tail -n 1 /tmp/factory-handoff-check.log))"
     else
-      xno "model-only subagent handoff check — known-failing until dispatch fix lands (branch factory/repair-dispatch): $(head -n 1 /tmp/factory-handoff-check.log)"
+      no "model-only subagent handoff check ($(head -n 1 /tmp/factory-handoff-check.log))"
     fi
   else
     no "model-only subagent handoff check (script missing: $HANDOFF_CHECK)"
@@ -327,9 +324,5 @@ else
 fi
 
 echo "---"
-if [ "$xfail" -gt 0 ]; then
-  echo "$pass passed, $fail failed ($xfail expected-fail)"
-else
-  echo "$pass passed, $fail failed"
-fi
+echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -7,9 +7,8 @@ bash script that checks every invariant and exits 0 only when nothing failed. It
   commands/tools, role briefs, skill wiring, merge-gate logic, hook and protocol files;
 - commit-guard checks: hook wiring, `base..HEAD` range, and the printed example message;
 - model-only subagent handoff regression check:
-  `skills/verify-factory/scripts/check-model-only-handoff.mjs` (runs in the gate and passes
-  after commit `8acc6e0`; `scripts/verify-factory.sh` still has an `XFAIL` branch pending
-  promotion to a hard `FAIL`);
+  `skills/verify-factory/scripts/check-model-only-handoff.mjs` (runs in the gate and fails
+  hard on any regression after commit `8acc6e0`);
 - the behavioral tool gate: `scripts/verify-tools.mjs` (see `tool-harness.md`, 595+ assertions).
 
 There is no `npm test` and no `node --test` suite. This script is the suite.
@@ -63,10 +62,8 @@ bash scripts/verify-factory.sh
 
 Known states, neither of which is a silent pass:
 
-- `XFAIL: model-only subagent handoff check` — the dispatch fix landed in `8acc6e0`, so this
-  check now passes (`PASS: model-only subagent handoff check`). Note that `scripts/verify-factory.sh`
-  still falls back to `xno` rather than `no` if it regresses; the engine needs that branch
-  promoted to a hard `FAIL`.
+- `FAIL: model-only subagent handoff check` — a regression in the `launchAgent` direct-launch
+  handoff path (fixed in `8acc6e0`); the gate fails closed (exit 1).
 - `FAIL: enclosing hook wiring check` — an enclosing workspace repo points `core.hooksPath` at
   another checkout (for example a removed lane). Repair by running
   `bash scripts/install-hooks.sh <enclosing-repo>` from the checkout you are verifying.
