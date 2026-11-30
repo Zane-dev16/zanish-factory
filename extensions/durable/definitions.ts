@@ -87,9 +87,11 @@ export type FactoryTaskState = { phase: "live" } | { phase: "settle" };
 export type FactoryTaskResult = { status: TaskStatus } | null;
 
 /**
- * A role session's settle signal. A completed session records `{ role, commit, ok }`; an
- * aborted one records why it closed (the factory task was abandoned, or the session was
- * closed from the outside), so no live session outlives its factory task.
+ * A role session's settle signal. A completed session records `{ role, commit, ok }` when it
+ * rendered a verdict; a session closed by a terminal task or by cleanup records only the close,
+ * so closing a session can never manufacture the verdict the gate reads as evidence. An aborted
+ * one records why it closed (the factory task was abandoned, or the session was closed from the
+ * outside), so no live session outlives its factory task.
  */
 export type RoleSettleValue = {
   role: string;

@@ -1252,9 +1252,9 @@ test("each factory task owns a durable task that settles with it", async () => {
     mergedPlanner?.status === "terminal" &&
       mergedPlanner.state?.outcome?.status === "completed" &&
       mergedPlanner.state?.outcome?.result?.role === "planner" &&
-      mergedPlanner.state?.outcome?.result?.ok === true &&
-      mergedPlanner.state?.outcome?.result?.commit === "abcdef1",
-    "merging closes a still-live role session at the merged commit",
+      mergedPlanner.state?.outcome?.result?.ok === null &&
+      mergedPlanner.state?.outcome?.result?.commit === null,
+    "merging closes a still-live role session without a verdict it never rendered",
     JSON.stringify(mergedPlanner?.state?.outcome),
   );
 
@@ -3064,11 +3064,15 @@ test("cleanup closes a live role session left on a terminal task", async () => {
     session?.status === "terminal" &&
       session.state?.outcome?.status === "completed" &&
       session.state?.outcome?.result?.role === "reviewer" &&
-      session.state?.outcome?.result?.commit === "abcdef1" &&
-      session.state?.outcome?.result?.ok === true,
-    "the stray session is closed at the merged commit",
+      session.state?.outcome?.result?.commit === null &&
+      session.state?.outcome?.result?.ok === null,
+    "the stray session is closed without a verdict it never rendered",
     JSON.stringify(session?.state?.outcome),
   );
+  // A close is not a verdict: the session cleanup closed cannot be replayed as an approval for
+  // work the role never judged. This is the receipt rule the whole merge gate rests on.
+  const replay = await call("recordApproval", { taskId: "cs1", role: "reviewer", commit: "abcdef1", ok: true });
+  record(replay.includes("ok=none"), "the closed session cannot back an approval", replay);
   const recorded = await readTaskFile(dir, "cs1");
   record(recorded.status === "merged", "cleanup keeps the terminal status it found", recorded.status);
 });

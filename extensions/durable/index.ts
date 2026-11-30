@@ -152,13 +152,14 @@ export async function updateTask(
         for (const session of sessions)
           targets.push({ taskId: session.taskId, token: roleSettle, key: "settle", value: session.value });
       }
-      // A terminal factory task closes its live role sessions in this commit: merged records a
-      // completed session at the merged commit, abandoned records the abort and its reason.
+      // A terminal factory task closes its live role sessions in this commit. The close is not a
+      // verdict: only recordApproval records one, so a session still live at merge is closed
+      // without a commit or ok and can never back an approval for work it never judged.
       if (options.settle === "merged" || options.settle === "abandoned") {
         for (const session of task.sessions) {
           const value: RoleSettleValue =
             options.settle === "merged"
-              ? { role: session.role, close: "completed", ok: true, ...(task.commit ? { commit: task.commit } : {}) }
+              ? { role: session.role, close: "completed" }
               : { role: session.role, close: "aborted", reason: "task abandoned" };
           targets.push({ taskId: session.taskId, token: roleSettle, key: "settle", value });
         }

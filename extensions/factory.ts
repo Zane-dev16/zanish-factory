@@ -2040,7 +2040,9 @@ export default function factory(pi: ExtensionAPI): void {
         );
       else notes.push(`Unknown task "${params.taskId}".`);
       // A terminal task normally closed its sessions when it settled, but one that is still live
-      // here is closed in the cleanup commit; a non-terminal task's sessions are left alone.
+      // here is closed in the cleanup commit; a non-terminal task's sessions are left alone. The
+      // close carries no verdict: cleanup releases resources, and only recordApproval records a
+      // role's commit and ok, so a closed session cannot back an approval.
       const straySessions: { taskId: number; value: { role: string; close: "completed" | "aborted"; commit?: string; ok?: boolean; reason?: string } }[] = [];
       if (task && (task.status === "merged" || task.status === "abandoned")) {
         for (const session of task.sessions) {
@@ -2050,7 +2052,7 @@ export default function factory(pi: ExtensionAPI): void {
             taskId: session.taskId,
             value:
               task.status === "merged"
-                ? { role: session.role, close: "completed", ok: true, ...(task.commit ? { commit: task.commit } : {}) }
+                ? { role: session.role, close: "completed" }
                 : { role: session.role, close: "aborted", reason: "task abandoned" },
           });
         }
