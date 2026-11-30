@@ -1221,7 +1221,7 @@ export default function factory(pi: ExtensionAPI): void {
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
       if (task?.size && task.size !== params.size && taskRoles(task).some((role) => role === "builder" || role === "verifier"))
         return textResult(
-          `Refused: "${params.taskId}" already dispatched a ${task.size === "architecture" ? "builder" : "builder"} under a "${task.size}" verdict. A verdict cannot shrink after build work starts.`,
+          `Refused: "${params.taskId}" already dispatched a builder under a "${task.size}" verdict. A verdict cannot shrink after build work starts.`,
           { taskId: params.taskId, size: task.size },
         );
       const result = await updateTask(
