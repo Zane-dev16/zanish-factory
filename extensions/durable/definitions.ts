@@ -120,6 +120,15 @@ export function taskRoles(task: Pick<LedgerTask, "sessions">): string[] {
   return [...new Set(task.sessions.map((session) => session.role))];
 }
 
+/**
+ * The session whose verdict is a role's last word: the newest session recorded for that role.
+ * recordApproval closes that session, so the gate must judge the same one; an approval that
+ * names an older session is evidence a later role run has superseded.
+ */
+export function newestSessionForRole(task: Pick<LedgerTask, "sessions">, role: string): LedgerSession | null {
+  return task.sessions.filter((session) => session.role === role).at(-1) ?? null;
+}
+
 /** A fresh task record, before any tool has touched it. */
 export function emptyLedgerTask(now: string): LedgerTask {
   return {

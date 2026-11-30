@@ -13,6 +13,7 @@ import {
   markRoleSessionLaunch,
   readLedger,
   readSession,
+  newestSessionForRole,
   readTask,
   resolveScopeDir,
   storePath,
@@ -882,6 +883,7 @@ async function approvalReceipt(
   role: ApprovalRole,
   approval: Approval,
   anchorTaskId: number | null,
+  newestSessionTaskId: number | null,
 ): Promise<ReceiptCheck> {
   if (typeof approval.sessionTaskId !== "number")
     return { ok: false, detail: `has a ${role} approval at ${approval.commit} with no role session receipt` };
@@ -921,6 +923,14 @@ async function approvalReceipt(
     return {
       ok: false,
       detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} was opened under anchor ${session.owner}, not this task's anchor ${anchorTaskId}`,
+    };
+  // recordApproval closes the newest session for a role, so that session holds the role's last
+  // word. An approval naming an older one is superseded: a later run that never recorded a
+  // verdict (a rejection the head did not relay, an aborted run) must not be outvoted by it.
+  if (newestSessionTaskId !== approval.sessionTaskId)
+    return {
+      ok: false,
+      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is not the newest ${role} session (${newestSessionTaskId ?? "none"}); a later role run holds the last word`,
     };
   const verdict = classifySession(session);
   if (verdict.state !== "terminal")
@@ -968,7 +978,14 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
       };
     if (docs.commit !== task.commit)
       return { ok: false, reason: `Task "${taskId}" docs approval is stale at ${docs.commit} vs ${task.commit} ${disp}. Next: recordApproval("${taskId}","docs-updater",${task.commit},true).` };
-    const docsReceipt = await approvalReceipt(scopeDir, taskId, "docs-updater", docs, task.anchorTaskId);
+    const docsReceipt = await approvalReceipt(
+      scopeDir,
+      taskId,
+      "docs-updater",
+      docs,
+      task.anchorTaskId,
+      newestSessionForRole(task, "docs-updater")?.taskId ?? null,
+    );
     if (!docsReceipt.ok)
       return {
         ok: false,
@@ -979,7 +996,14 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
   if (!review) return { ok: false, reason: `Task "${taskId}" lacks reviewer approval ${disp}. Next: launchAgent("${taskId}","reviewer"), then recordApproval("${taskId}","reviewer",${task.commit},true).` };
   if (review.commit !== task.commit)
     return { ok: false, reason: `Task "${taskId}" reviewer approval is stale at ${review.commit} vs ${task.commit} ${disp}. Next: recordApproval("${taskId}","reviewer",${task.commit},true).` };
-  const reviewReceipt = await approvalReceipt(scopeDir, taskId, "reviewer", review, task.anchorTaskId);
+  const reviewReceipt = await approvalReceipt(
+    scopeDir,
+    taskId,
+    "reviewer",
+    review,
+    task.anchorTaskId,
+    newestSessionForRole(task, "reviewer")?.taskId ?? null,
+  );
   if (!reviewReceipt.ok)
     return {
       ok: false,
@@ -989,7 +1013,14 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
   if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval ${disp}. Next: launchAgent("${taskId}","verifier"), then runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
   if (verify.commit !== task.commit)
     return { ok: false, reason: `Task "${taskId}" verifier approval is stale at ${verify.commit} vs ${task.commit} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
-  const verifyReceipt = await approvalReceipt(scopeDir, taskId, "verifier", verify, task.anchorTaskId);
+  const verifyReceipt = await approvalReceipt(
+    scopeDir,
+    taskId,
+    "verifier",
+    verify,
+    task.anchorTaskId,
+    newestSessionForRole(task, "verifier")?.taskId ?? null,
+  );
   if (!verifyReceipt.ok)
     return {
       ok: false,
@@ -1018,7 +1049,14 @@ async function missingApprovals(taskId: string, task: Task, scopeDir: string): P
       missing.push(role);
       continue;
     }
-    const receipt = await approvalReceipt(scopeDir, taskId, role, approval, task.anchorTaskId);
+    const receipt = await approvalReceipt(
+      scopeDir,
+      taskId,
+      role,
+      approval,
+      task.anchorTaskId,
+      newestSessionForRole(task, role)?.taskId ?? null,
+    );
     if (!receipt.ok) missing.push(role);
   }
   if (checkRequirement(task, scopeDir, task.commit)) missing.push("check");
@@ -1858,8 +1896,7 @@ export default function factory(pi: ExtensionAPI): void {
         });
       // Anti-self-review gate: an approval only counts from a role the head actually launched.
       // The newest session is the one this approval closes; a terminal one keeps its receipt.
-      const sessions = task.sessions.filter((session) => session.role === params.role);
-      const newest = sessions.at(-1);
+      const newest = newestSessionForRole(task, params.role);
       if (!newest)
         return textResult(
           `Refused: role "${params.role}" was never dispatched for task "${params.taskId}". Dispatch it with launchAgent before approving its work.`,

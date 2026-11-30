@@ -1027,6 +1027,34 @@ test("a size verdict cannot shrink once build work starts", async () => {
   );
 });
 
+test("a newer role session outranks the approval that preceded it", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "new1", size: "small", why: "newest session" });
+  await call("launchAgent", { taskId: "new1", role: "builder", task: "build" });
+  await call("setStatus", { taskId: "new1", status: "reviewing", commit: "abcdef1" });
+  await call("launchAgent", { taskId: "new1", role: "reviewer", task: "review" });
+  await call("recordApproval", { taskId: "new1", role: "reviewer", commit: "abcdef1", ok: true });
+  const approved = await call("canMerge", { taskId: "new1" });
+  record(approved.includes("lacks verifier approval"), "the reviewer approval satisfies its half of the gate", approved);
+
+  // A re-review that never recorded a verdict is the role's last word; the older approval cannot
+  // stand in for it, or a head that drops a rejection would merge on a superseded receipt.
+  await call("launchAgent", { taskId: "new1", role: "reviewer", task: "review again" });
+  const superseded = await call("canMerge", { taskId: "new1" });
+  record(
+    superseded.includes("is not the newest reviewer session"),
+    "the gate refuses an approval a later role run superseded",
+    superseded,
+  );
+  record(
+    !superseded.includes("lacks verifier approval"),
+    "the newer reviewer session is judged before the verifier half",
+    superseded,
+  );
+});
+
 test("merge needs a size verdict and a dispatched builder", async () => {
   const dir = workspace();
   const { call } = harness(dir);
