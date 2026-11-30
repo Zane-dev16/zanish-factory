@@ -47,8 +47,10 @@ Preconditions:
 - **Subagent handoff check.** Run
   `node skills/verify-factory/scripts/check-model-only-handoff.mjs` from the repo root to verify
   that when `subagent` is registered in Pi (`exposure: "model-only"`), `launchAgent` emits a
-  direct-launch handoff with role brief and `skill=...` instead of misreporting `pi-subagents`
-  as missing. This check also runs automatically inside `bash scripts/verify-factory.sh`.
+  direct-launch handoff matching `pi-subagents` 0.90.0 (`agent="delegate"`, `async=false`,
+  `cwd="<lane>"`, `options={"skill":...}`) with the lane path, commit protocol (builder),
+  verification skill (verifier), and role brief, instead of misreporting `pi-subagents` as
+  missing. This check also runs automatically inside `bash scripts/verify-factory.sh`.
 - **Lane.** Call `ensureWorktree(taskId)`. Expect
   `Lane created for "<id>" at <scope>/.pi/factory/worktrees/<id> from <base> on branch factory/<id> (tip <sha>, event-N). Work there; runCheck defaults to it.`
   Then `git worktree list` shows the lane and `/factory tasks` shows `lane present at ...` with
@@ -72,3 +74,8 @@ Preconditions:
 - `gh` needs auth and a clean gate; do not merge on a red `verify-factory.sh`.
 - A child that cannot spawn via nested `executeTool` prints the direct-launch handoff and exact
   brief text. That is the launch path working, not failing.
+- Short vs full SHA mismatch: `runCheck` stores the full 40-char SHA from `git rev-parse HEAD`
+  (while printing the 7-char prefix), whereas `setStatus`, `recordApproval`, and `canMerge`
+  compare commit strings literally. Passing a 7-char short SHA causes `has no passing check at
+  <short>` and `approval is stale at <full> vs <short>` loops; use the full 40-char SHA until
+  the engine canonicalizes commit SHAs.

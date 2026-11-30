@@ -20,8 +20,9 @@ What proves it works:
 - `scripts/verify-tools.mjs` — deterministic dummy-repo E2E: imports the real extension with a
   stub `ctx` and calls the real tool handlers. ~1 min. No model in the loop.
 - `skills/verify-factory/scripts/check-model-only-handoff.mjs` — regression check proving
-  `launchAgent` emits a direct-launch handoff (and never misreports `pi-subagents` as missing)
-  when `subagent` is registered with `exposure: "model-only"`.
+  `launchAgent` emits a direct-launch handoff matching `pi-subagents` 0.90.0 (`options={"skill":...}`,
+  `cwd`, commit protocol, and role brief — and never misreports `pi-subagents` as missing) when
+  `subagent` is registered with `exposure: "model-only"`.
 - `skills/verify-factory/scripts/doctor.sh` — read-only preflight across extension, gate,
   hooks, worktrees, and optional fixture repo reachability.
 - `scripts/check-commits.sh [repo]` — hook wiring plus `base..HEAD` range re-validation.

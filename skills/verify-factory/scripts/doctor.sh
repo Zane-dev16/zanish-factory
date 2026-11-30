@@ -25,9 +25,10 @@ fi
 
 if git -C "$PKG_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "head: $(git -C "$PKG_ROOT" rev-parse --short HEAD 2>/dev/null || echo unborn) $(git -C "$PKG_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo detached)"
-  echo "hooksPath: $(git -C "$PKG_ROOT" config --get core.hooksPath 2>/dev/null || echo unset)"
-  if command -v node >/dev/null 2>&1 && [ -f "$GUARD" ]; then
-    node "$GUARD" --hooks "$PKG_ROOT" 2>&1 | tail -n 1 || true
+  HOOKS_PATH="$(git -C "$PKG_ROOT" config --get core.hooksPath 2>/dev/null || true)"
+  echo "hooksPath: ${HOOKS_PATH:-unset}"
+  if [ -n "$HOOKS_PATH" ] && command -v node >/dev/null 2>&1 && [ -f "$GUARD" ]; then
+    node "$GUARD" --hooks "$PKG_ROOT" 2>&1 | head -n 1 || true
   fi
 fi
 

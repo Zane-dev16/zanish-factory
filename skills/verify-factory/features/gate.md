@@ -7,9 +7,10 @@ bash script that checks every invariant and exits 0 only when nothing failed. It
   commands/tools, role briefs, skill wiring, merge-gate logic, hook and protocol files;
 - commit-guard checks: hook wiring, `base..HEAD` range, and the printed example message;
 - model-only subagent handoff regression check:
-  `skills/verify-factory/scripts/check-model-only-handoff.mjs` (runs visibly; reports `XFAIL`
-  with a pointer to the dispatch fix while broken on `main`, and flips to `PASS` once fixed);
-- the behavioral tool gate: `scripts/verify-tools.mjs` (see `tool-harness.md`).
+  `skills/verify-factory/scripts/check-model-only-handoff.mjs` (runs in the gate and passes
+  after commit `8acc6e0`; `scripts/verify-factory.sh` still has an `XFAIL` branch pending
+  promotion to a hard `FAIL`);
+- the behavioral tool gate: `scripts/verify-tools.mjs` (see `tool-harness.md`, 595+ assertions).
 
 There is no `npm test` and no `node --test` suite. This script is the suite.
 
@@ -62,10 +63,10 @@ bash scripts/verify-factory.sh
 
 Known states, neither of which is a silent pass:
 
-- `XFAIL: model-only subagent handoff check` — the check ran and failed visibly as expected
-  until the `launchAgent` model-only dispatch fix lands on `main` (see
-  `skills/verify-factory/scripts/check-model-only-handoff.mjs`). Once the fix lands, the check
-  passes and the `XFAIL` marker should be removed so regressions fail the gate hard.
+- `XFAIL: model-only subagent handoff check` — the dispatch fix landed in `8acc6e0`, so this
+  check now passes (`PASS: model-only subagent handoff check`). Note that `scripts/verify-factory.sh`
+  still falls back to `xno` rather than `no` if it regresses; the engine needs that branch
+  promoted to a hard `FAIL`.
 - `FAIL: enclosing hook wiring check` — an enclosing workspace repo points `core.hooksPath` at
   another checkout (for example a removed lane). Repair by running
   `bash scripts/install-hooks.sh <enclosing-repo>` from the checkout you are verifying.

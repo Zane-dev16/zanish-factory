@@ -77,45 +77,60 @@ try {
     registerCommand: () => {},
     on: () => {},
     sendMessage: () => {},
-    getAllTools: () => [{ name: "subagent" }],
+    getAllTools: () => [{ name: "bash" }, { name: "subagent" }],
   };
   mod.default(pi);
 
   const ctx = {
     cwd: repo,
     hasUI: false,
+    tools: [{ name: "bash" }],
     ui: { notify: () => {} },
-    executeTool: async (name) => {
+    executeTool: async (name, params) => {
       if (name === "subagent") {
         return {
           isError: true,
           result: { content: [{ type: "text", text: "Tool subagent not found" }] },
         };
       }
+      if (name === "bash") {
+        const r = spawnSync("bash", ["-c", params?.command || ""], { cwd: repo, encoding: "utf8" });
+        const out = `${r.stdout || ""}${r.stderr || ""}`;
+        return { isError: r.status !== 0, result: { content: [{ type: "text", text: out }] } };
+      }
       return { isError: false, result: { content: [{ type: "text", text: "" }] } };
     },
   };
 
   await tools.get("planVerdict").execute("1", { taskId: "t1", size: "small", why: "probe" }, null, null, ctx);
+  await tools.get("ensureWorktree").execute("2", { taskId: "t1" }, null, null, ctx);
   const res = await tools
     .get("launchAgent")
-    .execute("2", { taskId: "t1", role: "builder", task: "do x" }, null, null, ctx);
+    .execute("3", { taskId: "t1", role: "builder", task: "do x" }, null, null, ctx);
   const text = (res.content || []).map((c) => c.text || "").join("\n");
 
+  const expectedLane = path.join(repo, ".pi", "factory", "worktrees", "t1");
   const hasFalseMissing = /Missing prerequisite: the "subagent" tool is not installed/i.test(text);
   const hasHandoff = /directly with the subagent tool:/i.test(text);
-  // Accept either `skill=["reuse-first",...]` or `options={"skill":["reuse-first",...]}`
-  const hasSkill = /(?:skill=|options=\{"skill":)\["reuse-first"/.test(text);
+  const hasSkill = /options=\{"skill":\["reuse-first"/.test(text);
+  const hasCwd = text.includes(`cwd=${JSON.stringify(expectedLane)}`);
+  const hasLaneBrief = text.includes(`Task lane: do all file work inside ${expectedLane}`);
+  const hasCommitProtocol = /Commit protocol:.*skills\/commit-protocol\/SKILL\.md/.test(text);
+  const hasRoleBrief = /# Builder\b/.test(text);
 
-  if (hasFalseMissing || !hasHandoff || !hasSkill) {
-    console.error("FAIL: launchAgent misclassified registered model-only subagent tool as missing prerequisite");
+  if (hasFalseMissing || !hasHandoff || !hasSkill || !hasCwd || !hasLaneBrief || !hasCommitProtocol || !hasRoleBrief) {
+    console.error("FAIL: launchAgent model-only handoff check failed");
     console.error("  hasFalseMissing:", hasFalseMissing);
     console.error("  hasHandoff:", hasHandoff);
-    console.error("  hasSkill:", hasSkill);
-    console.error("  output:", text.slice(0, 400));
+    console.error("  hasSkill (pi-subagents 0.90 options.skill):", hasSkill);
+    console.error("  hasCwd:", hasCwd);
+    console.error("  hasLaneBrief:", hasLaneBrief);
+    console.error("  hasCommitProtocol:", hasCommitProtocol);
+    console.error("  hasRoleBrief:", hasRoleBrief);
+    console.error("  output:", text.slice(0, 500));
     process.exit(1);
   }
-  console.log("PASS: launchAgent returned direct-launch handoff with role brief & skill scoping");
+  console.log("PASS: launchAgent returned direct-launch handoff with role brief, lane cwd, commit protocol & options.skill scoping");
 } finally {
   fs.rmSync(tmpPkg, { recursive: true, force: true });
   fs.rmSync(repo, { recursive: true, force: true });
