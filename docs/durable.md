@@ -44,6 +44,21 @@ record (path, branch, base, tip, state); a **worker** is one `factory.role` sess
   docs-updater receipt. `merged` and `abandoned` close live sessions; `paused` leaves them.
 - Tool names and parameters are unchanged from the pre-rebase factory.
 
+## Commit scopes (`commitScopes`)
+
+The factory's `commit-msg` hook (`scripts/commit-guard.mjs`) enforces Conventional Commits
+(`type(scope): summary`) with a required scope matching `[a-z-]+`:
+
+- **Repos with conventional history:** `/setup-factory` reads recent commit subjects and records
+  the observed scopes in `<scope>/.pi/factory.json` as `"commitScopes": [...]`.
+- **Fresh repos with no conventional history:** `/setup-factory` bootstraps a starter set from
+  `package.json`'s unscoped `name` (or the repository directory name, falling back to `app`) plus
+  `docs` and `chore` (and prompts for custom scopes in interactive UI), so a new project can use
+  its own scope on the very first commit instead of inheriting the factory's own default set
+  (`factory`, `docs`, `agents`, `skills`).
+- **Changing scopes:** edit `"commitScopes"` in `<scope>/.pi/factory.json` at any time. The
+  guard reads it live on the next commit.
+
 ## Lanes
 
 - One `lane` record per task: path, branch, base branch/commit, last observed tip, and state

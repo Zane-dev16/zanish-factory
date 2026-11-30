@@ -158,8 +158,10 @@ function validateSubject(line, scopes, scopeLabel) {
   const [, type, scope, , summary] = m;
   if (!TYPES.has(type)) return { ok: false, reason: `type "${type}" is outside the standard set: ${[...TYPES].join(", ")}` };
   if (!scope) return { ok: false, reason: "scope is required" };
-  if (!scopes.includes(scope))
-    return { ok: false, reason: `scope "${scope}" is outside ${scopeLabel}: ${scopes.join(", ")}` };
+  if (!scopes.includes(scope)) {
+    const hint = scopeLabel === "the default set" ? " (set commitScopes in .pi/factory.json to define project scopes)" : "";
+    return { ok: false, reason: `scope "${scope}" is outside ${scopeLabel}: ${scopes.join(", ")}${hint}` };
+  }
   if (!summary) return { ok: false, reason: "summary is missing" };
   if (summary.endsWith(".")) return { ok: false, reason: "summary has a trailing period" };
   if (summary[0] !== summary[0].toLowerCase()) return { ok: false, reason: `summary must start lowercase: "${summary.slice(0, 60)}"` };

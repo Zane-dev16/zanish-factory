@@ -384,24 +384,88 @@ function wireRangeCheck(cwd: string, command: string): RangeWiring {
 }
 
 /**
- * Propose the commit scopes observed in recent commit subjects: ask with a UI, record with no
- * UI. Never invents a scope: an empty observation list proposes nothing.
- * @param {any} ctx @param {string} cwd @returns {Promise<{ scopes: string[] | null, counts: string }>}
+ * Derive a valid starter scope name from package.json's unscoped name or the repo directory name.
+ * Always conforms to SCOPE_RE ([a-z-]+), falling back to "app".
+ * @param {string} cwd @returns {string}
  */
-async function proposeCommitScopes(ctx: any, cwd: string): Promise<{ scopes: string[] | null; counts: string }> {
-  const observed = observedScopes(cwd);
-  if (!observed.length) return { scopes: null, counts: "" };
-  const proposal = observed.map((o) => o.scope);
-  const counts = observed.map((o) => `${o.scope} ${o.count}`).join(", ");
-  let accept = !ctx.hasUI;
-  if (ctx.hasUI) {
-    const yes = await ctx.ui.confirm(
-      "Record the commit scopes observed in recent commit subjects?",
-      `Observed: ${counts}. Recording publishes these as this workspace's scope set; unobserved scopes stay rejected.`,
-    );
-    accept = yes === true;
+function deriveRepoScope(cwd: string): string {
+  let raw = "";
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(cwd, "package.json"), "utf8"));
+    if (typeof pkg?.name === "string" && pkg.name.trim()) {
+      raw = pkg.name.trim().replace(/^@[^/]+\//, "");
+    }
+  } catch {
+    // no readable package.json
   }
-  return accept ? { scopes: proposal, counts } : { scopes: null, counts };
+  if (!raw) raw = path.basename(path.resolve(cwd));
+  const slug = raw
+    .toLowerCase()
+    .replace(/[^a-z-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  return slug && SCOPE_RE.test(slug) ? slug : "app";
+}
+
+/**
+ * Parse a comma- or whitespace-separated scope input string into deduplicated valid scopes.
+ * @param {string} raw @returns {string[] | null}
+ */
+function parseScopeInput(raw: string): string[] | null {
+  const parts = raw
+    .split(/[,\s]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const unique = [...new Set(parts)];
+  return validScopes(unique);
+}
+
+/**
+ * Propose commit scopes for a repo:
+ * - When recent commits already use conventional scopes, offer that observed set.
+ * - When no scopes are observed (a brand-new or non-conventional repo), bootstrap a starter set
+ *   derived from package.json name or directory name (plus `docs` and `chore`, or custom input
+ *   when UI is present) so the app repo owns its scopes instead of inheriting the factory's own
+ *   default set.
+ * @param {any} ctx @param {string} cwd @returns {Promise<{ scopes: string[] | null, counts: string, source: "observed" | "bootstrapped" | "declined" }>}
+ */
+async function proposeCommitScopes(
+  ctx: any,
+  cwd: string,
+): Promise<{ scopes: string[] | null; counts: string; source: "observed" | "bootstrapped" | "declined" }> {
+  const observed = observedScopes(cwd);
+  if (observed.length) {
+    const proposal = observed.map((o) => o.scope);
+    const counts = observed.map((o) => `${o.scope} ${o.count}`).join(", ");
+    let accept = !ctx.hasUI;
+    if (ctx.hasUI) {
+      const yes = await ctx.ui.confirm(
+        "Record the commit scopes observed in recent commit subjects?",
+        `Observed: ${counts}. Recording publishes these as this workspace's scope set; unobserved scopes stay rejected.`,
+      );
+      accept = yes === true;
+    }
+    return accept ? { scopes: proposal, counts, source: "observed" } : { scopes: null, counts, source: "declined" };
+  }
+  const primary = deriveRepoScope(cwd);
+  const starter = [...new Set([primary, "docs", "chore"])];
+  if (ctx.hasUI) {
+    if (typeof ctx.ui?.input === "function") {
+      const entered = await ctx.ui.input(
+        "Commit scopes for this repo (comma-separated, [a-z-]+):",
+        starter.join(", "),
+      );
+      const parsed = typeof entered === "string" ? parseScopeInput(entered) : null;
+      if (parsed) return { scopes: parsed, counts: "", source: "bootstrapped" };
+    } else {
+      const yes = await ctx.ui.confirm(
+        `Record starter commit scopes (${starter.join(", ")}) for this repo?`,
+        "No conventional commit scopes were found in recent history. Recording a project scope set keeps commits out of the factory's own default scopes. You can edit commitScopes in .pi/factory.json anytime.",
+      );
+      if (yes === false) return { scopes: null, counts: "", source: "declined" };
+    }
+  }
+  return { scopes: starter, counts: "", source: "bootstrapped" };
 }
 
 type RepoFacts = {
@@ -2481,11 +2545,13 @@ async function createFactory(
   else emit(ctx, `Gitignore: skipped (${ignore.reason})`);
 
   const scopeOffer = await proposeCommitScopes(ctx, scopeDir);
-  if (scopeOffer.scopes)
-    emit(ctx, `Commit scopes: recorded the observed set ${scopeOffer.scopes.join(", ")} (counts: ${scopeOffer.counts}).`);
+  if (scopeOffer.scopes && scopeOffer.source === "observed")
+    emit(ctx, `Commit scopes: recorded the observed set ${scopeOffer.scopes.join(", ")} (counts: ${scopeOffer.counts}). Edit commitScopes in .pi/factory.json to change them.`);
+  else if (scopeOffer.scopes && scopeOffer.source === "bootstrapped")
+    emit(ctx, `Commit scopes: none observed in history; bootstrapped starter set ${scopeOffer.scopes.join(", ")}. Commits must match type(scope): summary with scope in [${scopeOffer.scopes.join(", ")}]. Edit commitScopes in .pi/factory.json anytime.`);
   else if (scopeOffer.counts)
     emit(ctx, `Commit scopes: observed ${scopeOffer.counts} but declined; the guard default (${DEFAULT_SCOPE_LIST}) applies.`);
-  else emit(ctx, `Commit scopes: none observed in recent commit subjects; the guard default (${DEFAULT_SCOPE_LIST}) applies.`);
+  else emit(ctx, `Commit scopes: declined; the guard default (${DEFAULT_SCOPE_LIST}) applies. Edit commitScopes in .pi/factory.json to set project scopes.`);
 
   let checkCommand = facts.check;
   let rangeWiring: RangeWiring | null = null;
@@ -2670,7 +2736,7 @@ async function updateFactory(
     const observed = observedScopes(scopeDir);
     if (!observed.length) {
       unchanged.push("commitScopes");
-      emit(ctx, `Commit scopes: none observed in recent commit subjects; the guard default (${DEFAULT_SCOPE_LIST}) applies.`);
+      emit(ctx, `Commit scopes: none observed in recent commit subjects; the guard default (${DEFAULT_SCOPE_LIST}) applies. Set commitScopes in .pi/factory.json to define project scopes.`);
     } else {
       const proposal = observed.map((o) => o.scope);
       const counts = observed.map((o) => `${o.scope} ${o.count}`).join(", ");

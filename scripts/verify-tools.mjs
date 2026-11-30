@@ -4420,6 +4420,59 @@ test("setup-factory ensures .pi/ is gitignored so factory state and evidence can
   record(updLogs.join("\n").includes("Gitignore: .pi/ already ignored"), "update reports .pi/ already ignored", updLogs.join("\n"));
 });
 
+test("fresh repo bootstraps its own commitScopes so the first commit can use its own scope", async () => {
+  const repo = tempGitRepo();
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "@acme/greet-app" }, null, 2));
+  fs.writeFileSync(path.join(repo, "README.md"), "# greet-app\n");
+  runGit(repo, ["add", "-A"]);
+  runGit(repo, ["commit", "-q", "-m", "Initial commit without conventional scope"]);
+
+  const logs = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const config = readConfig(repo);
+  record(
+    JSON.stringify(config.commitScopes) === JSON.stringify(["greet-app", "docs", "chore"]),
+    "fresh setup derives starter commitScopes from package.json unscoped name",
+    JSON.stringify(config.commitScopes),
+  );
+  const text = logs.join("\n");
+  record(
+    text.includes("bootstrapped starter set greet-app, docs, chore") && text.includes(".pi/factory.json"),
+    "fresh setup prints the bootstrapped scopes and where to edit them",
+    text,
+  );
+
+  // The very first commit with the repo's own scope passes the commit guard hook.
+  fs.writeFileSync(path.join(repo, "MSG"), "feat(greet-app): add greet function\n");
+  const ok = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(ok.status === 0, "the repo's own bootstrapped scope passes the commit guard", ok.stdout);
+
+  // Meanwhile the factory's own default scope is not forced onto the app repo.
+  fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): wrong scope for app\n");
+  const bad = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(bad.status !== 0, "the factory default scope does not hijack the app repo", bad.stdout);
+
+  // Interactive UI input lets the user specify custom scopes on first setup.
+  const repo2 = tempGitRepo();
+  fs.rmSync(path.join(repo2, ".pi"), { recursive: true, force: true });
+  fs.writeFileSync(path.join(repo2, "README.md"), "# custom\n");
+  runGit(repo2, ["add", "-A"]);
+  runGit(repo2, ["commit", "-q", "-m", "init"]);
+  await withLogs(async () => {
+    const { run, ctx } = harness(repo2, { hasUI: true, confirm: true });
+    ctx.ui.input = async () => "api, web, docs";
+    await run("setup-factory");
+  });
+  record(
+    JSON.stringify(readConfig(repo2).commitScopes) === JSON.stringify(["api", "web", "docs"]),
+    "interactive setup records user-entered commitScopes on bootstrap",
+    JSON.stringify(readConfig(repo2).commitScopes),
+  );
+});
+
 // A fake git that owns a set of worktree lanes. Answers the LANE diagnosis the factory asks
 // for, answers the WT markers on add, registers lanes on add, and drops them on remove.
 // `branches` carries a branch with a tip but no lane, for the resume path; real worktree state

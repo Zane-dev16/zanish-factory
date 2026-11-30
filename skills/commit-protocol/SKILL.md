@@ -27,8 +27,18 @@ applies:
     factory | docs | agents | skills
 
 No other scope passes. `scripts/commit-guard.mjs` enforces exactly this, and a rejection names
-the declared set plus a valid example using a declared scope. `/setup-factory` records the set
-it observes in recent conventional commit subjects; it never invents a scope.
+the declared set plus a valid example using a declared scope.
+
+How a repo acquires its scopes:
+
+- **Existing conventional history:** `/setup-factory` observes scopes in recent commit subjects
+  and records that set in `.pi/factory.json` under `commitScopes`.
+- **Fresh repo (no conventional commits yet):** `/setup-factory` bootstraps a starter set
+  derived from `package.json`'s unscoped `name` (or the repo directory name, falling back to
+  `app`) plus `docs` and `chore` — or accepts a custom comma-separated list in interactive UI —
+  so the very first commit can use the project's own scope instead of the factory defaults.
+- **Manual changes anytime:** edit the top-level `"commitScopes": ["my-app", "docs", "chore"]`
+  array in `<repo>/.pi/factory.json`. Every entry must match `^[a-z-]+$`.
 
 ## Local hook
 
