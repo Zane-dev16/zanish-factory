@@ -57,7 +57,6 @@ export type LedgerTask = {
   status: TaskStatus;
   size: TaskSize | null;
   why: string | null;
-  planPath: string | null;
   approvals: LedgerApproval[];
   check: LedgerCheck | null;
   /** Base branch the task was opened from: recorded on the first lane open, never silently changed. */
@@ -125,7 +124,6 @@ export function emptyLedgerTask(now: string): LedgerTask {
     status: "running",
     size: null,
     why: null,
-    planPath: null,
     approvals: [],
     check: null,
     baseBranch: null,

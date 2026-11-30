@@ -1230,7 +1230,6 @@ export default function factory(pi: ExtensionAPI): void {
         (t) => {
           t.size = params.size;
           t.why = params.why;
-          t.planPath = planPath(ctx.cwd, params.taskId);
         },
         { event: { kind: "running", commit: task?.commit ?? null, note: `size=${params.size}: ${params.why}` } },
       );
