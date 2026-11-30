@@ -3438,14 +3438,68 @@ test("verifier launch carries the verification skill path", async () => {
   fakeVerify(dir);
   const { call, subagentCalls } = harness(dir);
   await call("planVerdict", { taskId: "vs1", size: "small", why: "probe" });
-  const skillPath = path.join(dir, ".pi", "skills", "verify-app", "SKILL.md");
+  const skillDir = path.join(dir, ".pi", "skills", "verify-app");
+  const skillPath = path.join(skillDir, "SKILL.md");
   await call("launchAgent", { taskId: "vs1", role: "verifier", task: "verify it" });
   const verifierSent = subagentCalls.filter((c) => c.name === "subagent").at(-1).args.task;
   record(verifierSent.includes(`Verification skill: ${skillPath}.`), "verifier brief includes the skill path", verifierSent.slice(0, 200));
+  record(
+    verifierSent.includes(`Resolve skill-relative paths such as features/*.md against the skill directory (${skillDir}), never against the task lane.`),
+    "verifier brief resolves skill-relative paths against the skill directory, not the lane",
+    verifierSent.slice(0, 400),
+  );
   record(verifierSent.includes("A passing configured check is not verification by itself."), "verifier brief says a passing check is not verification", verifierSent.slice(-200));
   await call("launchAgent", { taskId: "vs1", role: "builder", task: "build it" });
   const builderSent = subagentCalls.filter((c) => c.name === "subagent").at(-1).args.task;
   record(!builderSent.includes("Verification skill:"), "builder brief carries no verification skill line", builderSent.slice(0, 200));
+});
+
+test("verifier running in a real gitignored lane resolves skill feature files via the briefed skill directory", async () => {
+  const repo = tempGitRepo();
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".pi/\n");
+  runGit(repo, ["add", ".gitignore"]);
+  runGit(repo, ["commit", "-q", "-m", "chore(app): ignore .pi"]);
+
+  // Task zero writes SKILL.md and features/gate.md in the gitignored main checkout.
+  const skillDir = path.join(repo, ".pi", "skills", "verify-app");
+  const featureRel = path.join("features", "gate.md");
+  fs.mkdirSync(path.join(skillDir, "features"), { recursive: true });
+  fs.writeFileSync(
+    path.join(skillDir, "SKILL.md"),
+    "---\nname: verify-app\ndescription: verify app\n---\nSee `features/gate.md`.\n",
+  );
+  fs.writeFileSync(path.join(skillDir, featureRel), "# Gate feature\nrun check\n");
+
+  const { call, subagentCalls } = harness(repo, { bashResult: realBash(repo) });
+  await call("planVerdict", { taskId: "vfeat1", size: "small", why: "feature resolution check" });
+  await call("ensureWorktree", { taskId: "vfeat1" });
+  await call("launchAgent", { taskId: "vfeat1", role: "verifier", task: "verify feature" });
+
+  const launch = subagentCalls.filter((c) => c.name === "subagent").at(-1).args;
+  const laneCwd = launch.cwd;
+  record(
+    Boolean(laneCwd) && fs.existsSync(laneCwd) && laneCwd !== repo,
+    "verifier runs with cwd set to the live lane worktree",
+    String(laneCwd),
+  );
+  // Pre-fix failure mode: resolving features/gate.md against the lane cwd does not exist because .pi/ is gitignored.
+  const laneRelative = path.resolve(laneCwd, featureRel);
+  const laneDotPi = path.join(laneCwd, ".pi", "skills", "verify-app", featureRel);
+  record(
+    !fs.existsSync(laneRelative) && !fs.existsSync(laneDotPi),
+    "feature file is absent from the lane worktree (gitignored .pi/)",
+    `${laneRelative} / ${laneDotPi}`,
+  );
+  // Documented resolution: extract the briefed skill directory and resolve features/gate.md against it.
+  const match = launch.task.match(/against the skill directory \(([^)]+)\)/);
+  const briefedSkillDir = match?.[1] ?? "";
+  record(briefedSkillDir === skillDir, "verifier brief names the exact skill directory", briefedSkillDir);
+  const resolvedFeature = path.resolve(briefedSkillDir, featureRel);
+  record(
+    fs.existsSync(resolvedFeature) && fs.readFileSync(resolvedFeature, "utf8").includes("# Gate feature"),
+    "verifier in lane reads features/gate.md via the briefed skill directory",
+    resolvedFeature,
+  );
 });
 
 test("builder launch carries the commit protocol path and its skill list", async () => {

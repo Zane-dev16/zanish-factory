@@ -1570,8 +1570,9 @@ export default function factory(pi: ExtensionAPI): void {
           }\n\n`
         : "";
       const verifierSkill = params.role === "verifier" ? verificationSkillPath(ctx.cwd) : null;
+      const verifierSkillDir = verifierSkill ? path.dirname(verifierSkill) : null;
       const verifierLine = verifierSkill
-        ? `Verification skill: ${verifierSkill}. Read it and follow its Launch, Doctor, Drive, Evidence, and Cleanup steps against this task. A passing configured check is not verification by itself.\n\n`
+        ? `Verification skill: ${verifierSkill}. Read it and follow its Launch, Doctor, Drive, Evidence, and Cleanup steps against this task. Resolve skill-relative paths such as features/*.md against the skill directory (${verifierSkillDir}), never against the task lane. A passing configured check is not verification by itself.\n\n`
         : "";
       const protocolLine = plan.protocol
         ? `Commit protocol: ${commitProtocolPath()}. Read it before any commit; the tracked commit-msg hook and the pre-merge range check enforce it.\n\n`
@@ -2754,7 +2755,7 @@ async function createFactory(
   const brief = [
     `Task zero for the new factory at ${scopeDir}.`,
     `Generate the project verification skill before anything else. Follow the create-verification skill exactly and interview the repo, not the user:`,
-    `write ${skillsDir}/verify-<app>/SKILL.md with Launch, Doctor, Drive, Evidence, and Cleanup, plus features/ for the top 3 to 5 features.`,
+    `write ${skillsDir}/verify-<app>/SKILL.md with Launch, Doctor, Drive, Evidence, and Cleanup, plus features/ for the top 3 to 5 features (note in SKILL.md that skill-relative paths like features/*.md resolve against the skill directory, i.e. the parent of SKILL.md, never against a task lane).`,
     `Then run those instructions once on one feature end to end and confirm the evidence still exists after cleanup. Never-executed counts as draft.`,
     `Prefer a harness the repo already has: Playwright, Cypress, a PTY helper, or curl. Do not add a verification framework.`,
     `Report the skill path and the proof you ran. Builders stay refused until ${skillsDir}/verify-*/SKILL.md exists.`,

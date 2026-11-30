@@ -33,6 +33,8 @@ Write `.pi/skills/verify-<app>/SKILL.md` with frontmatter (`name: verify-<app>`,
 
 Create `.pi/skills/verify-<app>/features/` with one file per top feature (top 3-5 from routes, commands, menus, docs). Each file answers: what it is, how a user reaches it, how to drive it with the harness, what end state proves it works.
 
+In `SKILL.md`, state that skill-relative references (such as `features/*.md`) resolve against the skill directory (the parent of `SKILL.md`), never against the verifier's task lane or working directory, because `.pi/` is gitignored and absent from lanes.
+
 ## Prove it before handing over
 
 Run the generated instructions once on one feature: launch, doctor, drive, evidence, cleanup. Confirm the evidence still exists after cleanup. Fix what fails. Never-executed counts as draft, not a deliverable.
