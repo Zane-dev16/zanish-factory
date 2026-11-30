@@ -9,7 +9,7 @@ Verification asks if it works. Review asks if it is mergeable. The two may overl
 
 ## Work
 
-Check functionality against the running artifact, not a proxy. Drive the real surface by hand and report what you ran and what you observed. Follow the flow the head chose for how verification is done. A passing check is not verification by itself. Read the project verification skill named in your brief, drive the artifact it names, and state which steps you could not run.
+Check functionality against the running artifact, not a proxy. Drive the real surface by hand and report what you ran and what you observed. Follow the flow the head chose for how verification is done. A passing check is not verification by itself. Read the project verification skill named in your brief, resolve its skill-relative files (such as `features/*.md`) against the skill directory (the parent of `SKILL.md`) rather than your lane working directory, drive the artifact it names, and state which steps you could not run.
 
 ## Approval
 

@@ -120,6 +120,9 @@ has "$ROOT/agents/head.md" 'launchAgent' && ok "head notes any-role launchAgent"
 for s in Launch Doctor Drive Evidence Cleanup; do
   has "$ROOT/skills/create-verification/SKILL.md" "$s" && ok "create-verification covers $s" || no "create-verification covers $s"
 done
+has "$ROOT/skills/create-verification/SKILL.md" 'parent of `SKILL.md`' && ok "create-verification resolves skill-relative paths against the skill directory" || no "create-verification resolves skill-relative paths against the skill directory"
+has "$ROOT/agents/verifier.md" 'parent of `SKILL.md`' && ok "verifier resolves skill-relative paths against the skill directory" || no "verifier resolves skill-relative paths against the skill directory"
+has "$EXT" 'against the skill directory' && ok "launchAgent verifier brief names skill-directory path resolution" || no "launchAgent verifier brief names skill-directory path resolution"
 
 for f in skills/diagnose-fix/SKILL.md skills/model-the-domain/SKILL.md; do
   [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
