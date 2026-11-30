@@ -1391,8 +1391,10 @@ test("the behavioural gate proves providerless planVerdict and canMerge on the r
   fakeVerify(dir);
   const durable = durableOf(mod);
   // Providerless is a property of the runtime the tools open, and the ambient environment must
-  // not be able to supply a provider either: strip every provider key and base URL around the
-  // open and the calls, then hand the environment back.
+  // not be able to supply a provider either. The catalog is already empty by construction
+  // (createModels() registers nothing), so this strip only covers the keys a resolver could still
+  // read: variables ending in API_KEY, BASE_URL, BEDROCK, or VERTEX, and anything carrying an
+  // AWS_, AZURE_OPENAI_, or GEMINI_ prefix. The environment comes back after the open and calls.
   const providerKeys = Object.keys(process.env).filter(
     (key) => /(^|_)(API_KEY|BASE_URL|BEDROCK|VERTEX)$/.test(key) || /^(AWS|AZURE_OPENAI|GEMINI)_/.test(key),
   );
