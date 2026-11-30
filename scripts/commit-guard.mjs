@@ -168,10 +168,10 @@ function validateSubject(line, scopes, scopeLabel) {
   return { ok: true, reason: "" };
 }
 
-/** @param {string} reason @param {string[]} scopes @returns {never} */
+/** @param {string} reason @param {string[]} [scopes] @returns {never} */
 function reject(reason, scopes) {
   console.log(`FAIL: ${reason}`);
-  console.log(`Valid example: ${exampleLine(scopes)}`);
+  if (Array.isArray(scopes) && scopes.length > 0) console.log(`Valid example: ${exampleLine(scopes)}`);
   process.exit(1);
 }
 
