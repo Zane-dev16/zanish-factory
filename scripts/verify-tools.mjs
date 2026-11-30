@@ -4386,6 +4386,40 @@ test("missing pi-subagents prerequisite is caught at setup and launchAgent", asy
   record(!rawOut.includes("directly with the subagent tool"), "raw Tool subagent not found never tells the head to call the missing tool", rawOut);
 });
 
+test("setup-factory ensures .pi/ is gitignored so factory state and evidence cannot be committed", async () => {
+  const repo = tempGitRepo();
+  fs.writeFileSync(path.join(repo, "app.js"), "export const x = 1;\n");
+  runGit(repo, ["add", "app.js"]);
+  runGit(repo, ["commit", "-q", "-m", "init"]);
+
+  const logs = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const gitignorePath = path.join(repo, ".gitignore");
+  record(fs.existsSync(gitignorePath), "fresh setup creates .gitignore when absent");
+  const content = fs.readFileSync(gitignorePath, "utf8");
+  record(content.split(/\r?\n/).includes(".pi/"), ".gitignore contains .pi/", content);
+  record(logs.join("\n").includes("Gitignore: added .pi/"), "setup reports adding .pi/ to .gitignore", logs.join("\n"));
+
+  // Create fake durable state and evidence under .pi/ and verify git status ignores all of it.
+  fs.mkdirSync(path.join(repo, ".pi", "factory", "durable"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".pi", "factory", "durable", "factory.sqlite"), "db");
+  fs.mkdirSync(path.join(repo, ".pi", "skills", "verify-app", "evidence"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".pi", "skills", "verify-app", "evidence", "run.log"), "ok\n");
+  const status = runGit(repo, ["status", "--porcelain"]);
+  record(!status.includes(".pi"), "git status ignores .pi/ state and evidence", status);
+
+  // Second setup (update) keeps .gitignore unchanged and does not duplicate .pi/.
+  const updLogs = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const after = fs.readFileSync(gitignorePath, "utf8");
+  record(after === content, "second setup does not duplicate .pi/ in .gitignore", after);
+  record(updLogs.join("\n").includes("Gitignore: .pi/ already ignored"), "update reports .pi/ already ignored", updLogs.join("\n"));
+});
+
 // A fake git that owns a set of worktree lanes. Answers the LANE diagnosis the factory asks
 // for, answers the WT markers on add, registers lanes on add, and drops them on remove.
 // `branches` carries a branch with a tip but no lane, for the resume path; real worktree state

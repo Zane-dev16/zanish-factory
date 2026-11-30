@@ -41,6 +41,7 @@ type HumanRequest = {
 };
 const MAX_HUMAN_RETRIES = 3;
 type HooksOutcome = { status: "unchanged" | "installed" | "skipped"; reason: string };
+type GitignoreOutcome = { status: "added" | "present" | "skipped"; reason: string };
 type ScopeCount = { scope: string; count: number };
 type RangeWiring = { command: string; action: "appended" | "replaced" | "unchanged" | "left"; note: string };
 
@@ -2387,10 +2388,43 @@ export default function factory(pi: ExtensionAPI): void {
 }
 
 /**
+ * Ensure `.pi/` is ignored in the target git repository's `.gitignore`, so factory state
+ * (config, durable sqlite ledger, plans, worktrees, verification skills, evidence) cannot be
+ * accidentally committed via `git add -A`. Never modifies `.gitignore` when `.pi` or `.pi/`
+ * is already ignored there.
+ * @param {string} scopeDir @returns {GitignoreOutcome}
+ */
+function ensurePiGitignored(scopeDir: string): GitignoreOutcome {
+  let toplevel: string;
+  try {
+    toplevel = execFileSync("git", ["-C", scopeDir, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    return { status: "skipped", reason: "not a git repo" };
+  }
+  const gitignorePath = path.join(toplevel, ".gitignore");
+  let existing = "";
+  try {
+    existing = fs.readFileSync(gitignorePath, "utf8");
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") return { status: "skipped", reason: `unreadable .gitignore (${e?.message ?? "error"})` };
+  }
+  const lines = existing.split(/\r?\n/).map((line) => line.trim());
+  if (lines.some((line) => line === ".pi" || line === ".pi/" || line === "/.pi" || line === "/.pi/")) {
+    return { status: "present", reason: gitignorePath };
+  }
+  const sep = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+  fs.writeFileSync(gitignorePath, `${existing}${sep}.pi/\n`);
+  return { status: "added", reason: gitignorePath };
+}
+
+/**
  * Fresh setup: inspect, propose, ask only what matters, then record identity, flow, check,
- * commit scopes, hooks, and the range-check wiring in one config. Ends with task zero and
- * mode on, exactly as before; the added wiring rides on the same flow. Mode and session
- * messaging are session-scoped closures, so the handler passes them in.
+ * commit scopes, hooks, gitignore, and the range-check wiring in one config. Ends with task
+ * zero and mode on, exactly as before; the added wiring rides on the same flow. Mode and
+ * session messaging are session-scoped closures, so the handler passes them in.
  * @param {any} ctx
  * @param {{ setMode: (on: boolean, ctx: any) => void, sendMessage: (msg: any, opts: any) => void, subagentAvailable: boolean | null }} deps
  * @returns {Promise<void>}
@@ -2440,6 +2474,11 @@ async function createFactory(
   if (hooks.status === "unchanged") emit(ctx, `Hooks: core.hooksPath ${hooks.reason} (unchanged)`);
   else if (hooks.status === "installed") emit(ctx, `Hooks: installed core.hooksPath ${hooks.reason}`);
   else emit(ctx, `Hooks: skipped (${hooks.reason})`);
+
+  const ignore = ensurePiGitignored(scopeDir);
+  if (ignore.status === "added") emit(ctx, `Gitignore: added .pi/ to ${ignore.reason}`);
+  else if (ignore.status === "present") emit(ctx, `Gitignore: .pi/ already ignored in ${ignore.reason} (unchanged)`);
+  else emit(ctx, `Gitignore: skipped (${ignore.reason})`);
 
   const scopeOffer = await proposeCommitScopes(ctx, scopeDir);
   if (scopeOffer.scopes)
@@ -2609,6 +2648,18 @@ async function updateFactory(
   } else {
     unchanged.push("hooks");
     emit(ctx, `Hooks: skipped (${hooks.reason})`);
+  }
+
+  const ignore = ensurePiGitignored(scopeDir);
+  if (ignore.status === "added") {
+    changed.push("gitignore");
+    emit(ctx, `Gitignore: added .pi/ to ${ignore.reason}`);
+  } else if (ignore.status === "present") {
+    unchanged.push("gitignore");
+    emit(ctx, `Gitignore: .pi/ already ignored in ${ignore.reason} (unchanged)`);
+  } else {
+    unchanged.push("gitignore");
+    emit(ctx, `Gitignore: skipped (${ignore.reason})`);
   }
 
   const recordedScopes = validScopes(config?.commitScopes);
