@@ -2,16 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Harness } from "@earendil-works/pi-durable";
 import type { Models } from "@earendil-works/pi-ai/models";
-import {
-  defineFactoryDefinitions,
-  type FactoryDefinitions,
-  type FactoryTaskInput,
-  type FactoryTaskResult,
-  type FactoryTaskState,
-  type RoleTaskInput,
-  type RoleTaskResult,
-  type RoleTaskState,
-} from "./definitions.ts";
+import { defineFactoryDefinitions, type FactoryDefinitions } from "./definitions.ts";
 
 /**
  * Scope resolution and the lazy Harness lifecycle.
@@ -182,6 +173,3 @@ export async function closeStores(): Promise<void> {
     }
   }
 }
-
-/** Task input type re-exported for readers of the module. */
-export type { FactoryTaskInput, FactoryTaskResult, FactoryTaskState, RoleTaskInput, RoleTaskResult, RoleTaskState };
