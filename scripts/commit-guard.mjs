@@ -12,8 +12,8 @@
 // missing config or identity fails closed with a repair line. If identity env vars are set, the
 // guard rejects instead of honoring them. The scope set comes from the same config's
 // commitScopes (per workspace), falling back to the default set when absent or invalid. The
-// message expectations follow the standard-commit source at
-// /root/.agents/skills/standard-commit/SKILL.md; this file encodes only the checks.
+// message expectations follow the standard-commit skill
+// (~/.agents/skills/standard-commit/SKILL.md); this file encodes only the checks.
 
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";

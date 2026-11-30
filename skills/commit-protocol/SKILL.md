@@ -10,10 +10,12 @@ This is the factory's commit protocol. It is delivered BY PATH, never registered
 shared catalog, where every child would see it. Delivered by path in the launch brief, it stays
 role-private — only builder and head receive it.
 
-Identity and message expectations come from the standard-commit source. Do not copy them here;
-read the source when you commit:
+Identity and message expectations follow Conventional Commits (`type(scope): summary`,
+imperative lowercase summary, no trailing period, <=72 chars, identity from git config matching
+`.pi/factory.json`, no env overrides). If the `standard-commit` skill is installed on your
+machine, read it when you commit:
 
-    /root/.agents/skills/standard-commit/SKILL.md
+    ~/.agents/skills/standard-commit/SKILL.md
 
 What this protocol adds on top of that source:
 

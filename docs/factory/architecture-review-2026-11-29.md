@@ -49,7 +49,7 @@ this is why the acceptance gate was always run in the main checkout.
 
 Observed: the gate in a fresh lane at `8fcf4e7` was 152 passed, 2 failed before the fix. The
 converse was observed too: a second concurrent review lane
-(`/root/zanish-factory/.pi/factory/review-pony`) pointed the shared `core.hooksPath` at itself,
+(`<workspace>/.pi/factory/review-pony`) pointed the shared `core.hooksPath` at itself,
 and the main checkout's gate then reported the same 152/2. With the content check, every checkout
 is green with any byte-identical copy wired, and a genuine drift still fails.
 
@@ -175,7 +175,7 @@ asserts both records say `main`.
 
 ## Gate
 
-`bash scripts/verify-factory.sh` in this lane (`/root/zanish-factory/.pi/factory/review-arch`):
+`bash scripts/verify-factory.sh` in this lane (`<workspace>/.pi/factory/review-arch`):
 
 | point | static | behavioural | failed |
 | --- | --- | --- | --- |
@@ -200,12 +200,12 @@ ternary with `${task.size}`; the narrowed guard makes that unambiguous, so its l
 ## Re-run
 
 ```bash
-cd /root/zanish-factory/.pi/factory/review-arch
+cd <workspace>/.pi/factory/review-arch
 git log --oneline main..HEAD
 bash scripts/verify-factory.sh
 node scripts/verify-tools.mjs   # the same suite, one case per line
 ```
 
 The lane's `node_modules` is the symlinked pi-durable set from
-`/root/zanish-factory/.pi/factory/durable/node_modules`; the gate needs it and fails closed with
+`<workspace>/.pi/factory/durable/node_modules`; the gate needs it and fails closed with
 the install line without it.

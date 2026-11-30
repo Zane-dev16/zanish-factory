@@ -33,11 +33,14 @@ function sandbox({ durable = true } = {}) {
   // The extension resolves the running package's install-hooks.sh and check-commits.sh from its
   // own location, so the sandbox carries the real scripts and setup exercises the real files.
   fs.cpSync(new URL("../scripts/", import.meta.url), path.join(dir, "scripts"), { recursive: true });
+  const piAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
   const candidates = [
-    "/root/.pi/agent/npm/node_modules",
     ...String(process.env.FACTORY_HOST_MODULES || "").split(":"),
+    path.join(PACKAGE_ROOT, "node_modules"),
+    path.join(piAgentDir, "npm", "node_modules"),
+    path.join(os.homedir(), ".pi", "agent", "npm", "node_modules"),
   ].filter((p) => p && fs.existsSync(path.join(p, "typebox")));
-  if (!candidates.length) throw new Error("cannot find typebox in the host module dirs");
+  if (!candidates.length) throw new Error("cannot find typebox in package or host module dirs (set FACTORY_HOST_MODULES or run npm install)");
   const modules = path.join(dir, "node_modules");
   fs.mkdirSync(modules, { recursive: true });
   fs.symlinkSync(path.join(candidates[0], "typebox"), path.join(modules, "typebox"), "dir");
@@ -3953,7 +3956,7 @@ test("the guard rejects a bad subject and prints a valid example", async () => {
 test("the guard rejects env identity overrides and malformed messages", async () => {
   const repo = tempGitRepo();
   fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): clean subject\n");
-  const envRes = runGuard(["--message-file", path.join(repo, "MSG")], repo, { GIT_AUTHOR_NAME: "Irell Zane" });
+  const envRes = runGuard(["--message-file", path.join(repo, "MSG")], repo, { GIT_AUTHOR_NAME: "Override Dev" });
   record(envRes.status !== 0, "hook mode rejects env identity overrides", envRes.stdout);
   const cases = [
     ["feat(ui): add a button\n", "a scope outside the closed set"],
