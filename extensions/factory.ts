@@ -522,8 +522,20 @@ function durableTool<T extends { execute: (...args: any[]) => Promise<any> }>(de
 
 // Pause/resume log lines live in the ledger now. LogLine: "- <time> | <event> | <commit>".
 // Git branch and worktree stay the source of truth; the event list is only a bookmark.
+// A lane path and branch come from the task id alone. A sanitized id that lost or truncated
+// characters would let two different tasks share one tree, so it carries an FNV-1a digest of the
+// ORIGINAL id: the same id yields the same suffix in every process, and a clean id never moves.
+function taskIdDigest(taskId: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < taskId.length; i += 1) {
+    hash = Math.imul(hash ^ taskId.charCodeAt(i), 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
 function safeTaskId(taskId: string): string {
-  return taskId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80) || "task";
+  const safe = taskId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80) || "task";
+  return safe === taskId ? safe : `${safe}-${taskIdDigest(taskId)}`;
 }
 
 // One lane per task, owned by the factory: the path and branch derive from the task id alone,

@@ -117,5 +117,6 @@ The old JSON/latch engine was deleted only after both dummy runs and the real ta
   approval is still recorded and `canMerge` refuses until the session is terminal (fail-closed).
 - The locked-worktree refusal hint depends on git's English wording; older git gets the truthful
   generic fallback.
-- Two task ids that sanitize to the same `safeTaskId` share a lane path and branch; the lane
-  record is keyed by the task, so colliding ids must be avoided.
+- Lane paths and branches derive from the task id, sanitized to `[A-Za-z0-9_-]`. An id that
+  sanitization changed or truncated carries a stable 8-hex FNV-1a suffix of the original id, so
+  `a/b` and `a?b` still get distinct lanes; a clean id keeps its unsuffixed lane and branch.

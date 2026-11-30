@@ -2453,6 +2453,80 @@ test("a worktree of another repository is diagnosed dead", async () => {
   record(fs.existsSync(path.join(lane, "README.md")), "the other repository's worktree is untouched", "foreign worktree missing");
 });
 
+test("two task ids that sanitize alike get distinct lanes and branches", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+  // Both pairs collide under the old sanitizer: a/b and a?b both become a_b, p/1 becomes p_1,
+  // and p_1 is already clean. Distinct ids must still own distinct trees and branches.
+  const ids = ["a/b", "a?b", "p/1", "p_1"];
+  const opened = [];
+  for (const taskId of ids) opened.push(await call("ensureWorktree", { taskId }));
+  record(
+    opened.every((out) => out.startsWith("Lane created")),
+    "each colliding task id opens its own lane",
+    opened.join(" | "),
+  );
+  const laneRoot = path.join(dir, ".pi", "factory", "worktrees");
+  const laneNames = fs.readdirSync(laneRoot).sort();
+  record(
+    laneNames.length === ids.length && new Set(laneNames).size === ids.length,
+    "every colliding id has its own lane directory",
+    laneNames.join(","),
+  );
+  const branches = runGit(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads/factory"])
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  record(
+    branches.length === ids.length && new Set(branches).size === ids.length,
+    "every colliding id has its own factory branch",
+    branches.join(","),
+  );
+  const lanes = new Map();
+  for (const taskId of ids) lanes.set(taskId, (await readTaskFile(dir, taskId)).lane);
+  record(
+    ids.every((id) => lanes.get(id)?.state === "live"),
+    "each colliding id is recorded live",
+    ids.map((id) => `${id}:${lanes.get(id)?.state}`).join(" "),
+  );
+  const paths = ids.map((id) => lanes.get(id)?.path);
+  record(new Set(paths).size === ids.length, "the recorded lane paths are all distinct", paths.join(","));
+  record(
+    ids.every((id) => {
+      const lane = lanes.get(id);
+      return (
+        typeof lane?.branch === "string" &&
+        lane.branch.startsWith("factory/") &&
+        path.basename(lane.path) === lane.branch.slice("factory/".length)
+      );
+    }),
+    "each recorded branch names its own lane directory",
+    ids.map((id) => `${lanes.get(id)?.branch} @ ${lanes.get(id)?.path}`).join(" | "),
+  );
+  record(
+    ids.every((id) => {
+      const lane = lanes.get(id);
+      return typeof lane?.path === "string" && runGit(lane.path, ["rev-parse", "--abbrev-ref", "HEAD"]).trim() === lane.branch;
+    }),
+    "each lane is checked out on its own branch",
+    ids.map((id) => `${id}:${lanes.get(id)?.path}`).join(" | "),
+  );
+  const first = lanes.get("a/b");
+  const repeat = await call("ensureWorktree", { taskId: "a/b" });
+  record(
+    repeat.startsWith(`Task "a/b" already has a live lane at ${first?.path} on branch ${first?.branch} `),
+    "the same id resolves to the same lane and branch on a repeat call",
+    repeat,
+  );
+  record(
+    fs.readdirSync(laneRoot).length === ids.length,
+    "the repeat call opens nothing new",
+    fs.readdirSync(laneRoot).join(","),
+  );
+});
+
 test("a refused lane does not pin the base", async () => {
   const dir = gitLaneRepo();
   fakeVerify(dir);
