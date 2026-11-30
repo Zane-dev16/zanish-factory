@@ -60,6 +60,30 @@ const PLAN_REL = ".pi/factory/plan";
 const TASK_ZERO_REL = ".pi/factory/task-zero.md";
 const MODE_ENTRY = "factory-mode";
 const DEFAULT_SUBAGENT = "delegate";
+const SUBAGENT_INSTALL_CMD = "pi install npm:pi-subagents";
+
+// Detect whether the host Pi session has the `subagent` tool registered (from pi-subagents).
+// Returns true when present, false when confirmed absent, and null when the host does not expose
+// getAllTools/getActiveTools (for example minimal unit-test harnesses).
+function detectSubagentTool(pi: any): boolean | null {
+  try {
+    if (typeof pi?.getAllTools === "function") {
+      const all = pi.getAllTools();
+      if (Array.isArray(all)) return all.some((t: any) => t?.name === "subagent");
+    }
+    if (typeof pi?.getActiveTools === "function") {
+      const active = pi.getActiveTools();
+      if (Array.isArray(active)) return active.includes("subagent");
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function subagentMissingMessage(): string {
+  return `Missing prerequisite: the "subagent" tool is not installed in this Pi session (comes from pi-subagents). Install it with:\n  ${SUBAGENT_INSTALL_CMD}\nthen restart Pi and re-run.`;
+}
 
 // Per-role skill scoping: a child sees only the skills its role needs. launchAgent passes an
 // explicit list (or false for none) on every launch, so no child inherits the session's shared
@@ -1338,6 +1362,11 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: this request is architecture-sized and has no plan for "${params.taskId}". Launch the planner first. Expected ${planPath(ctx.cwd, params.taskId)}.`,
           { taskId: params.taskId, role: params.role },
         );
+      if (detectSubagentTool(pi) === false)
+        return textResult(
+          `Refused: ${subagentMissingMessage()} No role session was opened for ${params.role} on "${params.taskId}".`,
+          { taskId: params.taskId, role: params.role, missingPrerequisite: "pi-subagents" },
+        );
       // One durable role session per call, opened before the spawn attempt: a failed spawn still
       // leaves the role legally dispatched, and every call keeps its own session (no dedupe).
       const knownHandoff = childLaunchFails.has(resolveScopeDir(ctx.cwd));
@@ -1421,6 +1450,14 @@ export default function factory(pi: ExtensionAPI): void {
         // capability that can be missing. A blocked launch reports the raw result instead of nothing.
         const outcome = await ctx.executeTool("subagent", { agent: agentName, task: composed, async: false, skill: skillValue });
         if (outcome?.isError) {
+          const reason = toolText(outcome) || "no message";
+          if (/Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
+            await markLaunch("handoff");
+            return textResult(
+              `${subagentMissingMessage()} (Raw error: ${reason}). Dispatch RECORDED for ${params.role}, but do not try to call the missing subagent tool until pi-subagents is installed.`,
+              { ...details, missingPrerequisite: "pi-subagents" },
+            );
+          }
           // pi-subagents registers `subagent` with exposure "model-only" on purpose: a nested call
           // would hide the child's progress and drop its `terminate`. So a tool cannot launch a child
           // here, and the handoff below is the design rather than a workaround. The head issues the
@@ -1428,7 +1465,7 @@ export default function factory(pi: ExtensionAPI): void {
           childLaunchFails.add(resolveScopeDir(ctx.cwd));
           await markLaunch("handoff");
           return textResult(
-            `Nested launch unavailable (${toolText(outcome) || "no message"}). Dispatch RECORDED for ${params.role}: the durable role session is open, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`,
+            `Nested launch unavailable (${reason}). Dispatch RECORDED for ${params.role}: the durable role session is open, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`,
             details,
           );
         }
@@ -1439,9 +1476,17 @@ export default function factory(pi: ExtensionAPI): void {
           role: params.role,
         });
       } catch (e: any) {
+        const reason = e?.message ?? "no message";
+        if (/Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
+          await markLaunch("handoff");
+          return textResult(
+            `${subagentMissingMessage()} (Raw error: ${reason}). Dispatch RECORDED for ${params.role}, but do not try to call the missing subagent tool until pi-subagents is installed.`,
+            { ...details, missingPrerequisite: "pi-subagents" },
+          );
+        }
         childLaunchFails.add(resolveScopeDir(ctx.cwd));
         await markLaunch("handoff");
-        return textResult(`Nested launch unavailable (${e?.message ?? "no message"}). Dispatch RECORDED for ${params.role}: the durable role session is open, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`, details);
+        return textResult(`Nested launch unavailable (${reason}). Dispatch RECORDED for ${params.role}: the durable role session is open, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`, details);
       }
     },
   }));
@@ -2331,11 +2376,12 @@ export default function factory(pi: ExtensionAPI): void {
   pi.registerCommand("setup-factory", {
     description: "Create or update the factory in this directory",
     handler: async (_args: any, ctx: any) => {
+      const subagentAvailable = detectSubagentTool(pi);
       if (factoryExists(ctx.cwd)) {
-        await updateFactory(ctx);
+        await updateFactory(ctx, { subagentAvailable });
         return;
       }
-      await createFactory(ctx, { setMode, sendMessage: pi.sendMessage });
+      await createFactory(ctx, { setMode, sendMessage: pi.sendMessage, subagentAvailable });
     },
   });
 }
@@ -2346,13 +2392,18 @@ export default function factory(pi: ExtensionAPI): void {
  * mode on, exactly as before; the added wiring rides on the same flow. Mode and session
  * messaging are session-scoped closures, so the handler passes them in.
  * @param {any} ctx
- * @param {{ setMode: (on: boolean, ctx: any) => void, sendMessage: (msg: any, opts: any) => void }} deps
+ * @param {{ setMode: (on: boolean, ctx: any) => void, sendMessage: (msg: any, opts: any) => void, subagentAvailable: boolean | null }} deps
  * @returns {Promise<void>}
  */
 async function createFactory(
   ctx: any,
-  deps: { setMode: (on: boolean, ctx: any) => void; sendMessage: (msg: any, opts: any) => void },
+  deps: { setMode: (on: boolean, ctx: any) => void; sendMessage: (msg: any, opts: any) => void; subagentAvailable?: boolean | null },
 ): Promise<void> {
+  if (deps.subagentAvailable === false) {
+    emit(ctx, `Prerequisite check failed: ${subagentMissingMessage()}`);
+    emit(ctx, "Setup did not write .pi/factory.json. Install pi-subagents first, restart Pi, then re-run /setup-factory.");
+    return;
+  }
   const facts = inspectRepo(ctx.cwd);
   const proposal = proposeFlow(facts);
   emit(ctx, flowText(facts, proposal));
@@ -2473,7 +2524,10 @@ async function createFactory(
  * @param {any} ctx
  * @returns {Promise<void>}
  */
-async function updateFactory(ctx: any): Promise<void> {
+async function updateFactory(
+  ctx: any,
+  deps: { subagentAvailable?: boolean | null } = {},
+): Promise<void> {
   const scopeDir = ctx.cwd;
   const configP = configPath(scopeDir);
   let config: any;
@@ -2492,6 +2546,10 @@ async function updateFactory(ctx: any): Promise<void> {
   const unchanged: string[] = [];
   const human: string[] = [];
   emit(ctx, `Factory already exists at ${scopeDir}. Updating in place: recorded settings are kept, missing or stale wiring is repaired.`);
+  if (deps.subagentAvailable === false) {
+    emit(ctx, `Prerequisites: ${subagentMissingMessage()}`);
+    human.push(`install pi-subagents (${SUBAGENT_INSTALL_CMD}) and restart Pi before dispatching factory roles.`);
+  }
 
   // Identity: the recorded value wins unless the human confirms a replacement; git config alone
   // never overwrites it silently, and a missing git identity is never invented.

@@ -141,6 +141,7 @@ function harness(cwd, options = {}, m = mod) {
     on: (name, fn) => handlers.set(name, fn),
     sendUserMessage: (text, options) => piCalls.sendUserMessage.push({ text, options }),
     sendMessage: (message, options) => piCalls.sendMessage.push({ message, options }),
+    ...(Array.isArray(ui.hostTools) ? { getAllTools: () => ui.hostTools.map((name) => ({ name })) } : {}),
   });
   const subagentCalls = [];
   const ctx = {
@@ -176,6 +177,9 @@ function harness(cwd, options = {}, m = mod) {
       }
       if (name === "subagent" && ui.subagentFails === true) {
         return { toolCall: { name, arguments: args }, result: { content: [{ type: "text", text: "nested spawn unavailable" }] }, isError: true };
+      }
+      if (name === "subagent" && typeof ui.subagentError === "string") {
+        return { toolCall: { name, arguments: args }, result: { content: [{ type: "text", text: ui.subagentError }] }, isError: true };
       }
       if (name === "subagent" && args?.task?.includes("MAKE-IT-FAIL")) {
         return { toolCall: { name, arguments: args }, result: { content: [{ type: "text", text: "child refused" }] }, isError: true };
@@ -4332,6 +4336,54 @@ test("check-commits.sh defaults the repo argument to the cwd", async () => {
   const res = spawnSync("bash", [CHECK_COMMITS], { encoding: "utf8", cwd: repo, env: cleanEnv() });
   record(res.status === 0, "check-commits.sh works with no repo argument", `status ${res.status}`);
   record(res.stdout.includes("range clean: no commits in range"), "the cwd-default run measures the repo", res.stdout);
+});
+
+test("missing pi-subagents prerequisite is caught at setup and launchAgent", async () => {
+  const dir = workspace();
+  fakeRepo(dir);
+  const logs = await withLogs(async () => {
+    const { run } = harness(dir, { hostTools: ["read", "bash", "edit", "write"] });
+    await run("setup-factory");
+  });
+  const text = logs.join("\n");
+  record(text.includes("pi install npm:pi-subagents"), "setup names the exact pi-subagents install command when missing", text);
+  record(!fs.existsSync(path.join(dir, ".pi", "factory.json")), "setup does not write factory.json when pi-subagents is missing", String(fs.existsSync(path.join(dir, ".pi", "factory.json"))));
+
+  // With subagent present, setup succeeds normally.
+  const okLogs = await withLogs(async () => {
+    const { run } = harness(dir, { hostTools: ["read", "bash", "subagent"] });
+    await run("setup-factory");
+  });
+  record(fs.existsSync(path.join(dir, ".pi", "factory.json")), "setup succeeds once subagent tool is present", okLogs.join("\n"));
+
+  // Update mode flags missing pi-subagents in "Still needs a human".
+  const updLogs = await withLogs(async () => {
+    const { run } = harness(dir, { hostTools: ["read", "bash"] });
+    await run("setup-factory");
+  });
+  const updText = updLogs.join("\n");
+  record(updText.includes("pi install npm:pi-subagents"), "update mode flags missing pi-subagents", updText);
+  record(updText.includes("Still needs a human:") && updText.includes("pi-subagents"), "update mode lists missing pi-subagents as needing a human", updText);
+
+  // launchAgent refuses cleanly when subagent is absent from host tools, without opening a role session.
+  const dir2 = workspace();
+  fakeVerify(dir2);
+  const { call: callMissing } = harness(dir2, { hostTools: ["read", "bash"] });
+  await callMissing("planVerdict", { taskId: "sub1", size: "small", why: "prereq test" });
+  const refused = await callMissing("launchAgent", { taskId: "sub1", role: "builder", task: "build" });
+  record(refused.includes("Refused:") && refused.includes("pi install npm:pi-subagents"), "launchAgent refuses with the install command when subagent is missing", refused);
+  record(!refused.includes("directly with the subagent tool"), "launchAgent does not tell the head to call a missing subagent tool", refused);
+  const taskAfter = await readTaskFile(dir2, "sub1");
+  record((taskAfter.sessions ?? []).length === 0, "refused missing-prerequisite launch opens no role session", JSON.stringify(taskAfter.sessions));
+
+  // Even when a host does not expose getAllTools, a raw "Tool subagent not found" error becomes actionable.
+  const dir3 = workspace();
+  fakeVerify(dir3);
+  const { call: callRaw } = harness(dir3, { subagentError: "Tool subagent not found" });
+  await callRaw("planVerdict", { taskId: "sub2", size: "small", why: "raw error test" });
+  const rawOut = await callRaw("launchAgent", { taskId: "sub2", role: "builder", task: "build" });
+  record(rawOut.includes("pi install npm:pi-subagents"), "raw Tool subagent not found turns into install guidance", rawOut);
+  record(!rawOut.includes("directly with the subagent tool"), "raw Tool subagent not found never tells the head to call the missing tool", rawOut);
 });
 
 // A fake git that owns a set of worktree lanes. Answers the LANE diagnosis the factory asks
