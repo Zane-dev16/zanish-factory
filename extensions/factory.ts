@@ -1503,14 +1503,29 @@ export default function factory(pi: ExtensionAPI): void {
         ? `${lane}${protocolLine}${verifierLine}${skillLine}${brief}\n\n---\n\nAssignment: ${params.task}`
         : `${lane}${protocolLine}${verifierLine}${skillLine}${params.task}`;
       const missing = brief ? "" : ` (no role brief found for ${params.role})`;
-      const skillInstruction = `skill=${JSON.stringify(skillValue)}`;
-      const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, ${skillInstruction}, and this exact task text:\n\n${composed}`;
+      const liveLanePath = recorded.lane?.state === "live" ? recorded.lane.path : null;
+      const cwdInstruction = liveLanePath ? `, cwd=${JSON.stringify(liveLanePath)}` : "";
+      const optionsInstruction = `options=${JSON.stringify({ skill: skillValue })}`;
+      const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false${cwdInstruction}, ${optionsInstruction}, and this exact task text:\n\n${composed}`;
+      const subagentParams: {
+        agent: string;
+        task: string;
+        async: false;
+        cwd?: string;
+        options: { skill: string[] | false };
+      } = {
+        agent: agentName,
+        task: composed,
+        async: false,
+        options: { skill: skillValue },
+      };
+      if (liveLanePath) subagentParams.cwd = liveLanePath;
       const details = {
         taskId: params.taskId,
         role: params.role,
         dispatched: roles,
         session: { role: session.role, taskId: session.taskId },
-        directLaunch: { agent: agentName, task: composed, skill: skillValue },
+        directLaunch: subagentParams,
       };
       // A child already failed in this process for this scope: retrying spends turns on a known wall.
       if (knownHandoff) {
@@ -1520,7 +1535,7 @@ export default function factory(pi: ExtensionAPI): void {
       try {
         // Foreground: the head needs the verdict in hand, and background children are a host
         // capability that can be missing. A blocked launch reports the raw result instead of nothing.
-        const outcome = await ctx.executeTool("subagent", { agent: agentName, task: composed, async: false, skill: skillValue });
+        const outcome = await ctx.executeTool("subagent", subagentParams);
         if (outcome?.isError) {
           const reason = toolText(outcome) || "no message";
           // Only treat "Tool subagent not found" as a missing prerequisite when the tool was NOT

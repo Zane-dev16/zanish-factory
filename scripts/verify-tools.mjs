@@ -1848,8 +1848,8 @@ test("launch carries the role brief to a registered agent", async () => {
   record(!failed.includes("no text result"), "a failing child reports its message, not emptiness", failed);
   record(failed.includes("directly with the subagent tool"), "nested failure hands off a direct launch", failed.slice(0, 120));
   record(failed.includes("Assignment: MAKE-IT-FAIL"), "handoff carries the composed role brief", failed.slice(-120));
-  const skillNote = failed.match(/subagent tool: agent="delegate", async=false, (skill=\[[^\]]*\])/)?.[1] ?? "(missing)";
-  record(skillNote === 'skill=["reuse-first","model-the-domain","diagnose-fix","prototype-variants"]', "handoff tells the head the exact skill value to pass", skillNote);
+  const skillNote = failed.match(/subagent tool: agent="delegate", async=false, (options=\{"skill":\[[^\]]*\]\})/)?.[1] ?? "(missing)";
+  record(skillNote === 'options={"skill":["reuse-first","model-the-domain","diagnose-fix","prototype-variants"]}', "handoff tells the head the exact options.skill value to pass", skillNote);
 
   const handedOff = await readTaskFile(dir, "r2");
   record(
@@ -2290,6 +2290,11 @@ test("role briefs carry the recorded lane", async () => {
     sent.args.task.includes("Do not create your own worktree."),
     "the brief forbids a second worktree",
     sent.args.task.slice(0, 160),
+  );
+  record(
+    sent.args.cwd === lane,
+    "launch passes the live lane path as top-level cwd",
+    String(sent.args.cwd),
   );
 });
 
@@ -3207,9 +3212,10 @@ test("builder launch carries the commit protocol path and its skill list", async
   record(sent.args.task.includes("Commit protocol:"), "builder brief carries the commit protocol line", sent.args.task.slice(0, 300));
   record(sent.args.task.includes("skills/commit-protocol/SKILL.md"), "builder brief carries the protocol path", sent.args.task.slice(0, 300));
   record(
-    JSON.stringify(sent.args.skill) === JSON.stringify(["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"]),
-    "builder launch passes its exact skill list",
-    JSON.stringify(sent.args.skill),
+    JSON.stringify(sent.args.options?.skill) === JSON.stringify(["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"]) &&
+      !("skill" in sent.args),
+    "builder launch passes its exact skill list under options.skill",
+    JSON.stringify({ options: sent.args.options, topLevelSkill: sent.args.skill }),
   );
 });
 
@@ -3221,7 +3227,7 @@ test("verifier launch carries no commit protocol and no catalog skills", async (
   await call("launchAgent", { taskId: "vs2", role: "verifier", task: "verify it" });
   const sent = subagentCalls.filter((c) => c.name === "subagent").at(-1);
   record(!sent.args.task.includes("Commit protocol:"), "verifier brief carries no protocol line", sent.args.task.slice(0, 300));
-  record(sent.args.skill === false, "verifier launch passes skill false", JSON.stringify(sent.args.skill));
+  record(sent.args.options?.skill === false && !("skill" in sent.args), "verifier launch passes options.skill false", JSON.stringify({ options: sent.args.options, topLevelSkill: sent.args.skill }));
 });
 
 test("every launch passes an explicit skill plan, never true or omitted", async () => {
@@ -3244,13 +3250,18 @@ test("every launch passes an explicit skill plan, never true or omitted", async 
   const launches = subagentCalls.filter((c) => c.name === "subagent");
   record(launches.length === Object.keys(expected).length, "every role was launched once", String(launches.length));
   const bad = launches.filter(
-    (c) => !("skill" in c.args) || c.args.skill === true || (Array.isArray(c.args.skill) && c.args.skill.includes("*")),
+    (c) =>
+      "skill" in c.args ||
+      !c.args.options ||
+      !("skill" in c.args.options) ||
+      c.args.options.skill === true ||
+      (Array.isArray(c.args.options.skill) && c.args.options.skill.includes("*")),
   );
-  record(bad.length === 0, "no launch omits skill, passes true, or uses a wildcard", JSON.stringify(bad.map((c) => c.args.skill)));
+  record(bad.length === 0, "no launch passes top-level skill, omits options.skill, passes true, or uses a wildcard", JSON.stringify(bad.map((c) => ({ skill: c.args.skill, options: c.args.options }))));
   const mismatched = launches.filter(
-    (c, i) => JSON.stringify(c.args.skill) !== JSON.stringify(Object.values(expected)[i]),
+    (c, i) => JSON.stringify(c.args.options?.skill) !== JSON.stringify(Object.values(expected)[i]),
   );
-  record(mismatched.length === 0, "each launch passes exactly its role's skill plan", JSON.stringify(mismatched.map((c) => c.args.skill)));
+  record(mismatched.length === 0, "each launch passes exactly its role's skill plan under options.skill", JSON.stringify(mismatched.map((c) => c.args.options?.skill)));
 });
 
 test("every granted builder skill is referenced in the builder brief", () => {
@@ -4420,6 +4431,12 @@ test("model-only subagent tool falls through to direct-launch handoff and latche
   );
   record(first.includes("# Builder") && first.includes("Assignment: implement feature"), "handoff carries the composed builder role brief", first.slice(-200));
   record(first.includes(lanePath), "handoff carries the recorded lane path", first.slice(0, 400));
+  record(first.includes(`cwd=${JSON.stringify(lanePath)}`), "handoff instructs cwd set to the live lane", first.slice(0, 300));
+  record(
+    first.includes('options={"skill":["reuse-first","model-the-domain","diagnose-fix","prototype-variants"]}'),
+    "handoff instructs options.skill matching pi-subagents 0.90.0 schema",
+    first.slice(0, 300),
+  );
   record(first.includes("skills/commit-protocol/SKILL.md"), "handoff carries the commit protocol path", first.slice(0, 500));
 
   // Second launch in the same scope must latch (no second nested executeTool("subagent") attempt)
