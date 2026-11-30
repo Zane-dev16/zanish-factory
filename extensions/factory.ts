@@ -1274,7 +1274,14 @@ export default function factory(pi: ExtensionAPI): void {
       const task = await readTask(ctx.cwd, params.taskId);
       if (task && (task.status === "paused" || task.status === "abandoned"))
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
-      if (task?.size && task.size !== params.size && taskRoles(task).some((role) => role === "builder" || role === "verifier"))
+      // Only a downgrade is refused. Raising small to architecture tightens the gate (a plan and a
+      // docs approval become required), and refusing it would freeze a task at the smaller rules
+      // after the work turned out to be a redesign.
+      if (
+        task?.size === "architecture" &&
+        params.size === "small" &&
+        taskRoles(task).some((role) => role === "builder" || role === "verifier")
+      )
         return textResult(
           `Refused: "${params.taskId}" already dispatched a builder under a "${task.size}" verdict. A verdict cannot shrink after build work starts.`,
           { taskId: params.taskId, size: task.size },

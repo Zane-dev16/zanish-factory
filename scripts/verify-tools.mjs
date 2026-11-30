@@ -1055,6 +1055,31 @@ test("a newer role session outranks the approval that preceded it", async () => 
   );
 });
 
+test("a size verdict can grow after build work starts", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "grow1", size: "small", why: "looked small" });
+  await call("launchAgent", { taskId: "grow1", role: "builder", task: "build" });
+  // The work turned out to be a redesign. Refusing the raise would leave the task merging under
+  // the small rules with no plan and no docs approval.
+  const grown = await call("planVerdict", { taskId: "grow1", size: "architecture", why: "it is a migration" });
+  record(
+    grown.startsWith('Recorded size verdict "architecture" for "grow1"'),
+    "a verdict can grow to architecture once build work starts",
+    grown,
+  );
+  const after = await readTaskFile(dir, "grow1");
+  record(after.size === "architecture", "the grown verdict is what the gate reads", after.size);
+  const down = await call("planVerdict", { taskId: "grow1", size: "small", why: "never mind" });
+  record(
+    down ===
+      'Refused: "grow1" already dispatched a builder under a "architecture" verdict. A verdict cannot shrink after build work starts.',
+    "the grown verdict still cannot shrink",
+    down,
+  );
+});
+
 test("merge needs a size verdict and a dispatched builder", async () => {
   const dir = workspace();
   const { call } = harness(dir);
