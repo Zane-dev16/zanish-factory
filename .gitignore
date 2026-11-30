@@ -1,2 +1,5 @@
 .DS_Store
 node_modules/
+# Local factory state: the durable store, plans, evidence, and the scope config are per
+# checkout and never committed (docs/durable.md: `.pi` is untracked, so state never lands).
+.pi/
