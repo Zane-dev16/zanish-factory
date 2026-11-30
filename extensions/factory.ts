@@ -18,6 +18,7 @@ import {
   storePath,
   taskRoles,
   updateTask,
+  unsettledReceiptNote,
   waitForSessionTerminal,
   type LedgerApproval as Approval,
   type LedgerCheck as CheckRun,
@@ -80,6 +81,10 @@ function commitProtocolPath(): string {
 }
 const DEACTIVATING = [/^stop factory$/i, /^factory off$/i, /^exit factory$/i, /^factory stop$/i];
 const CORE_ROLES = ["builder", "verifier", "reviewer"];
+// The approval's settle signal lands in the same commit, so the scheduler usually transitions the
+// session before the next line; the timeout branch is therefore not reachable deterministically
+// through the tool, which is why the note it writes is a tested pure function instead.
+const APPROVAL_WAIT_MS = 2000;
 const CODE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".py", ".swift", ".go", ".rs", ".rb", ".java", ".kt", ".c", ".cpp", ".cs", ".vue", ".svelte"]);
 const SCAN_SKIP = new Set([".git", ".pi", "node_modules", "dist", "build", "vendor", "Pods"]);
 
@@ -1916,14 +1921,19 @@ export default function factory(pi: ExtensionAPI): void {
           : {},
       );
       // The next call in a real flow is usually the gate, so wait for the receipt this commit
-      // just produced instead of leaving the caller to race the scheduler.
-      if (verdict.state === "live") await waitForSessionTerminal(ctx.cwd, newest.taskId);
+      // just produced instead of leaving the caller to race the scheduler. A wait that times out
+      // still leaves the approval recorded and the gate fail-closed, and says so in the result.
+      let receiptNote = "";
+      if (verdict.state === "live") {
+        const settled = await waitForSessionTerminal(ctx.cwd, newest.taskId, APPROVAL_WAIT_MS);
+        receiptNote = unsettledReceiptNote(settled, APPROVAL_WAIT_MS);
+      }
       const sessionNote =
         params.role === "verifier" && params.ok === true && !configuredCheck
           ? ` This approval rests on the recorded role session because no check is configured for this scope.`
           : "";
       return textResult(
-        `Recorded ${params.role} approval for "${params.taskId}" at ${params.commit}: ok=${params.ok}.${sessionNote}`,
+        `Recorded ${params.role} approval for "${params.taskId}" at ${params.commit}: ok=${params.ok}.${sessionNote}${receiptNote ? ` ${receiptNote}` : ""}`,
         { taskId: params.taskId, role: params.role, commit: params.commit, ok: params.ok },
       );
     },

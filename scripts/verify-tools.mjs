@@ -854,6 +854,67 @@ test("a role-session receipt cannot be borrowed across tasks", async () => {
   );
 });
 
+test("the unsettled receipt note names the timeout and stays fail-closed", () => {
+  const { unsettledReceiptNote } = durableOf(mod);
+  const live = { taskId: 4242, kind: "factory.role", status: "sleeping", abortRequested: false, owner: 1, input: null, outcome: null };
+  const terminal = { ...live, status: "terminal" };
+  const nullNote = unsettledReceiptNote(null, 2000);
+  record(
+    nullNote.includes("2000 ms") && nullNote.includes("fail-closed") && nullNote.includes("recorded"),
+    "the note for a null session names the timeout and the fail-closed gate",
+    nullNote,
+  );
+  const liveNote = unsettledReceiptNote(live, 2000);
+  record(
+    liveNote.includes("4242") && liveNote.includes("2000 ms") && liveNote.includes("fail-closed"),
+    "the note for a live session names its id, the timeout, and the fail-closed gate",
+    liveNote,
+  );
+  record(unsettledReceiptNote(terminal, 2000) === "", "a terminal session needs no note", unsettledReceiptNote(terminal, 2000));
+});
+
+test("the gate refuses a receipt whose session never settled", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  const durable = durableOf(mod);
+  await call("planVerdict", { taskId: "to1", size: "small", why: "timeout probe" });
+  await call("launchAgent", { taskId: "to1", role: "builder", task: "build" });
+  await call("setStatus", { taskId: "to1", status: "reviewing", commit: "abcdef1" });
+  await call("launchAgent", { taskId: "to1", role: "reviewer", task: "review" });
+  const live = (await readTaskFile(dir, "to1")).sessions.at(-1);
+  // The exact shape a timed-out wait leaves behind: the approval is committed and its role
+  // session has not reached terminal, so the receipt the gate wants does not exist yet.
+  await durable.updateTask(dir, "to1", (t) => {
+    t.approvals = [{ role: "reviewer", commit: "abcdef1", ok: true, sessionTaskId: live.taskId }];
+  });
+  const refused = await call("canMerge", { taskId: "to1" });
+  record(
+    refused.includes(`whose role session ${live.taskId} is sleeping`) && refused.includes("Next:"),
+    "the gate refuses the unsettled receipt and names the live session",
+    refused,
+  );
+
+  // Once that session settles, the same approval is a receipt and the gate moves on.
+  await call("recordApproval", { taskId: "to1", role: "reviewer", commit: "abcdef1", ok: true });
+  const after = await call("canMerge", { taskId: "to1" });
+  record(after.includes("lacks verifier approval"), "a terminal session turns the same approval into a receipt", after);
+});
+
+test("a settled approval carries no timeout note", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  await call("launchAgent", { taskId: "st1", role: "reviewer", task: "review" });
+  const text = await call("recordApproval", { taskId: "st1", role: "reviewer", commit: "abcdef1", ok: true });
+  record(
+    text === 'Recorded reviewer approval for "st1" at abcdef1: ok=true.',
+    "a settled approval's text carries no timeout note",
+    text,
+  );
+  record(!text.includes("fail-closed") && !text.includes(" ms"), "no timeout wording leaks into a settled approval", text);
+});
+
 test("an approval receipt must be a role session, not just any task record", async () => {
   const dir = workspace();
   fakeVerify(dir);
