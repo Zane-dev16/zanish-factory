@@ -180,11 +180,48 @@ has "$GUARD" 'recorded factory identity' && ok "guard compares against the recor
 has "$ROOT/scripts/verify-factory.sh" 'no base branch' && ok "an unresolvable base skips instead of passing" || no "an unresolvable base skips instead of passing"
 has "$EXT" 'user.name' && ok "/setup-factory reads the repo identity from git config" || no "/setup-factory reads the repo identity from git config"
 
+# Detect whether this checkout (or an ancestor within the commit guard's 6-level walk) is a
+# configured factory workspace (.pi/factory.json). A clean standalone clone has no .pi/factory.json
+# and no core.hooksPath yet, so workspace-specific hook/identity checks skip honestly there while
+# remaining strict in any configured workspace.
+has_factory_config() {
+  local dir="$1"
+  local depth=0
+  while [ "$depth" -le 6 ]; do
+    if [ -f "$dir/.pi/factory.json" ]; then
+      return 0
+    fi
+    local parent
+    parent="$(dirname "$dir")"
+    [ "$parent" = "$dir" ] && break
+    dir="$parent"
+    depth=$((depth + 1))
+  done
+  return 1
+}
+
 if command -v node >/dev/null 2>&1; then
-  if node "$GUARD" --hooks >/tmp/factory-hooks.log 2>&1; then
-    ok "hook wiring check ($(cat /tmp/factory-hooks.log))"
+  WORKSPACE_CONFIGURED=0
+  if has_factory_config "$ROOT"; then
+    WORKSPACE_CONFIGURED=1
+  fi
+  if [ "$WORKSPACE_CONFIGURED" -eq 1 ]; then
+    if node "$GUARD" --hooks >/tmp/factory-hooks.log 2>&1; then
+      ok "hook wiring check ($(cat /tmp/factory-hooks.log))"
+    else
+      no "hook wiring check ($(cat /tmp/factory-hooks.log))"
+    fi
   else
-    no "hook wiring check ($(cat /tmp/factory-hooks.log))"
+    HOOKS_PATH="$(git -C "$ROOT" config core.hooksPath 2>/dev/null || echo "")"
+    if [ -n "$HOOKS_PATH" ]; then
+      if node "$GUARD" --hooks >/tmp/factory-hooks.log 2>&1; then
+        ok "hook wiring check ($(cat /tmp/factory-hooks.log))"
+      else
+        no "hook wiring check ($(cat /tmp/factory-hooks.log))"
+      fi
+    else
+      skip "hook wiring check: clean clone with no .pi/factory.json and no core.hooksPath (run scripts/install-hooks.sh or /setup-factory to enable)"
+    fi
   fi
   BASE="$(git -C "$ROOT" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo "")"
   if [ -z "$BASE" ] || ! git -C "$ROOT" rev-parse --verify --quiet "$BASE^{commit}" >/dev/null 2>&1; then
@@ -194,7 +231,9 @@ if command -v node >/dev/null 2>&1; then
     elif git -C "$ROOT" rev-parse --verify --quiet "master^{commit}" >/dev/null 2>&1; then BASE="master";
     else BASE=""; fi
   fi
-  if git -C "$ROOT" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null 2>&1; then
+  if [ "$WORKSPACE_CONFIGURED" -eq 0 ]; then
+    skip "pre-merge range check: clean clone with no .pi/factory.json (run /setup-factory to record workspace identity)"
+  elif git -C "$ROOT" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null 2>&1; then
     if [ -z "$BASE" ]; then
       skip "pre-merge range check: no base branch (origin/HEAD, origin/main, origin/master, main, master) to measure"
     elif node "$GUARD" --range "$BASE..HEAD" >/tmp/factory-range.log 2>&1; then
@@ -237,11 +276,15 @@ if command -v node >/dev/null 2>&1; then
       ok "enclosing pre-merge range check skipped: repository has no commits"
     fi
   fi
-  printf '%s\n' "$(node "$GUARD" --example)" >/tmp/factory-example-msg.txt
-  if node "$GUARD" --message-file /tmp/factory-example-msg.txt >/tmp/factory-example.log 2>&1; then
-    ok "the printed example passes the guard ($(cat /tmp/factory-example.log))"
+  if [ "$WORKSPACE_CONFIGURED" -eq 0 ]; then
+    skip "the printed example passes the guard: clean clone with no .pi/factory.json (verified in behavioral tool gate)"
   else
-    no "the printed example passes the guard ($(cat /tmp/factory-example.log))"
+    printf '%s\n' "$(node "$GUARD" --example)" >/tmp/factory-example-msg.txt
+    if node "$GUARD" --message-file /tmp/factory-example-msg.txt >/tmp/factory-example.log 2>&1; then
+      ok "the printed example passes the guard ($(cat /tmp/factory-example.log))"
+    else
+      no "the printed example passes the guard ($(cat /tmp/factory-example.log))"
+    fi
   fi
 else
   no "commit guard checks (node not found)"
