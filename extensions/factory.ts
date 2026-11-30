@@ -222,10 +222,15 @@ function checkCommand(scopeDir: string): string | null {
 
 // One rule, three readers: the gate, the approval and the task listing must agree about it.
 // Returns why the check is not satisfied, or null when the scope has no check to satisfy.
-function checkRequirement(task: Task, scopeDir: string, commit: string | null): string | null {
+function checkRequirement(
+  task: Task,
+  scopeDir: string,
+  commit: string | null,
+  checkCommit: string | null = task.check?.commit ?? null,
+): string | null {
   if (!checkCommand(scopeDir)) return null;
   const run = task.check;
-  if (run && run.ok === true && run.commit === commit && commit) return null;
+  if (run && run.ok === true && checkCommit === commit && commit) return null;
   return `no passing check at ${commit ?? "no commit"}`;
 }
 
@@ -979,21 +984,25 @@ async function approvalReceipt(
   approval: Approval,
   anchorTaskId: number | null,
   newestSessionTaskId: number | null,
+  ctx?: any,
+  task?: Task | null,
+  canonicalApprovalCommit?: string,
 ): Promise<ReceiptCheck> {
+  const approvalCommit = canonicalApprovalCommit ?? approval.commit;
   if (typeof approval.sessionTaskId !== "number")
-    return { ok: false, detail: `has a ${role} approval at ${approval.commit} with no role session receipt` };
+    return { ok: false, detail: `has a ${role} approval at ${approvalCommit} with no role session receipt` };
   const session = await readSession(scopeDir, approval.sessionTaskId);
   if (!session)
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is missing`,
+      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} is missing`,
     };
   // The record kind is the first thing that can disqualify a receipt: a durable task of another
   // kind (a factory.task anchor, for one) is not a role session, whatever its input says.
   if (session.kind !== ROLE_TASK_KIND)
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is a ${session.kind ?? "kindless"} record, not a ${ROLE_TASK_KIND} session`,
+      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} is a ${session.kind ?? "kindless"} record, not a ${ROLE_TASK_KIND} session`,
     };
   // The session's own creation-time input is the link to the task: the approval's self-report is
   // not evidence that the session belongs here.
@@ -1003,21 +1012,21 @@ async function approvalReceipt(
       ok: false,
       detail:
         sessionTask === null
-          ? `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} records no task input, so it cannot back an approval for "${taskId}"`
-          : `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} belongs to task "${sessionTask}", not "${taskId}"`,
+          ? `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} records no task input, so it cannot back an approval for "${taskId}"`
+          : `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} belongs to task "${sessionTask}", not "${taskId}"`,
     };
   const sessionRole = session.input?.role ?? null;
   if (sessionRole !== role)
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is a ${sessionRole ?? "different"}-role session, not ${role}`,
+      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} is a ${sessionRole ?? "different"}-role session, not ${role}`,
     };
   // The owner is the anchor the session was created under; when both sides record one, it must be
   // this task's anchor too, so a session moved between anchors is not a receipt.
   if (session.owner !== null && anchorTaskId !== null && session.owner !== anchorTaskId)
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} was opened under anchor ${session.owner}, not this task's anchor ${anchorTaskId}`,
+      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} was opened under anchor ${session.owner}, not this task's anchor ${anchorTaskId}`,
     };
   // recordApproval closes the newest session for a role, so that session holds the role's last
   // word. An approval naming an older one is superseded: a later run that never recorded a
@@ -1025,24 +1034,30 @@ async function approvalReceipt(
   if (newestSessionTaskId !== approval.sessionTaskId)
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is not the newest ${role} session (${newestSessionTaskId ?? "none"}); a later role run holds the last word`,
+      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} is not the newest ${role} session (${newestSessionTaskId ?? "none"}); a later role run holds the last word`,
     };
   const verdict = classifySession(session);
   if (verdict.state !== "terminal")
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} is ${verdict.label}`,
+      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} is ${verdict.label}`,
     };
   const result = verdict.result;
-  if (!result || result.role !== role || result.commit !== approval.commit || result.ok !== true)
+  const resultCommit = result?.commit ? await canonicaliseStoredCommit(ctx, result.commit, task) : null;
+  if (!result || result.role !== role || resultCommit !== approvalCommit || result.ok !== true)
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approval.commit} whose role session ${approval.sessionTaskId} recorded ${describeSessionResult(result)}`,
+      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} recorded ${describeSessionResult(result ? { ...result, commit: resultCommit } : result)}`,
     };
   return { ok: true };
 }
 
-async function canMerge(taskId: string, task: Task | null, scopeDir: string): Promise<{ ok: boolean; reason: string }> {
+async function canMerge(
+  taskId: string,
+  task: Task | null,
+  scopeDir: string,
+  ctx?: any,
+): Promise<{ ok: boolean; reason: string; commit?: string | null }> {
   // The label is the old latch's wording, derived now from the durable role sessions.
   const roles = task ? taskRoles(task) : [];
   const disp = `(dispatched: ${roles.length ? roles.join(", ") : "none"})`;
@@ -1052,6 +1067,8 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
     return { ok: false, reason: `Task "${taskId}" was abandoned ${disp}. Terminal. Next: open a new task.` };
   if (task.status === "merged") return { ok: false, reason: `Task "${taskId}" already merged ${disp}. Terminal. Next: open a new task.` };
   if (!task.commit) return { ok: false, reason: `Task "${taskId}" has no commit ${disp}. Next: setStatus("${taskId}","reviewing",<lane-commit>), then canMerge("${taskId}").` };
+  const taskCommit = await canonicaliseStoredCommit(ctx, task.commit, task);
+  if (!taskCommit) return { ok: false, reason: `Task "${taskId}" has no commit ${disp}. Next: setStatus("${taskId}","reviewing",<lane-commit>), then canMerge("${taskId}").` };
   if (!task.size)
     return {
       ok: false,
@@ -1069,10 +1086,11 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
     if (!docs)
       return {
         ok: false,
-        reason: `Task "${taskId}" lacks docs-updater approval for the architecture-sized change ${disp}. Next: launchAgent("${taskId}","docs-updater"), then recordApproval("${taskId}","docs-updater",${task.commit},true).`,
+        reason: `Task "${taskId}" lacks docs-updater approval for the architecture-sized change ${disp}. Next: launchAgent("${taskId}","docs-updater"), then recordApproval("${taskId}","docs-updater",${taskCommit},true).`,
       };
-    if (docs.commit !== task.commit)
-      return { ok: false, reason: `Task "${taskId}" docs approval is stale at ${docs.commit} vs ${task.commit} ${disp}. Next: recordApproval("${taskId}","docs-updater",${task.commit},true).` };
+    const docsCommit = (await canonicaliseStoredCommit(ctx, docs.commit, task)) ?? docs.commit;
+    if (docsCommit !== taskCommit)
+      return { ok: false, reason: `Task "${taskId}" docs approval is stale at ${docsCommit} vs ${taskCommit} ${disp}. Next: recordApproval("${taskId}","docs-updater",${taskCommit},true).` };
     const docsReceipt = await approvalReceipt(
       scopeDir,
       taskId,
@@ -1080,17 +1098,21 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
       docs,
       task.anchorTaskId,
       newestSessionForRole(task, "docs-updater")?.taskId ?? null,
+      ctx,
+      task,
+      docsCommit,
     );
     if (!docsReceipt.ok)
       return {
         ok: false,
-        reason: `Task "${taskId}" ${docsReceipt.detail} ${disp}. Next: launchAgent("${taskId}","docs-updater"), then recordApproval("${taskId}","docs-updater",${task.commit},true).`,
+        reason: `Task "${taskId}" ${docsReceipt.detail} ${disp}. Next: launchAgent("${taskId}","docs-updater"), then recordApproval("${taskId}","docs-updater",${taskCommit},true).`,
       };
   }
   const review = task.approvals.find((a) => a.role === "reviewer" && a.ok);
-  if (!review) return { ok: false, reason: `Task "${taskId}" lacks reviewer approval ${disp}. Next: launchAgent("${taskId}","reviewer"), then recordApproval("${taskId}","reviewer",${task.commit},true).` };
-  if (review.commit !== task.commit)
-    return { ok: false, reason: `Task "${taskId}" reviewer approval is stale at ${review.commit} vs ${task.commit} ${disp}. Next: recordApproval("${taskId}","reviewer",${task.commit},true).` };
+  if (!review) return { ok: false, reason: `Task "${taskId}" lacks reviewer approval ${disp}. Next: launchAgent("${taskId}","reviewer"), then recordApproval("${taskId}","reviewer",${taskCommit},true).` };
+  const reviewCommit = (await canonicaliseStoredCommit(ctx, review.commit, task)) ?? review.commit;
+  if (reviewCommit !== taskCommit)
+    return { ok: false, reason: `Task "${taskId}" reviewer approval is stale at ${reviewCommit} vs ${taskCommit} ${disp}. Next: recordApproval("${taskId}","reviewer",${taskCommit},true).` };
   const reviewReceipt = await approvalReceipt(
     scopeDir,
     taskId,
@@ -1098,16 +1120,20 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
     review,
     task.anchorTaskId,
     newestSessionForRole(task, "reviewer")?.taskId ?? null,
+    ctx,
+    task,
+    reviewCommit,
   );
   if (!reviewReceipt.ok)
     return {
       ok: false,
-      reason: `Task "${taskId}" ${reviewReceipt.detail} ${disp}. Next: launchAgent("${taskId}","reviewer"), then recordApproval("${taskId}","reviewer",${task.commit},true).`,
+      reason: `Task "${taskId}" ${reviewReceipt.detail} ${disp}. Next: launchAgent("${taskId}","reviewer"), then recordApproval("${taskId}","reviewer",${taskCommit},true).`,
     };
   const verify = task.approvals.find((a) => a.role === "verifier" && a.ok);
-  if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval ${disp}. Next: launchAgent("${taskId}","verifier"), then runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
-  if (verify.commit !== task.commit)
-    return { ok: false, reason: `Task "${taskId}" verifier approval is stale at ${verify.commit} vs ${task.commit} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).` };
+  if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval ${disp}. Next: launchAgent("${taskId}","verifier"), then runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${taskCommit},true).` };
+  const verifyCommit = (await canonicaliseStoredCommit(ctx, verify.commit, task)) ?? verify.commit;
+  if (verifyCommit !== taskCommit)
+    return { ok: false, reason: `Task "${taskId}" verifier approval is stale at ${verifyCommit} vs ${taskCommit} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${taskCommit},true).` };
   const verifyReceipt = await approvalReceipt(
     scopeDir,
     taskId,
@@ -1115,32 +1141,42 @@ async function canMerge(taskId: string, task: Task | null, scopeDir: string): Pr
     verify,
     task.anchorTaskId,
     newestSessionForRole(task, "verifier")?.taskId ?? null,
+    ctx,
+    task,
+    verifyCommit,
   );
   if (!verifyReceipt.ok)
     return {
       ok: false,
-      reason: `Task "${taskId}" ${verifyReceipt.detail} ${disp}. Next: launchAgent("${taskId}","verifier"), then recordApproval("${taskId}","verifier",${task.commit},true).`,
+      reason: `Task "${taskId}" ${verifyReceipt.detail} ${disp}. Next: launchAgent("${taskId}","verifier"), then recordApproval("${taskId}","verifier",${taskCommit},true).`,
     };
-  const gap = checkRequirement(task, scopeDir, task.commit);
+  const checkCommit = task.check?.commit ? await canonicaliseStoredCommit(ctx, task.check.commit, task) : null;
+  const gap = checkRequirement(task, scopeDir, taskCommit, checkCommit);
   if (gap)
     return {
       ok: false,
-      reason: `Task "${taskId}" has ${gap} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${task.commit},true).`,
+      reason: `Task "${taskId}" has ${gap} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${taskCommit},true).`,
     };
   if (task.blocker)
     return { ok: false, reason: `Task "${taskId}" has an unresolved blocker ${disp}. Next: resolve it, then canMerge("${taskId}").` };
-  return { ok: true, reason: `Task "${taskId}" meets the merge gate at ${task.commit}${task.baseBranch ? ` on base ${task.baseBranch}` : ""}.` };
+  return {
+    ok: true,
+    commit: taskCommit,
+    reason: `Task "${taskId}" meets the merge gate at ${taskCommit}${task.baseBranch ? ` on base ${task.baseBranch}` : ""}.`,
+  };
 }
 
-async function missingApprovals(taskId: string, task: Task, scopeDir: string): Promise<string[]> {
+async function missingApprovals(taskId: string, task: Task, scopeDir: string, ctx?: any): Promise<string[]> {
   const roles: ApprovalRole[] = ["reviewer", "verifier"];
   if (task.size === "architecture") roles.push("docs-updater");
   const missing: string[] = [];
+  const taskCommit = await canonicaliseStoredCommit(ctx, task.commit, task);
   // The listing has to agree with the gate, so it applies the same receipt rule to each role:
   // a bare approval or a session that is missing or disagrees counts as missing.
   for (const role of roles) {
     const approval = task.approvals.find((a) => a.role === role && a.ok);
-    if (!approval || approval.commit !== task.commit) {
+    const approvalCommit = approval ? (await canonicaliseStoredCommit(ctx, approval.commit, task)) ?? approval.commit : null;
+    if (!approval || !taskCommit || approvalCommit !== taskCommit) {
       missing.push(role);
       continue;
     }
@@ -1151,10 +1187,14 @@ async function missingApprovals(taskId: string, task: Task, scopeDir: string): P
       approval,
       task.anchorTaskId,
       newestSessionForRole(task, role)?.taskId ?? null,
+      ctx,
+      task,
+      approvalCommit,
     );
     if (!receipt.ok) missing.push(role);
   }
-  if (checkRequirement(task, scopeDir, task.commit)) missing.push("check");
+  const checkCommit = task.check?.commit ? await canonicaliseStoredCommit(ctx, task.check.commit, task) : null;
+  if (checkRequirement(task, scopeDir, taskCommit, checkCommit)) missing.push("check");
   return missing;
 }
 
@@ -1214,17 +1254,57 @@ async function commitOnBase(
   }
 }
 
-// A recorded commit has to be one this repo knows, or every later gate answers about a string.
-async function commitExists(ctx: any, commit: string): Promise<boolean> {
-  const dir = safeQuote(ctx.cwd);
-  const sha = safeQuote(commit);
-  const command = `if git -C '${dir}' rev-parse --verify --quiet '${sha}^{commit}' >/dev/null 2>&1; then echo 'EXISTS:${sha}'; else echo MISSING; fi`;
-  try {
-    const text = toolText(await ctx.executeTool("bash", { command })).trim();
-    return text.split("\n").some((line) => line.startsWith("EXISTS:"));
-  } catch {
-    return false;
+// A recorded commit has to be one this repo knows, and every tool/gate must store and compare the
+// same canonical identity (the full commit SHA from `git rev-parse --verify "<sha>^{commit}"`) so
+// short and full SHAs for the same commit can never disagree. Resolves in the task's live lane
+// worktree when present, falling back to ctx.cwd.
+function commitResolveDir(ctx: any, task: Task | null | undefined): string {
+  const lanePath = task?.lane?.state === "live" ? task.lane.path : null;
+  if (lanePath) {
+    try {
+      if (fs.statSync(lanePath).isDirectory()) return lanePath;
+    } catch {
+      // fall through to scope dir
+    }
   }
+  return ctx.cwd;
+}
+
+async function resolveCommit(ctx: any, commit: string, task?: Task | null): Promise<string | null> {
+  const raw = typeof commit === "string" ? commit.trim() : "";
+  if (!raw || /[\n\r\0]/.test(raw)) return null;
+  const dir = safeQuote(commitResolveDir(ctx, task));
+  const sha = safeQuote(raw);
+  const command = `RESOLVED=$(git -C '${dir}' rev-parse --verify --quiet '${sha}^{commit}' 2>/dev/null) && [ -n "$RESOLVED" ] && printf 'EXISTS:%s\\n' "$RESOLVED" || echo MISSING`;
+  try {
+    const outcome = await ctx.executeTool("bash", { command });
+    if (outcome?.isError) return null;
+    const text = toolText(outcome).trim();
+    for (const line of text.split("\n")) {
+      if (line.startsWith("EXISTS:")) {
+        const resolved = line.slice("EXISTS:".length).trim();
+        if (resolved) return resolved;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Canonicalise a commit already stored on a task (e.g. from before this fix or a direct ledger
+ * write) so gate comparisons operate on canonical values only. When ctx is absent or git cannot
+ * resolve the stored string, falls back to the stored value.
+ */
+async function canonicaliseStoredCommit(
+  ctx: any,
+  commit: string | null | undefined,
+  task?: Task | null,
+): Promise<string | null> {
+  if (!commit) return null;
+  if (!ctx?.executeTool) return commit;
+  return (await resolveCommit(ctx, commit, task)) ?? commit;
 }
 
 function headSection(scopeDir: string, config: string, taskZero: string): string {
@@ -1853,21 +1933,26 @@ export default function factory(pi: ExtensionAPI): void {
           { taskId: params.taskId },
         );
       // Refused before any write: a status flip carrying an unknown sha would poison the gate.
-      if (params.commit && !(await commitExists(ctx, params.commit)))
-        return textResult(
-          `Refused: commit "${params.commit}" does not exist in this repository. Task "${params.taskId}" stays at ${task.commit ?? "no commit"}.`,
-          { taskId: params.taskId, commit: task.commit },
-        );
+      // Canonicalise via git rev-parse --verify so short and full SHAs store the same identity.
+      let resolvedCommit: string | null = null;
+      if (params.commit) {
+        resolvedCommit = await resolveCommit(ctx, params.commit, task);
+        if (!resolvedCommit)
+          return textResult(
+            `Refused: commit "${params.commit}" does not exist in this repository. Task "${params.taskId}" stays at ${task.commit ?? "no commit"}.`,
+            { taskId: params.taskId, commit: task.commit },
+          );
+      }
       const result = await updateTask(
         ctx.cwd,
         params.taskId,
         (t) => {
           t.status = params.status;
-          if (params.commit) t.commit = params.commit;
+          if (resolvedCommit) t.commit = resolvedCommit;
           if (params.status === "abandoned") t.blocker = null;
         },
         {
-          event: { kind: params.status, commit: params.commit ?? task.commit },
+          event: { kind: params.status, commit: resolvedCommit ?? task.commit },
           settle: params.status === "abandoned" ? "abandoned" : undefined,
         },
       );
@@ -1876,18 +1961,19 @@ export default function factory(pi: ExtensionAPI): void {
       if (params.status === "paused")
         return textResult(
           `Task "${params.taskId}" paused at event-${n} on ${at ?? "no commit"}. Resume: read last 20 log lines plus git log --oneline -5, then continue at the next step.`,
-          { taskId: params.taskId, status: params.status },
+          { taskId: params.taskId, status: params.status, commit: at },
         );
       if (params.status === "running" && n > 1) {
         const ledger = await readLedger(ctx.cwd);
         return textResult(
           `Task "${params.taskId}" resumed. Log tail:\n${eventTail(ledger, params.taskId)}\nNext: git log --oneline -5, then continue at the next step.`,
-          { taskId: params.taskId, status: params.status },
+          { taskId: params.taskId, status: params.status, commit: at },
         );
       }
       return textResult(`Task "${params.taskId}" is now ${params.status}.`, {
         taskId: params.taskId,
         status: params.status,
+        commit: at,
       });
     },
   }));
@@ -1899,7 +1985,7 @@ export default function factory(pi: ExtensionAPI): void {
       "Check whether a task may merge. Review approval is the minimum; verified flows need both approvals on the exact commit.",
     parameters: Type.Object({ taskId: Type.String({ minLength: 1, description: "Factory task id" }) }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const gate = await canMerge(params.taskId, await readTask(ctx.cwd, params.taskId), ctx.cwd);
+      const gate = await canMerge(params.taskId, await readTask(ctx.cwd, params.taskId), ctx.cwd, ctx);
       return textResult(gate.reason, { taskId: params.taskId, ok: gate.ok });
     },
   }));
@@ -1960,7 +2046,7 @@ export default function factory(pi: ExtensionAPI): void {
       // One bash call, so the recorded commit cannot drift from the work the check measured.
       const script = [
         `cd '${safeQuote(cwd)}' || { echo 'CHECK:no-cwd:-1:dirty'; exit 0; }`,
-        `SHA=$(git rev-parse HEAD 2>/dev/null) || SHA=no-commit`,
+        `SHA=$(git rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null) || SHA=no-commit`,
         // Untracked files are not in the commit under test, so an unrelated scratch file must not
         // make every commit unprovable. Tracked edits are what would falsify the result.
         `DIRTY=$(git status --porcelain --untracked-files=no -- . ':(exclude).pi' 2>/dev/null | head -1)`,
@@ -2002,22 +2088,25 @@ export default function factory(pi: ExtensionAPI): void {
           { taskId: params.taskId },
         );
       const commit = parsed[1] || "no-commit";
+      const canonicalCommit =
+        commit !== "no-commit" && !/^[0-9a-f]{40}$/i.test(commit)
+          ? (await resolveCommit(ctx, commit, task)) ?? commit
+          : commit;
       const parsedCode = Number(parsed[2]);
       const exitCode = Number.isFinite(parsedCode) ? parsedCode : -1;
       const dirty = parsed[3] === "dirty";
       const run: CheckRun = {
         command,
         cwd,
-        commit,
+        commit: canonicalCommit,
         exitCode,
         ok: exitCode === 0 && !dirty,
         at: new Date().toISOString(),
         summary: lines.slice(marker + 1).join("\n").trim().slice(0, 300),
       };
       await updateTask(ctx.cwd, params.taskId, (t) => { t.check = run; });
-      const short = commit === "no-commit" ? commit : commit.slice(0, 7);
       return textResult(
-        `Check ${run.ok ? "passed" : "failed"} for "${params.taskId}": "${command}" in ${cwd} on ${short}, exit ${exitCode}, tree ${dirty ? "dirty" : "clean"}.${run.summary ? `\n${run.summary}` : ""}`,
+        `Check ${run.ok ? "passed" : "failed"} for "${params.taskId}": "${command}" in ${cwd} on ${canonicalCommit}, exit ${exitCode}, tree ${dirty ? "dirty" : "clean"}.${run.summary ? `\n${run.summary}` : ""}`,
         { taskId: params.taskId, check: run },
       );
     },
@@ -2045,6 +2134,14 @@ export default function factory(pi: ExtensionAPI): void {
         return textResult(`Refused: "${params.commit}" is not a git commit (7 to 40 hex characters).`, {
           taskId: params.taskId,
         });
+      // Resolve to the canonical full commit SHA so short and full SHAs never disagree across
+      // setStatus, runCheck, recordApproval, and canMerge, and unknown SHAs are refused up front.
+      const canonicalCommit = await resolveCommit(ctx, params.commit, task);
+      if (!canonicalCommit)
+        return textResult(
+          `Refused: commit "${params.commit}" does not exist in this repository. Nothing recorded for "${params.taskId}".`,
+          { taskId: params.taskId, role: params.role },
+        );
       // Anti-self-review gate: an approval only counts from a role the head actually launched.
       // The newest session is the one this approval closes; a terminal one keeps its receipt.
       const newest = newestSessionForRole(task, params.role);
@@ -2053,7 +2150,7 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: role "${params.role}" was never dispatched for task "${params.taskId}". Dispatch it with launchAgent before approving its work.`,
           { taskId: params.taskId, role: params.role },
         );
-      const repair = `Next: launchAgent("${params.taskId}","${params.role}"), then recordApproval("${params.taskId}","${params.role}",${params.commit},${params.ok}).`;
+      const repair = `Next: launchAgent("${params.taskId}","${params.role}"), then recordApproval("${params.taskId}","${params.role}",${canonicalCommit},${params.ok}).`;
       const session = await readSession(ctx.cwd, newest.taskId);
       if (!session)
         return textResult(
@@ -2075,9 +2172,10 @@ export default function factory(pi: ExtensionAPI): void {
         );
       if (verdict.state === "terminal") {
         const result = verdict.result;
-        if (!result || result.role !== params.role || result.commit !== params.commit || result.ok !== params.ok)
+        const resultCommit = result?.commit ? await canonicaliseStoredCommit(ctx, result.commit, task) : null;
+        if (!result || result.role !== params.role || resultCommit !== canonicalCommit || result.ok !== params.ok)
           return textResult(
-            `Refused: the newest ${params.role} session ${newest.taskId} for task "${params.taskId}" already recorded ${describeSessionResult(result)}. A session's verdict cannot change; a different commit or ok needs a new role run. ${repair}`,
+            `Refused: the newest ${params.role} session ${newest.taskId} for task "${params.taskId}" already recorded ${describeSessionResult(result ? { ...result, commit: resultCommit } : result)}. A session's verdict cannot change; a different commit or ok needs a new role run. ${repair}`,
             { taskId: params.taskId, role: params.role },
           );
       }
@@ -2085,11 +2183,12 @@ export default function factory(pi: ExtensionAPI): void {
       // when this scope names a check, so require the check to have passed on the approved commit.
       const configuredCheck = checkCommand(ctx.cwd);
       if (params.role === "verifier" && params.ok === true) {
-        const gap = checkRequirement(task, ctx.cwd, params.commit);
+        const checkCommit = task.check?.commit ? await canonicaliseStoredCommit(ctx, task.check.commit, task) : null;
+        const gap = checkRequirement(task, ctx.cwd, canonicalCommit, checkCommit);
         if (gap)
           return textResult(
-            `Refused: ${ctx.cwd} configures check "${configuredCheck}" and task "${params.taskId}" has ${gap}. Run runCheck("${params.taskId}") in the tree where ${params.commit} is checked out (runCheck defaults to the recorded lane), then record the approval.`,
-            { taskId: params.taskId, role: params.role, commit: params.commit },
+            `Refused: ${ctx.cwd} configures check "${configuredCheck}" and task "${params.taskId}" has ${gap}. Run runCheck("${params.taskId}") in the tree where ${canonicalCommit} is checked out (runCheck defaults to the recorded lane), then record the approval.`,
+            { taskId: params.taskId, role: params.role, commit: canonicalCommit },
           );
       }
       await updateTask(
@@ -2099,12 +2198,12 @@ export default function factory(pi: ExtensionAPI): void {
           t.approvals = t.approvals.filter((a) => a.role !== params.role);
           // The session id is the receipt: the merge gate re-reads that session's terminal result
           // instead of trusting this self-reported approval.
-          t.approvals.push({ role: params.role, commit: params.commit, ok: params.ok, sessionTaskId: newest.taskId });
+          t.approvals.push({ role: params.role, commit: canonicalCommit, ok: params.ok, sessionTaskId: newest.taskId });
         },
         // A live session settles in this same commit; a terminal one already holds its matching
         // verdict and is left alone (an idempotent re-record adds no signal).
         verdict.state === "live"
-          ? { settleSession: { taskId: newest.taskId, value: { role: params.role, close: "completed", commit: params.commit, ok: params.ok } } }
+          ? { settleSession: { taskId: newest.taskId, value: { role: params.role, close: "completed", commit: canonicalCommit, ok: params.ok } } }
           : {},
       );
       // The next call in a real flow is usually the gate, so wait for the receipt this commit
@@ -2120,8 +2219,8 @@ export default function factory(pi: ExtensionAPI): void {
           ? ` This approval rests on the recorded role session because no check is configured for this scope.`
           : "";
       return textResult(
-        `Recorded ${params.role} approval for "${params.taskId}" at ${params.commit}: ok=${params.ok}.${sessionNote}${receiptNote ? ` ${receiptNote}` : ""}`,
-        { taskId: params.taskId, role: params.role, commit: params.commit, ok: params.ok },
+        `Recorded ${params.role} approval for "${params.taskId}" at ${canonicalCommit}: ok=${params.ok}.${sessionNote}${receiptNote ? ` ${receiptNote}` : ""}`,
+        { taskId: params.taskId, role: params.role, commit: canonicalCommit, ok: params.ok },
       );
     },
   }));
@@ -2144,13 +2243,14 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: task "${params.taskId}" is based on "${task.baseBranch}"; mergeTask was asked for "${params.base}". The recorded base cannot change. Next: call mergeTask("${params.taskId}") with no base.`,
           { taskId: params.taskId, ok: false, base: task.baseBranch },
         );
-      const gate = await canMerge(params.taskId, task, ctx.cwd);
+      const gate = await canMerge(params.taskId, task, ctx.cwd, ctx);
       if (!gate.ok || !task) return textResult(gate.reason, { taskId: params.taskId, ok: false });
+      const canonicalCommit = gate.commit ?? (await canonicaliseStoredCommit(ctx, task.commit, task)) ?? task.commit;
       const base = params.base ?? task.baseBranch ?? undefined;
-      const reached = await commitOnBase(ctx, task.commit, base);
+      const reached = await commitOnBase(ctx, canonicalCommit, base);
       if (!reached.on)
         return textResult(
-          `Refused: ${task.commit} is not on ${reached.base || base || "any base branch"}. Merge it there first, then call mergeTask again. A gate that flips the status without the commit reaching the base branch reports a merge that never happened.`,
+          `Refused: ${canonicalCommit} is not on ${reached.base || base || "any base branch"}. Merge it there first, then call mergeTask again. A gate that flips the status without the commit reaching the base branch reports a merge that never happened.`,
           { taskId: params.taskId, ok: false, base: reached.base },
         );
       const mergedBase = reached.base || task.baseBranch || base || "unknown";
@@ -2159,9 +2259,10 @@ export default function factory(pi: ExtensionAPI): void {
         params.taskId,
         (t) => {
           t.status = "merged";
+          if (canonicalCommit) t.commit = canonicalCommit;
           t.baseBranch = t.baseBranch ?? (reached.base || null);
         },
-        { event: { kind: "merged", commit: task.commit, note: `base=${mergedBase}` }, settle: "merged" },
+        { event: { kind: "merged", commit: canonicalCommit, note: `base=${mergedBase}` }, settle: "merged" },
       );
       return textResult(gate.reason, { taskId: params.taskId, ok: true, base: mergedBase });
     },
@@ -2456,7 +2557,7 @@ export default function factory(pi: ExtensionAPI): void {
             `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, dispatched: ${taskRoles(t).length ? taskRoles(t).join(", ") : "none"}, ${
               t.status === "merged" || t.status === "abandoned"
                 ? "closed"
-                : `missing: ${(await missingApprovals(id, t, ctx.cwd)).join(", ") || "none"}`
+                : `missing: ${(await missingApprovals(id, t, ctx.cwd, ctx)).join(", ") || "none"}`
             }${lane}${base}`,
           );
         }
