@@ -4201,6 +4201,88 @@ test("the hook wiring check fails when the hook is missing or not executable", a
   runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
 });
 
+test("unconfigured clone variants fail cleanly with one FAIL line and no stack trace", async () => {
+  function unconfiguredClone({ hasConfig, hasHooks }) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-unconfigured-"));
+    dirs.push(dir);
+    runGit(dir, ["init", "-q", "-b", "main"]);
+    runGit(dir, ["config", "user.name", "Test Dev"]);
+    runGit(dir, ["config", "user.email", "dev@example.com"]);
+    if (hasConfig) seedIdentity(dir);
+    if (hasHooks) runGit(dir, ["config", "core.hooksPath", TRACKED_HOOKS]);
+    return dir;
+  }
+
+  // Variant 1: neither .pi/factory.json nor core.hooksPath.
+  const neither = unconfiguredClone({ hasConfig: false, hasHooks: false });
+  const neitherHooks = runGuard(["--hooks", neither], neither);
+  record(
+    neitherHooks.status === 1 &&
+      neitherHooks.stderr === "" &&
+      neitherHooks.stdout.trim().split("\n").length === 1 &&
+      neitherHooks.stdout.startsWith("FAIL: core.hooksPath is not set"),
+    "neither configured: --hooks prints one FAIL line and exits 1 with no stack trace",
+    JSON.stringify({ status: neitherHooks.status, stdout: neitherHooks.stdout, stderr: neitherHooks.stderr }),
+  );
+  const neitherRange = runGuard(["--range", "HEAD..HEAD", neither], neither);
+  record(
+    neitherRange.status === 1 &&
+      neitherRange.stderr === "" &&
+      neitherRange.stdout.startsWith("FAIL: no factory identity in"),
+    "neither configured: --range fails cleanly with no stack trace",
+    JSON.stringify({ status: neitherRange.status, stdout: neitherRange.stdout, stderr: neitherRange.stderr }),
+  );
+
+  // Variant 2: .pi/factory.json present, no core.hooksPath.
+  const noHooks = unconfiguredClone({ hasConfig: true, hasHooks: false });
+  const noHooksRes = runGuard(["--hooks", noHooks], noHooks);
+  record(
+    noHooksRes.status === 1 &&
+      noHooksRes.stderr === "" &&
+      noHooksRes.stdout.trim().split("\n").length === 1 &&
+      noHooksRes.stdout.startsWith("FAIL: core.hooksPath is not set"),
+    "no hooksPath: --hooks prints one FAIL line and exits 1 with no stack trace",
+    JSON.stringify({ status: noHooksRes.status, stdout: noHooksRes.stdout, stderr: noHooksRes.stderr }),
+  );
+
+  // Variant 3: core.hooksPath wired, no .pi/factory.json.
+  const noConfig = unconfiguredClone({ hasConfig: false, hasHooks: true });
+  const noConfigHooks = runGuard(["--hooks", noConfig], noConfig);
+  record(
+    noConfigHooks.status === 0 && noConfigHooks.stderr === "" && noConfigHooks.stdout.startsWith("hooks wired:"),
+    "no config: --hooks passes cleanly when hooksPath is wired",
+    JSON.stringify({ status: noConfigHooks.status, stdout: noConfigHooks.stdout, stderr: noConfigHooks.stderr }),
+  );
+  fs.writeFileSync(path.join(noConfig, "MSG"), "feat(factory): ok message\n");
+  const noConfigMsg = runGuard(["--message-file", path.join(noConfig, "MSG")], noConfig);
+  record(
+    noConfigMsg.status === 1 &&
+      noConfigMsg.stderr === "" &&
+      noConfigMsg.stdout.startsWith("FAIL: no factory identity in"),
+    "no config: --message-file fails cleanly with no stack trace",
+    JSON.stringify({ status: noConfigMsg.status, stdout: noConfigMsg.stdout, stderr: noConfigMsg.stderr }),
+  );
+
+  // Variant 4: both .pi/factory.json and core.hooksPath configured, plus hook-wiring failures.
+  const both = unconfiguredClone({ hasConfig: true, hasHooks: true });
+  const bothHooks = runGuard(["--hooks", both], both);
+  record(
+    bothHooks.status === 0 && bothHooks.stderr === "" && bothHooks.stdout.startsWith("hooks wired:"),
+    "both configured: --hooks passes cleanly",
+    JSON.stringify({ status: bothHooks.status, stdout: bothHooks.stdout, stderr: bothHooks.stderr }),
+  );
+  runGit(both, ["config", "core.hooksPath", path.join(both, "missing-hooks")]);
+  const badHooks = runGuard(["--hooks", both], both);
+  record(
+    badHooks.status === 1 &&
+      badHooks.stderr === "" &&
+      badHooks.stdout.trim().split("\n").length === 1 &&
+      badHooks.stdout.startsWith("FAIL: core.hooksPath"),
+    "both configured with broken hooksPath: --hooks prints one FAIL line and exits 1 with no stack trace",
+    JSON.stringify({ status: badHooks.status, stdout: badHooks.stdout, stderr: badHooks.stderr }),
+  );
+});
+
 // A complete package copy inside a temp enclosing repo. The copied gate resolves the
 // enclosing repo from its own location, so the spawned gate inspects the copy, never the
 // real checkout. Temp repos are created with git init -b and cleaned with the workspace dir.
