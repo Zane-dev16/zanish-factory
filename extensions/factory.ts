@@ -1433,7 +1433,8 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: this request is architecture-sized and has no plan for "${params.taskId}". Launch the planner first. Expected ${planPath(ctx.cwd, params.taskId)}.`,
           { taskId: params.taskId, role: params.role },
         );
-      if (detectSubagentTool(pi) === false)
+      const subagentDetected = detectSubagentTool(pi);
+      if (subagentDetected === false)
         return textResult(
           `Refused: ${subagentMissingMessage()} No role session was opened for ${params.role} on "${params.taskId}".`,
           { taskId: params.taskId, role: params.role, missingPrerequisite: "pi-subagents" },
@@ -1502,14 +1503,29 @@ export default function factory(pi: ExtensionAPI): void {
         ? `${lane}${protocolLine}${verifierLine}${skillLine}${brief}\n\n---\n\nAssignment: ${params.task}`
         : `${lane}${protocolLine}${verifierLine}${skillLine}${params.task}`;
       const missing = brief ? "" : ` (no role brief found for ${params.role})`;
-      const skillInstruction = `skill=${JSON.stringify(skillValue)}`;
-      const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false, ${skillInstruction}, and this exact task text:\n\n${composed}`;
+      const liveLanePath = recorded.lane?.state === "live" ? recorded.lane.path : null;
+      const cwdInstruction = liveLanePath ? `, cwd=${JSON.stringify(liveLanePath)}` : "";
+      const optionsInstruction = `options=${JSON.stringify({ skill: skillValue })}`;
+      const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false${cwdInstruction}, ${optionsInstruction}, and this exact task text:\n\n${composed}`;
+      const subagentParams: {
+        agent: string;
+        task: string;
+        async: false;
+        cwd?: string;
+        options: { skill: string[] | false };
+      } = {
+        agent: agentName,
+        task: composed,
+        async: false,
+        options: { skill: skillValue },
+      };
+      if (liveLanePath) subagentParams.cwd = liveLanePath;
       const details = {
         taskId: params.taskId,
         role: params.role,
         dispatched: roles,
         session: { role: session.role, taskId: session.taskId },
-        directLaunch: { agent: agentName, task: composed, skill: skillValue },
+        directLaunch: subagentParams,
       };
       // A child already failed in this process for this scope: retrying spends turns on a known wall.
       if (knownHandoff) {
@@ -1519,10 +1535,14 @@ export default function factory(pi: ExtensionAPI): void {
       try {
         // Foreground: the head needs the verdict in hand, and background children are a host
         // capability that can be missing. A blocked launch reports the raw result instead of nothing.
-        const outcome = await ctx.executeTool("subagent", { agent: agentName, task: composed, async: false, skill: skillValue });
+        const outcome = await ctx.executeTool("subagent", subagentParams);
         if (outcome?.isError) {
           const reason = toolText(outcome) || "no message";
-          if (/Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
+          // Only treat "Tool subagent not found" as a missing prerequisite when the tool was NOT
+          // detected in the host session. When detectSubagentTool(pi) returned true, pi-subagents
+          // is installed with exposure "model-only", so Pi hides `subagent` from nested executeTool
+          // calls with that exact error — fall through to the direct-launch handoff instead.
+          if (subagentDetected !== true && /Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
             await markLaunch("handoff");
             return textResult(
               `${subagentMissingMessage()} (Raw error: ${reason}). Dispatch RECORDED for ${params.role}, but do not try to call the missing subagent tool until pi-subagents is installed.`,
@@ -1548,7 +1568,7 @@ export default function factory(pi: ExtensionAPI): void {
         });
       } catch (e: any) {
         const reason = e?.message ?? "no message";
-        if (/Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
+        if (subagentDetected !== true && /Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
           await markLaunch("handoff");
           return textResult(
             `${subagentMissingMessage()} (Raw error: ${reason}). Dispatch RECORDED for ${params.role}, but do not try to call the missing subagent tool until pi-subagents is installed.`,
@@ -2182,10 +2202,22 @@ export default function factory(pi: ExtensionAPI): void {
           });
           removal = toolText(outcome).trim();
           notes.push(removal || "worktree removal attempted");
+          removed = !fs.existsSync(target);
+          // After a merged task's worktree is gone, delete its local lane branch if it survived
+          // (e.g. `gh pr merge --delete-branch` could not delete it while checked out in the lane).
+          // Non-merged tasks keep their branch so unmerged work is preserved.
+          if (removed && task?.status === "merged" && lane && lane.path === target && lane.branch) {
+            const br = safeQuote(lane.branch);
+            const branchOut = await ctx.executeTool("bash", {
+              command: `if git -C '${dir}' show-ref --verify --quiet 'refs/heads/${br}'; then git -C '${dir}' branch -D '${br}' 2>&1; fi`,
+            });
+            const brNote = toolText(branchOut).trim();
+            if (brNote) notes.push(brNote);
+          }
         } else {
           notes.push(`Remove worktree manually: git worktree remove --force '${safeQuote(target)}'`);
+          removed = !fs.existsSync(target);
         }
-        removed = !fs.existsSync(target);
       } else if (task) {
         notes.push(`No lane recorded for "${params.taskId}"; nothing to remove.`);
       }

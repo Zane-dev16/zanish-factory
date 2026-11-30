@@ -182,6 +182,7 @@ function harness(cwd, options = {}, m = mod) {
         return { toolCall: { name, arguments: args }, result: { content: [{ type: "text", text: "nested spawn unavailable" }] }, isError: true };
       }
       if (name === "subagent" && typeof ui.subagentError === "string") {
+        if (ui.subagentThrows === true) throw new Error(ui.subagentError);
         return { toolCall: { name, arguments: args }, result: { content: [{ type: "text", text: ui.subagentError }] }, isError: true };
       }
       if (name === "subagent" && args?.task?.includes("MAKE-IT-FAIL")) {
@@ -1847,8 +1848,8 @@ test("launch carries the role brief to a registered agent", async () => {
   record(!failed.includes("no text result"), "a failing child reports its message, not emptiness", failed);
   record(failed.includes("directly with the subagent tool"), "nested failure hands off a direct launch", failed.slice(0, 120));
   record(failed.includes("Assignment: MAKE-IT-FAIL"), "handoff carries the composed role brief", failed.slice(-120));
-  const skillNote = failed.match(/subagent tool: agent="delegate", async=false, (skill=\[[^\]]*\])/)?.[1] ?? "(missing)";
-  record(skillNote === 'skill=["reuse-first","model-the-domain","diagnose-fix","prototype-variants"]', "handoff tells the head the exact skill value to pass", skillNote);
+  const skillNote = failed.match(/subagent tool: agent="delegate", async=false, (options=\{"skill":\[[^\]]*\]\})/)?.[1] ?? "(missing)";
+  record(skillNote === 'options={"skill":["reuse-first","model-the-domain","diagnose-fix","prototype-variants"]}', "handoff tells the head the exact options.skill value to pass", skillNote);
 
   const handedOff = await readTaskFile(dir, "r2");
   record(
@@ -2290,6 +2291,11 @@ test("role briefs carry the recorded lane", async () => {
     "the brief forbids a second worktree",
     sent.args.task.slice(0, 160),
   );
+  record(
+    sent.args.cwd === lane,
+    "launch passes the live lane path as top-level cwd",
+    String(sent.args.cwd),
+  );
 });
 
 test("runCheck defaults to the recorded lane", async () => {
@@ -2503,6 +2509,21 @@ test("the lane records its base and mergeTask verifies that base", async () => {
     reopened?.baseBranch === "rebase/base" && reopened?.status === "merged",
     "the base and the status survive a fresh module load",
     JSON.stringify({ base: reopened?.baseBranch, status: reopened?.status }),
+  );
+
+  // After mergeTask, cleanupTask removes both the worktree and the stale local lane branch.
+  const cleaned = await call("cleanupTask", { taskId: "basegit" });
+  record(
+    cleaned.includes('Task "basegit" merged. Resources released.'),
+    "cleanup after merge reports released resources",
+    cleaned,
+  );
+  record(!fs.existsSync(lane), "cleanup removes the merged worktree directory", String(fs.existsSync(lane)));
+  const branchCheck = spawnSync("git", ["-C", dir, "show-ref", "--verify", "--quiet", "refs/heads/factory/basegit"]);
+  record(
+    branchCheck.status !== 0,
+    "cleanup deletes the stale local lane branch after a merged task",
+    `show-ref exit=${branchCheck.status}`,
   );
 });
 
@@ -2761,6 +2782,12 @@ test("cleanup records a removed lane and an incomplete removal truthfully", asyn
     deadCleanup?.note?.includes(deadTip) && deadCleanup?.note?.includes("already-gone"),
     "the cleanup event records the path, tip, and that it was already gone",
     JSON.stringify(deadCleanup),
+  );
+  const keptBranch = spawnSync("git", ["-C", dir, "show-ref", "--verify", "--quiet", "refs/heads/factory/clgit1"]);
+  record(
+    keptBranch.status === 0,
+    "cleanup preserves the local branch for a non-merged task",
+    `show-ref exit=${keptBranch.status}`,
   );
 
   // Incomplete: a locked worktree survives `worktree remove --force`, and cleanup says so.
@@ -3206,9 +3233,10 @@ test("builder launch carries the commit protocol path and its skill list", async
   record(sent.args.task.includes("Commit protocol:"), "builder brief carries the commit protocol line", sent.args.task.slice(0, 300));
   record(sent.args.task.includes("skills/commit-protocol/SKILL.md"), "builder brief carries the protocol path", sent.args.task.slice(0, 300));
   record(
-    JSON.stringify(sent.args.skill) === JSON.stringify(["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"]),
-    "builder launch passes its exact skill list",
-    JSON.stringify(sent.args.skill),
+    JSON.stringify(sent.args.options?.skill) === JSON.stringify(["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"]) &&
+      !("skill" in sent.args),
+    "builder launch passes its exact skill list under options.skill",
+    JSON.stringify({ options: sent.args.options, topLevelSkill: sent.args.skill }),
   );
 });
 
@@ -3220,7 +3248,7 @@ test("verifier launch carries no commit protocol and no catalog skills", async (
   await call("launchAgent", { taskId: "vs2", role: "verifier", task: "verify it" });
   const sent = subagentCalls.filter((c) => c.name === "subagent").at(-1);
   record(!sent.args.task.includes("Commit protocol:"), "verifier brief carries no protocol line", sent.args.task.slice(0, 300));
-  record(sent.args.skill === false, "verifier launch passes skill false", JSON.stringify(sent.args.skill));
+  record(sent.args.options?.skill === false && !("skill" in sent.args), "verifier launch passes options.skill false", JSON.stringify({ options: sent.args.options, topLevelSkill: sent.args.skill }));
 });
 
 test("every launch passes an explicit skill plan, never true or omitted", async () => {
@@ -3243,13 +3271,18 @@ test("every launch passes an explicit skill plan, never true or omitted", async 
   const launches = subagentCalls.filter((c) => c.name === "subagent");
   record(launches.length === Object.keys(expected).length, "every role was launched once", String(launches.length));
   const bad = launches.filter(
-    (c) => !("skill" in c.args) || c.args.skill === true || (Array.isArray(c.args.skill) && c.args.skill.includes("*")),
+    (c) =>
+      "skill" in c.args ||
+      !c.args.options ||
+      !("skill" in c.args.options) ||
+      c.args.options.skill === true ||
+      (Array.isArray(c.args.options.skill) && c.args.options.skill.includes("*")),
   );
-  record(bad.length === 0, "no launch omits skill, passes true, or uses a wildcard", JSON.stringify(bad.map((c) => c.args.skill)));
+  record(bad.length === 0, "no launch passes top-level skill, omits options.skill, passes true, or uses a wildcard", JSON.stringify(bad.map((c) => ({ skill: c.args.skill, options: c.args.options }))));
   const mismatched = launches.filter(
-    (c, i) => JSON.stringify(c.args.skill) !== JSON.stringify(Object.values(expected)[i]),
+    (c, i) => JSON.stringify(c.args.options?.skill) !== JSON.stringify(Object.values(expected)[i]),
   );
-  record(mismatched.length === 0, "each launch passes exactly its role's skill plan", JSON.stringify(mismatched.map((c) => c.args.skill)));
+  record(mismatched.length === 0, "each launch passes exactly its role's skill plan under options.skill", JSON.stringify(mismatched.map((c) => c.args.options?.skill)));
 });
 
 test("every granted builder skill is referenced in the builder brief", () => {
@@ -4387,6 +4420,89 @@ test("missing pi-subagents prerequisite is caught at setup and launchAgent", asy
   const rawOut = await callRaw("launchAgent", { taskId: "sub2", role: "builder", task: "build" });
   record(rawOut.includes("pi install npm:pi-subagents"), "raw Tool subagent not found turns into install guidance", rawOut);
   record(!rawOut.includes("directly with the subagent tool"), "raw Tool subagent not found never tells the head to call the missing tool", rawOut);
+});
+
+test("model-only subagent tool falls through to direct-launch handoff and latches", async () => {
+  // Real Pi with pi-subagents installed: `subagent` is present in pi.getAllTools() with
+  // exposure "model-only", so ctx.executeTool("subagent", ...) fails with "Tool subagent not found".
+  // launchAgent must NOT misreport pi-subagents as missing: it must latch childLaunchFails and
+  // return the direct-launch handoff with role brief, lane path, commit protocol, verifier skill, and skill scoping.
+  const dir = workspace();
+  fakeVerify(dir);
+  const lanes = new Set();
+  const { call, subagentCalls } = harness(dir, {
+    hostTools: ["read", "bash", "subagent"],
+    subagentError: "Tool subagent not found",
+    bashResult: laneStub(lanes),
+  });
+  await call("planVerdict", { taskId: "mo1", size: "small", why: "model-only handoff probe" });
+  await call("ensureWorktree", { taskId: "mo1" });
+  const lanePath = path.join(dir, ".pi", "factory", "worktrees", "mo1");
+
+  const first = await call("launchAgent", { taskId: "mo1", role: "builder", task: "implement feature" });
+  record(
+    !/Missing prerequisite: the "subagent" tool is not installed/i.test(first),
+    "model-only Tool subagent not found does not falsely claim pi-subagents is missing",
+    first.slice(0, 240),
+  );
+  record(
+    first.includes("Nested launch unavailable") && first.includes("directly with the subagent tool"),
+    "model-only error falls through to nested-unavailable direct-launch handoff",
+    first.slice(0, 240),
+  );
+  record(first.includes("# Builder") && first.includes("Assignment: implement feature"), "handoff carries the composed builder role brief", first.slice(-200));
+  record(first.includes(lanePath), "handoff carries the recorded lane path", first.slice(0, 400));
+  record(first.includes(`cwd=${JSON.stringify(lanePath)}`), "handoff instructs cwd set to the live lane", first.slice(0, 300));
+  record(
+    first.includes('options={"skill":["reuse-first","model-the-domain","diagnose-fix","prototype-variants"]}'),
+    "handoff instructs options.skill matching pi-subagents 0.90.0 schema",
+    first.slice(0, 300),
+  );
+  record(first.includes("skills/commit-protocol/SKILL.md"), "handoff carries the commit protocol path", first.slice(0, 500));
+
+  // Second launch in the same scope must latch (no second nested executeTool("subagent") attempt)
+  // and deliver the verifier skill path in its handoff.
+  const attemptsAfterFirst = subagentCalls.filter((c) => c.name === "subagent").length;
+  const second = await call("launchAgent", { taskId: "mo1", role: "verifier", task: "verify feature" });
+  record(
+    subagentCalls.filter((c) => c.name === "subagent").length === attemptsAfterFirst,
+    "model-only failure latches childLaunchFails so subsequent launches skip nested executeTool",
+    `before=${attemptsAfterFirst} after=${subagentCalls.filter((c) => c.name === "subagent").length}`,
+  );
+  record(
+    !/Missing prerequisite/i.test(second) && second.includes("directly with the subagent tool"),
+    "second launch after latch returns direct-launch handoff without false missing error",
+    second.slice(0, 240),
+  );
+  const verifySkillPath = path.join(dir, ".pi", "skills", "verify-app", "SKILL.md");
+  record(
+    second.includes(`Verification skill: ${verifySkillPath}.`),
+    "latched verifier handoff carries the verification skill path",
+    second.slice(0, 500),
+  );
+
+  // Same guarantee when executeTool throws instead of returning isError.
+  const dirThrow = workspace();
+  fakeVerify(dirThrow);
+  const { call: callThrow, subagentCalls: throwCalls } = harness(dirThrow, {
+    hostTools: ["read", "bash", "subagent"],
+    subagentError: "Tool subagent not found",
+    subagentThrows: true,
+  });
+  await callThrow("planVerdict", { taskId: "mo2", size: "small", why: "model-only throw probe" });
+  const thrown = await callThrow("launchAgent", { taskId: "mo2", role: "reviewer", task: "review feature" });
+  record(
+    !/Missing prerequisite/i.test(thrown) && thrown.includes("directly with the subagent tool") && thrown.includes("# Reviewer"),
+    "thrown model-only Tool subagent not found also hands off with role brief",
+    thrown.slice(0, 240),
+  );
+  const throwAttempts = throwCalls.filter((c) => c.name === "subagent").length;
+  await callThrow("launchAgent", { taskId: "mo2", role: "builder", task: "build after throw" });
+  record(
+    throwCalls.filter((c) => c.name === "subagent").length === throwAttempts,
+    "thrown model-only failure also latches childLaunchFails",
+    `before=${throwAttempts} after=${throwCalls.filter((c) => c.name === "subagent").length}`,
+  );
 });
 
 test("setup-factory ensures .pi/ is gitignored so factory state and evidence cannot be committed", async () => {
