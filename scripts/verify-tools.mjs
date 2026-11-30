@@ -3581,6 +3581,75 @@ test("update with neither recorded nor git identity writes nothing and prints th
   record(fs.readFileSync(cfg, "utf8") === bytes, "no identity write means no config write", "config changed");
 });
 
+test("update mode re-detects a check that appears after the first setup", async () => {
+  const repo = existingFactoryRepo();
+  await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const cfg = path.join(repo, ".pi", "factory.json");
+  // No check recorded and nothing to detect: drop the command and the fixture's prove.sh.
+  const stripped = readConfig(repo);
+  delete stripped.check;
+  fs.writeFileSync(cfg, `${JSON.stringify(stripped, null, 2)}\n`);
+  fs.rmSync(path.join(repo, "scripts", "prove.sh"), { force: true });
+  const bytes = fs.readFileSync(cfg, "utf8");
+  const none = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  record(
+    !("check" in readConfig(repo)),
+    "a missing check with nothing to detect records no check",
+    JSON.stringify(readConfig(repo).check ?? null),
+  );
+  record(
+    fs.readFileSync(cfg, "utf8") === bytes,
+    "a missing check with nothing to detect leaves the config byte-identical",
+    "config changed",
+  );
+  const noneText = none.join("\n");
+  record(
+    noneText.includes("Range check: no check configured, so nothing is wired."),
+    "the unchanged no-check line is printed",
+    noneText,
+  );
+  record(
+    noneText.includes("Still needs a human:") && noneText.includes("no check is configured"),
+    "the no-check human line is kept",
+    noneText,
+  );
+
+  // scripts/prove.sh appears: the next update detects it and wires the range check.
+  fs.writeFileSync(path.join(repo, "scripts", "prove.sh"), "#!/bin/sh\nexit 0\n");
+  const detected = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const wired = readConfig(repo).check?.command ?? "";
+  record(wired.startsWith("bash scripts/prove.sh"), "the newly added prove.sh is detected and recorded", wired);
+  record(countOccurrences(wired, "check-commits.sh") === 1, "the range line is appended exactly once", wired);
+  const detectedText = detected.join("\n");
+  record(detectedText.includes("Range check: detected bash scripts/prove.sh"), "the run reports the detected check", detectedText);
+  record(detectedText.includes("Changed: check command."), "the detection is reported as a change", detectedText);
+
+  // A recorded check is present now: the third run changes nothing and says so.
+  const recorded = fs.readFileSync(cfg, "utf8");
+  const third = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  record(fs.readFileSync(cfg, "utf8") === recorded, "the third run leaves the config byte-identical", "config changed");
+  record(
+    countOccurrences(readConfig(repo).check?.command ?? "", "check-commits.sh") === 1,
+    "the range line is still exactly once",
+    readConfig(repo).check?.command,
+  );
+  const thirdText = third.join("\n");
+  record(thirdText.includes("Changed: nothing."), "the third run reports Changed: nothing.", thirdText);
+  record(thirdText.includes("Range check: already wired (unchanged)"), "the third run reports the unchanged wiring", thirdText);
+});
+
 test("a non-editable check command is left alone and the range line is printed", async () => {
   const repo = existingFactoryRepo();
   runGit(repo, ["config", "core.hooksPath", SANDBOX_HOOKS]); // pre-wired so hooks stay unchanged

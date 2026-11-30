@@ -111,8 +111,9 @@ The old JSON/latch engine was deleted only after both dummy runs and the real ta
 
 ## Known limits
 
-- `/setup-factory` update mode keeps the recorded check and does not re-inspect a newly added
-  `scripts/prove.sh`; a fresh setup with the script present does record it.
+- `/setup-factory` update mode never overwrites a recorded check; when the recorded
+  `check.command` is missing it re-inspects the repo and records a newly added `scripts/prove.sh`
+  (or a `package.json` test script), wiring the range check exactly as a fresh setup does.
 - `recordApproval` waits up to 2 s for the terminal receipt it just signalled. On timeout the
   approval is still recorded and `canMerge` refuses until the session is terminal (fail-closed).
 - The locked-worktree refusal hint depends on git's English wording; older git gets the truthful

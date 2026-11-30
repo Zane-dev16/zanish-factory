@@ -2524,9 +2524,25 @@ async function updateFactory(ctx: any): Promise<void> {
 
   const command = typeof config?.check?.command === "string" ? config.check.command.trim() : "";
   if (!command) {
-    unchanged.push("check command");
-    emit(ctx, `Range check: no check configured, so nothing is wired. One line covers it once a check exists: ${rangeWiringLine()}`);
-    human.push(`no check is configured; add one and re-run /setup-factory to wire the range check (${rangeWiringLine()}).`);
+    // A check added after the first setup is detected here, on the same rule fresh create uses.
+    // Only a missing command is looked up: a recorded check is never overwritten.
+    const detected = inspectRepo(scopeDir).check;
+    if (!detected) {
+      unchanged.push("check command");
+      emit(ctx, `Range check: no check configured, so nothing is wired. One line covers it once a check exists: ${rangeWiringLine()}`);
+      human.push(`no check is configured; add one and re-run /setup-factory to wire the range check (${rangeWiringLine()}).`);
+    } else {
+      const wiring = wireRangeCheck(scopeDir, detected);
+      config.check = { ...(config.check ?? {}), command: wiring.command };
+      changed.push("check command");
+      if (wiring.action === "appended" || wiring.action === "replaced")
+        emit(ctx, `Range check: detected ${detected}, ${wiring.action} ${wiring.note}`);
+      else if (wiring.action === "unchanged") emit(ctx, `Range check: detected ${detected}; already wired (unchanged)`);
+      else {
+        emit(ctx, `Range check: detected ${detected}, but this check is not an editable shell script owned by this repo, so it was left alone. Wire it by appending: ${wiring.note}`);
+        human.push(`the detected check "${detected}" is not an editable shell script owned by this repo; append the range line by hand: ${wiring.note}`);
+      }
+    }
   } else {
     const wiring = wireRangeCheck(scopeDir, command);
     if (wiring.action === "appended" || wiring.action === "replaced") {
