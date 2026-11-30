@@ -40,7 +40,7 @@ When `.pi/factory.json` configures a `check`, a verifier approval needs a passin
 
 ## Cleanup
 
-Run `cleanupTask(taskId)` with no path after merge or explicit abandonment; it removes the recorded lane (pass an explicit path only for a legacy task). Release task resources, preserve work still needed, and surface incomplete cleanup. Never report completion falsely.
+Run `cleanupTask(taskId)` with no path after merge or explicit abandonment; it removes the recorded lane and, for merged tasks, deletes any surviving local or `origin` remote lane branch (pass an explicit path only for a legacy task). Release task resources, preserve work still needed, and surface incomplete cleanup. Never report completion falsely.
 
 ## Small context
 
