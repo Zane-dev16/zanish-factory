@@ -1490,10 +1490,18 @@ export default function factory(pi: ExtensionAPI): void {
             // Only a live lane pins the task's base: a refused open must not make a later, valid
             // explicit base look like a change to an already-recorded fact.
             if (next.state === "live") t.baseBranch = recordedBase;
+            // The lane's base is the one the worktree was actually opened from. A refused attempt
+            // records a dead lane but must not freeze its base: the next successful open from a
+            // different base would otherwise keep the refused attempt's value here while the task
+            // base names the base the worktree really came from.
+            const laneBase =
+              next.state === "live"
+                ? next.baseBranch ?? t.lane?.baseBranch ?? recordedBase
+                : t.lane?.baseBranch ?? next.baseBranch ?? recordedBase;
             t.lane = {
               path: lane,
               branch,
-              baseBranch: t.lane?.baseBranch ?? recordedBase,
+              baseBranch: laneBase,
               baseCommit: t.lane?.baseCommit ?? next.baseCommit ?? null,
               tip: next.tip,
               state: next.state,

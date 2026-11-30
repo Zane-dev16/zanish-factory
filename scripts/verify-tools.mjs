@@ -3076,6 +3076,37 @@ test("a nested-spawn failure still records the role session", async () => {
   );
 });
 
+test("a refused lane opening does not freeze the base the lane records", async () => {
+  const dir = workspace();
+  const lanes = new Set();
+  fakeVerify(dir);
+  const stub = laneStub(lanes, { base: "main" });
+  let failed = false;
+  const { call } = harness(dir, {
+    bashResult: (command) => {
+      if (!failed && /worktree add /.test(String(command ?? ""))) {
+        failed = true;
+        return "WT:1:path exists";
+      }
+      return stub(command);
+    },
+  });
+  await call("planVerdict", { taskId: "base1", size: "small", why: "lane base" });
+  const refused = await call("ensureWorktree", { taskId: "base1", base: "alt" });
+  record(refused.includes("Lane not created"), "the first open is refused", refused);
+  const dead = await readTaskFile(dir, "base1");
+  record(dead.baseBranch === null, "a refused open pins no task base", String(dead.baseBranch));
+  const opened = await call("ensureWorktree", { taskId: "base1", base: "main" });
+  record(opened.includes("Lane created"), "the second open from another base succeeds", opened);
+  const live = await readTaskFile(dir, "base1");
+  record(live.baseBranch === "main", "the task base is the one the worktree was opened from", String(live.baseBranch));
+  record(
+    live.lane?.baseBranch === "main",
+    "the lane does not keep the refused attempt's base",
+    String(live.lane?.baseBranch),
+  );
+});
+
 test("cleanupTask is resource-only and keeps the status", async () => {
   const dir = workspace();
   const lanes = new Set();
