@@ -3195,6 +3195,115 @@ test("cleanup closes a live role session left on a terminal task", async () => {
   record(recorded.status === "merged", "cleanup keeps the terminal status it found", recorded.status);
 });
 
+test("short and full SHAs canonicalise to the same commit across setStatus, runCheck, recordApproval, and canMerge", async () => {
+  // Direction 1 (the observed live failure): setStatus with short SHA, runCheck in lane,
+  // recordApproval with short SHA (and reviewer with full SHA), canMerge accepts.
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+  await call("ensureWorktree", { taskId: "sha1" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "sha1");
+  fs.writeFileSync(path.join(lane, "work.txt"), "one\n");
+  runGit(lane, ["add", "-A"]);
+  runGit(lane, ["commit", "-q", "-m", "feat: lane commit one"]);
+  const fullSha = runGit(lane, ["rev-parse", "HEAD"]).trim();
+  const shortSha7 = fullSha.slice(0, 7);
+
+  await call("planVerdict", { taskId: "sha1", size: "small", why: "sha canonicalisation" });
+  for (const role of ["builder", "verifier", "reviewer"])
+    await call("launchAgent", { taskId: "sha1", role, task: "do" });
+
+  const statusOut = await call("setStatus", { taskId: "sha1", status: "verifying", commit: shortSha7 });
+  record(statusOut.includes('is now verifying'), "setStatus accepts short SHA in lane", statusOut);
+  const afterStatus = await readTaskFile(dir, "sha1");
+  record(afterStatus.commit === fullSha, "setStatus stores canonical full SHA for short input", afterStatus.commit);
+
+  const checkOut = await call("runCheck", { taskId: "sha1" });
+  record(
+    checkOut.includes(`on ${fullSha}`) && !checkOut.includes(`on ${shortSha7},`),
+    "runCheck prints the canonical full SHA it stored and compares",
+    checkOut,
+  );
+  const afterCheck = await readTaskFile(dir, "sha1");
+  record(afterCheck.check?.commit === fullSha, "runCheck stores canonical full SHA", afterCheck.check?.commit);
+
+  const verOut = await call("recordApproval", { taskId: "sha1", role: "verifier", commit: shortSha7, ok: true });
+  record(
+    verOut === `Recorded verifier approval for "sha1" at ${fullSha}: ok=true.`,
+    "recordApproval accepts short SHA against runCheck's canonical SHA and prints canonical SHA",
+    verOut,
+  );
+  const revOut = await call("recordApproval", { taskId: "sha1", role: "reviewer", commit: fullSha, ok: true });
+  record(
+    revOut === `Recorded reviewer approval for "sha1" at ${fullSha}: ok=true.`,
+    "recordApproval accepts full SHA and prints canonical SHA",
+    revOut,
+  );
+
+  const gate1 = await call("canMerge", { taskId: "sha1" });
+  record(
+    gate1 === `Task "sha1" meets the merge gate at ${fullSha} on base main.`,
+    "canMerge accepts when setStatus used short SHA and approvals mixed short/full",
+    gate1,
+  );
+
+  // Direction 2 (reverse): setStatus with full SHA, recordApproval with short SHA for both roles.
+  await call("ensureWorktree", { taskId: "sha2" });
+  const lane2 = path.join(dir, ".pi", "factory", "worktrees", "sha2");
+  fs.writeFileSync(path.join(lane2, "work2.txt"), "two\n");
+  runGit(lane2, ["add", "-A"]);
+  runGit(lane2, ["commit", "-q", "-m", "feat: lane commit two"]);
+  const fullSha2 = runGit(lane2, ["rev-parse", "HEAD"]).trim();
+  const shortSha2 = fullSha2.slice(0, 7);
+
+  await call("planVerdict", { taskId: "sha2", size: "small", why: "sha reverse canonicalisation" });
+  for (const role of ["builder", "verifier", "reviewer"])
+    await call("launchAgent", { taskId: "sha2", role, task: "do" });
+
+  await call("setStatus", { taskId: "sha2", status: "verifying", commit: fullSha2 });
+  await call("runCheck", { taskId: "sha2" });
+  const rev2 = await call("recordApproval", { taskId: "sha2", role: "reviewer", commit: shortSha2, ok: true });
+  const ver2 = await call("recordApproval", { taskId: "sha2", role: "verifier", commit: shortSha2, ok: true });
+  record(
+    rev2 === `Recorded reviewer approval for "sha2" at ${fullSha2}: ok=true.` &&
+      ver2 === `Recorded verifier approval for "sha2" at ${fullSha2}: ok=true.`,
+    "reverse direction: approvals recorded with short SHA canonicalise to full SHA",
+    JSON.stringify({ rev2, ver2 }),
+  );
+  const gate2 = await call("canMerge", { taskId: "sha2" });
+  record(
+    gate2 === `Task "sha2" meets the merge gate at ${fullSha2} on base main.`,
+    "reverse direction: canMerge accepts full setStatus + short recordApproval",
+    gate2,
+  );
+
+  // Bogus / unknown SHA refusal cases: setStatus and recordApproval both refuse cleanly.
+  const bogus = "deadbeef";
+  const badStatus = await call("setStatus", { taskId: "sha2", status: "reviewing", commit: bogus });
+  record(
+    badStatus.startsWith("Refused:") && badStatus.includes(`commit "${bogus}"`),
+    "setStatus refuses an unknown SHA cleanly",
+    badStatus,
+  );
+  const afterBadStatus = await readTaskFile(dir, "sha2");
+  record(afterBadStatus.commit === fullSha2, "refused bogus setStatus leaves canonical commit intact", afterBadStatus.commit);
+
+  await call("launchAgent", { taskId: "sha2", role: "reviewer", task: "re-review" });
+  const badApproval = await call("recordApproval", { taskId: "sha2", role: "reviewer", commit: bogus, ok: true });
+  record(
+    badApproval.startsWith("Refused:") && badApproval.includes(`commit "${bogus}"`),
+    "recordApproval refuses an unknown SHA cleanly instead of storing a bogus string",
+    badApproval,
+  );
+  const nonHexApproval = await call("recordApproval", { taskId: "sha2", role: "reviewer", commit: "not-a-sha!", ok: true });
+  record(
+    nonHexApproval.startsWith("Refused:"),
+    "recordApproval refuses a malformed SHA cleanly",
+    nonHexApproval,
+  );
+});
+
 test("canMerge refusals name the repair call and dispatched roles", async () => {
   const dir = workspace();
   fakeVerify(dir);

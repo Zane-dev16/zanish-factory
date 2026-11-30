@@ -102,7 +102,7 @@ has "$ROOT/package.json" '"@earendil-works/pi-durable": "1.6.0"' && ok "pi-durab
 has "$EXT" 'task-zero.md' && ok "task zero travels through a file" || no "task zero travels through a file"
 has "$EXT" 'persistedMode' && ok "mode persists per directory, not per session" || no "mode persists per directory, not per session"
 has "$EXT" 'commitOnBase' && ok "mergeTask verifies the commit reached the base branch" || no "mergeTask verifies the commit reached the base branch"
-has "$EXT" 'async function commitExists' && ok "setStatus checks the commit exists in this repo" || no "setStatus checks the commit exists in this repo"
+has "$EXT" 'async function resolveCommit' && ok "setStatus and recordApproval resolve commits against this repo" || no "setStatus and recordApproval resolve commits against this repo"
 has "$EXT" 'planExists(scopeDir, taskId)' && ok "the plan gate is per task, not per repo" || no "the plan gate is per task, not per repo"
 has "$ROOT/agents/planner.md" '.pi/factory/plan/<taskId>.md' && ok "planner is told the exact plan path" || no "planner is told the exact plan path"
 
