@@ -2527,6 +2527,122 @@ test("the lane records its base and mergeTask verifies that base", async () => {
   );
 });
 
+test("cleanupTask deletes a surviving remote lane branch after merge and preserves it before merge", async () => {
+  // Set up a bare origin remote + working clone so we exercise the real PR/remote lifecycle:
+  // push factory/<taskId> to origin, merge externally without deleting the remote branch, then
+  // run mergeTask + cleanupTask. Neither local nor remote factory/<taskId> may survive.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "factory-remote-cleanup-"));
+  dirs.push(root);
+  const bare = path.join(root, "origin.git");
+  const dir = path.join(root, "repo");
+  const merger = path.join(root, "merger");
+  fs.mkdirSync(bare);
+  runGit(bare, ["init", "--bare", "-q", "-b", "main"]);
+  runGit(root, ["clone", "-q", bare, dir]);
+  runGit(dir, ["config", "user.name", "Test Dev"]);
+  runGit(dir, ["config", "user.email", "dev@example.com"]);
+  fs.writeFileSync(path.join(dir, "README.md"), "# repo\n");
+  runGit(dir, ["add", "-A"]);
+  runGit(dir, ["commit", "-q", "-m", "init"]);
+  runGit(dir, ["push", "-q", "-u", "origin", "main"]);
+  runGit(dir, ["remote", "set-head", "origin", "main"]);
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+
+  // 1. Merged task whose remote branch survived an external merge (no --delete-branch).
+  await call("ensureWorktree", { taskId: "remote-merged" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "remote-merged");
+  fs.writeFileSync(path.join(lane, "greet.txt"), "hello\n");
+  runGit(lane, ["add", "-A"]);
+  runGit(lane, ["commit", "-q", "-m", "feat: greet"]);
+  const tip = runGit(lane, ["rev-parse", "HEAD"]).trim();
+  runGit(lane, ["push", "-q", "-u", "origin", "factory/remote-merged"]);
+
+  await call("planVerdict", { taskId: "remote-merged", size: "small", why: "remote cleanup proof" });
+  for (const role of ["builder", "verifier", "reviewer"])
+    await call("launchAgent", { taskId: "remote-merged", role, task: "do" });
+  await call("setStatus", { taskId: "remote-merged", status: "reviewing", commit: tip });
+  await call("runCheck", { taskId: "remote-merged" });
+  await call("recordApproval", { taskId: "remote-merged", role: "reviewer", commit: tip, ok: true });
+  await call("recordApproval", { taskId: "remote-merged", role: "verifier", commit: tip, ok: true });
+
+  // Simulate an external merge (e.g. human merges PR on GitHub or `gh pr merge` without --delete-branch).
+  runGit(root, ["clone", "-q", bare, merger]);
+  runGit(merger, ["config", "user.name", "Human Reviewer"]);
+  runGit(merger, ["config", "user.email", "human@example.com"]);
+  runGit(merger, ["merge", "--no-ff", "-q", "origin/factory/remote-merged", "-m", "Merge PR #1"]);
+  runGit(merger, ["push", "-q", "origin", "main"]);
+  runGit(dir, ["fetch", "-q", "origin"]);
+
+  const merged = await call("mergeTask", { taskId: "remote-merged" });
+  record(merged.includes('Task "remote-merged" meets the merge gate'), "mergeTask confirms external merge on origin/main", merged);
+
+  const cleaned = await call("cleanupTask", { taskId: "remote-merged" });
+  record(
+    cleaned.includes("Deleted remote branch origin/factory/remote-merged.") &&
+      cleaned.includes('Task "remote-merged" merged. Resources released.'),
+    "cleanup reports deleting the surviving remote branch",
+    cleaned,
+  );
+  record(!fs.existsSync(lane), "cleanup removes the merged worktree directory", String(fs.existsSync(lane)));
+  const localRef = spawnSync("git", ["-C", dir, "show-ref", "--verify", "--quiet", "refs/heads/factory/remote-merged"]);
+  record(localRef.status !== 0, "no local factory/<taskId> branch remains after cleanup", `status=${localRef.status}`);
+  const remoteRef = runGit(bare, ["for-each-ref", "--format=%(refname)", "refs/heads/factory/remote-merged"]).trim();
+  record(remoteRef === "", "no remote factory/<taskId> branch remains on origin after cleanup", remoteRef || "(empty)");
+  const trackingRef = spawnSync("git", ["-C", dir, "show-ref", "--verify", "--quiet", "refs/remotes/origin/factory/remote-merged"]);
+  record(trackingRef.status !== 0, "no stale remotes/origin/factory/<taskId> tracking ref remains", `status=${trackingRef.status}`);
+
+  // 2. Merged task whose remote branch was ALREADY deleted externally (e.g. GitHub auto-delete):
+  // cleanup succeeds cleanly and prunes the stale local tracking ref.
+  await call("ensureWorktree", { taskId: "remote-gone" });
+  const lane2 = path.join(dir, ".pi", "factory", "worktrees", "remote-gone");
+  fs.writeFileSync(path.join(lane2, "two.txt"), "two\n");
+  runGit(lane2, ["add", "-A"]);
+  runGit(lane2, ["commit", "-q", "-m", "feat: two"]);
+  const tip2 = runGit(lane2, ["rev-parse", "HEAD"]).trim();
+  runGit(lane2, ["push", "-q", "-u", "origin", "factory/remote-gone"]);
+  await call("planVerdict", { taskId: "remote-gone", size: "small", why: "already deleted remote" });
+  for (const role of ["builder", "verifier", "reviewer"])
+    await call("launchAgent", { taskId: "remote-gone", role, task: "do" });
+  await call("setStatus", { taskId: "remote-gone", status: "reviewing", commit: tip2 });
+  await call("runCheck", { taskId: "remote-gone" });
+  await call("recordApproval", { taskId: "remote-gone", role: "reviewer", commit: tip2, ok: true });
+  await call("recordApproval", { taskId: "remote-gone", role: "verifier", commit: tip2, ok: true });
+  runGit(merger, ["fetch", "-q", "origin"]);
+  runGit(merger, ["merge", "--no-ff", "-q", "origin/factory/remote-gone", "-m", "Merge PR #2"]);
+  runGit(merger, ["push", "-q", "origin", "main"]);
+  runGit(bare, ["branch", "-D", "factory/remote-gone"]);
+  runGit(dir, ["fetch", "-q", "origin"]);
+  await call("mergeTask", { taskId: "remote-gone" });
+  const cleaned2 = await call("cleanupTask", { taskId: "remote-gone" });
+  record(
+    cleaned2.includes('Task "remote-gone" merged. Resources released.') &&
+      !cleaned2.includes("could not be deleted") &&
+      !cleaned2.includes("check failed"),
+    "cleanup is idempotent when the remote branch was already deleted",
+    cleaned2,
+  );
+  const trackingRef2 = spawnSync("git", ["-C", dir, "show-ref", "--verify", "--quiet", "refs/remotes/origin/factory/remote-gone"]);
+  record(trackingRef2.status !== 0, "cleanup prunes stale remote-tracking ref when remote branch was already gone", `status=${trackingRef2.status}`);
+
+  // 3. Non-merged (abandoned/running) task: remote branch is preserved so unmerged work is never lost.
+  await call("ensureWorktree", { taskId: "remote-unmerged" });
+  const lane3 = path.join(dir, ".pi", "factory", "worktrees", "remote-unmerged");
+  fs.writeFileSync(path.join(lane3, "wip.txt"), "wip\n");
+  runGit(lane3, ["add", "-A"]);
+  runGit(lane3, ["commit", "-q", "-m", "feat: wip"]);
+  runGit(lane3, ["push", "-q", "-u", "origin", "factory/remote-unmerged"]);
+  await call("cleanupTask", { taskId: "remote-unmerged" });
+  const keptLocal3 = spawnSync("git", ["-C", dir, "show-ref", "--verify", "--quiet", "refs/heads/factory/remote-unmerged"]);
+  const keptRemote3 = runGit(bare, ["for-each-ref", "--format=%(refname)", "refs/heads/factory/remote-unmerged"]).trim();
+  record(
+    keptLocal3.status === 0 && keptRemote3 === "refs/heads/factory/remote-unmerged",
+    "cleanup preserves both local and remote branches for a non-merged task",
+    JSON.stringify({ local: keptLocal3.status, remote: keptRemote3 }),
+  );
+});
+
 test("a dead lane resumes at its branch tip and keeps the commits", async () => {
   const dir = gitLaneRepo();
   fakeVerify(dir);

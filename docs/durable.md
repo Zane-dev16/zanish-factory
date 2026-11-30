@@ -72,8 +72,10 @@ The factory's `commit-msg` hook (`scripts/commit-guard.mjs`) enforces Convention
 - `runCheck` refuses a missing, dead, wrong-branch, or foreign lane instead of measuring the
   scope directory.
 - `cleanupTask` records the final tip, prunes, and records `removed` only when the path is
-  actually gone. A survivor is recorded `dead` and reported as incomplete. Status is preserved;
-  terminal tasks also close any stray live session.
+  actually gone. For a merged task, it also deletes any surviving local or `origin` remote lane
+  branch (and prunes any stale remote-tracking ref), while non-merged tasks keep their branches.
+  A survivor is recorded `dead` and reported as incomplete. Status is preserved; terminal tasks
+  also close any stray live session.
 - `mergeTask` uses the recorded base unless an explicit base is passed (a conflicting base is
   refused), verifies the commit is on it, records the merge event, and flips the status.
 

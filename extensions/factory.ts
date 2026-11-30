@@ -2272,7 +2272,7 @@ export default function factory(pi: ExtensionAPI): void {
     name: "cleanupTask",
     label: "Clean up task",
     description:
-      "Release task resources after merge or abandonment. Removes the git worktree, preserves needed work, surfaces incomplete cleanup.",
+      "Release task resources after merge or abandonment. Removes the git worktree, deletes surviving local and remote lane branches for merged tasks, preserves needed work, and surfaces incomplete cleanup.",
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       worktree: Type.Optional(Type.String({ minLength: 1, description: "Worktree path to remove" })),
@@ -2304,9 +2304,10 @@ export default function factory(pi: ExtensionAPI): void {
           removal = toolText(outcome).trim();
           notes.push(removal || "worktree removal attempted");
           removed = !fs.existsSync(target);
-          // After a merged task's worktree is gone, delete its local lane branch if it survived
-          // (e.g. `gh pr merge --delete-branch` could not delete it while checked out in the lane).
-          // Non-merged tasks keep their branch so unmerged work is preserved.
+          // After a merged task's worktree is gone, delete its local lane branch and any surviving
+          // remote lane branch on `origin` (whether the PR was merged by the head without
+          // `--delete-branch` or merged externally by a human). Non-merged tasks keep both branches
+          // so unmerged work is preserved.
           if (removed && task?.status === "merged" && lane && lane.path === target && lane.branch) {
             const br = safeQuote(lane.branch);
             const branchOut = await ctx.executeTool("bash", {
@@ -2314,6 +2315,28 @@ export default function factory(pi: ExtensionAPI): void {
             });
             const brNote = toolText(branchOut).trim();
             if (brNote) notes.push(brNote);
+            const remoteOut = await ctx.executeTool("bash", {
+              command: [
+                `if git -C '${dir}' remote get-url origin >/dev/null 2>&1; then`,
+                `  LS_OUT=$(git -C '${dir}' ls-remote --exit-code --heads origin 'refs/heads/${br}' 2>&1); LS_CODE=$?`,
+                `  if [ "$LS_CODE" = "0" ]; then`,
+                `    DEL_OUT=$(git -C '${dir}' push origin --delete 'refs/heads/${br}' 2>&1); DEL_CODE=$?`,
+                `    if [ "$DEL_CODE" = "0" ]; then`,
+                `      printf 'Deleted remote branch origin/${br}.\\n'`,
+                `      git -C '${dir}' update-ref -d 'refs/remotes/origin/${br}' 2>/dev/null || true`,
+                `    else`,
+                `      printf 'Remote branch origin/${br} could not be deleted: %s\\n' "$(printf '%s' "$DEL_OUT" | tr '\\n' ' ' | sed 's/  */ /g')"`,
+                `    fi`,
+                `  elif [ "$LS_CODE" != "2" ]; then`,
+                `    printf 'Remote branch origin/${br} check failed: %s\\n' "$(printf '%s' "$LS_OUT" | tr '\\n' ' ' | sed 's/  */ /g')"`,
+                `  elif git -C '${dir}' show-ref --verify --quiet 'refs/remotes/origin/${br}'; then`,
+                `    git -C '${dir}' update-ref -d 'refs/remotes/origin/${br}' 2>/dev/null || true`,
+                `  fi`,
+                `fi`,
+              ].join("\n"),
+            });
+            const remoteNote = toolText(remoteOut).trim();
+            if (remoteNote) notes.push(remoteNote);
           }
         } else {
           notes.push(`Remove worktree manually: git worktree remove --force '${safeQuote(target)}'`);
