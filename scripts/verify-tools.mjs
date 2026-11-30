@@ -2510,6 +2510,21 @@ test("the lane records its base and mergeTask verifies that base", async () => {
     "the base and the status survive a fresh module load",
     JSON.stringify({ base: reopened?.baseBranch, status: reopened?.status }),
   );
+
+  // After mergeTask, cleanupTask removes both the worktree and the stale local lane branch.
+  const cleaned = await call("cleanupTask", { taskId: "basegit" });
+  record(
+    cleaned.includes('Task "basegit" merged. Resources released.'),
+    "cleanup after merge reports released resources",
+    cleaned,
+  );
+  record(!fs.existsSync(lane), "cleanup removes the merged worktree directory", String(fs.existsSync(lane)));
+  const branchCheck = spawnSync("git", ["-C", dir, "show-ref", "--verify", "--quiet", "refs/heads/factory/basegit"]);
+  record(
+    branchCheck.status !== 0,
+    "cleanup deletes the stale local lane branch after a merged task",
+    `show-ref exit=${branchCheck.status}`,
+  );
 });
 
 test("a dead lane resumes at its branch tip and keeps the commits", async () => {
@@ -2767,6 +2782,12 @@ test("cleanup records a removed lane and an incomplete removal truthfully", asyn
     deadCleanup?.note?.includes(deadTip) && deadCleanup?.note?.includes("already-gone"),
     "the cleanup event records the path, tip, and that it was already gone",
     JSON.stringify(deadCleanup),
+  );
+  const keptBranch = spawnSync("git", ["-C", dir, "show-ref", "--verify", "--quiet", "refs/heads/factory/clgit1"]);
+  record(
+    keptBranch.status === 0,
+    "cleanup preserves the local branch for a non-merged task",
+    `show-ref exit=${keptBranch.status}`,
   );
 
   // Incomplete: a locked worktree survives `worktree remove --force`, and cleanup says so.

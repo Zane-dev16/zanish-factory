@@ -2202,10 +2202,22 @@ export default function factory(pi: ExtensionAPI): void {
           });
           removal = toolText(outcome).trim();
           notes.push(removal || "worktree removal attempted");
+          removed = !fs.existsSync(target);
+          // After a merged task's worktree is gone, delete its local lane branch if it survived
+          // (e.g. `gh pr merge --delete-branch` could not delete it while checked out in the lane).
+          // Non-merged tasks keep their branch so unmerged work is preserved.
+          if (removed && task?.status === "merged" && lane && lane.path === target && lane.branch) {
+            const br = safeQuote(lane.branch);
+            const branchOut = await ctx.executeTool("bash", {
+              command: `if git -C '${dir}' show-ref --verify --quiet 'refs/heads/${br}'; then git -C '${dir}' branch -D '${br}' 2>&1; fi`,
+            });
+            const brNote = toolText(branchOut).trim();
+            if (brNote) notes.push(brNote);
+          }
         } else {
           notes.push(`Remove worktree manually: git worktree remove --force '${safeQuote(target)}'`);
+          removed = !fs.existsSync(target);
         }
-        removed = !fs.existsSync(target);
       } else if (task) {
         notes.push(`No lane recorded for "${params.taskId}"; nothing to remove.`);
       }
