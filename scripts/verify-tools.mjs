@@ -1325,6 +1325,54 @@ test("a crash after a commit reopens intact", async () => {
   record(typeof out.task?.anchorTaskId === "number", "the durable anchor task id survived the crash", JSON.stringify(out.task?.anchorTaskId));
 });
 
+test("the behavioural gate proves providerless planVerdict and canMerge on the real store", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const durable = durableOf(mod);
+  // Providerless is a property of the runtime the tools open, and the ambient environment must
+  // not be able to supply a provider either: strip every provider key and base URL around the
+  // open and the calls, then hand the environment back.
+  const providerKeys = Object.keys(process.env).filter(
+    (key) => /(^|_)(API_KEY|BASE_URL|BEDROCK|VERTEX)$/.test(key) || /^(AWS|AZURE_OPENAI|GEMINI)_/.test(key),
+  );
+  const saved = new Map(providerKeys.map((key) => [key, process.env[key]]));
+  for (const key of providerKeys) delete process.env[key];
+  try {
+    const store = await durable.storeFor(dir);
+    const models = store.runtime.models;
+    record(
+      models.getProviders().length === 0,
+      "the opened runtime's model catalog has zero providers",
+      models.getProviders().map((provider) => provider.id).join(",") || "(none)",
+    );
+    record(models.getModels().length === 0, "the opened runtime's model catalog has zero models", String(models.getModels().length));
+    record(!models.getProvider("anthropic"), "no provider resolves by id either", String(models.getProvider("anthropic")));
+
+    const { call } = harness(dir);
+    const verdict = await call("planVerdict", { taskId: "np1", size: "small", why: "providerless gate probe" });
+    record(
+      verdict === 'Recorded size verdict "small" for "np1" at event-1: providerless gate probe',
+      "planVerdict records the size through the providerless store",
+      verdict,
+    );
+    await call("launchAgent", { taskId: "np1", role: "builder", task: "build" });
+    await call("setStatus", { taskId: "np1", status: "reviewing", commit: "abcdef1" });
+    const gate = await call("canMerge", { taskId: "np1" });
+    record(
+      gate.includes('Task "np1" lacks reviewer approval (dispatched: builder)') && gate.includes('Next: launchAgent("np1","reviewer")'),
+      "canMerge refuses for the documented missing approval with zero providers",
+      gate,
+    );
+    record(
+      models.getProviders().length === 0 && models.getModels().length === 0,
+      "the store is still providerless after both calls",
+      `${models.getProviders().length}/${models.getModels().length}`,
+    );
+  } finally {
+    for (const [key, value] of saved) process.env[key] = value;
+  }
+});
+
 test("missing pi-durable fails closed with the install line", async () => {
   const dir = workspace();
   fakeVerify(dir);

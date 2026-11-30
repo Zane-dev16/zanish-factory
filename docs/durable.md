@@ -70,9 +70,12 @@ record (path, branch, base, tip, state); a **worker** is one `factory.role` sess
   tree because the registry was unreachable at build time; the registry was not verified, and
   there is no lockfile. 1.6.1 is published but unverified here. Bump the pin manually after
   reading pi-durable's CHANGELOG Breaking Changes and rerunning the gate; never auto-update.
-- The providerless harness is proven by `scripts/durable-probe.mjs` and the verifier probes
-  (`planVerdict` + `canMerge` with zero providers). The gate suite does not yet include that
-  providerless case.
+- The providerless harness is proven in three places: `scripts/durable-probe.mjs`, the verifier
+  probes, and the gate's own behavioural suite. `scripts/verify-factory.sh` only greps files and
+  invokes `scripts/verify-tools.mjs`; that suite opens the real store for a temp scope, asserts
+  the opened runtime's model catalog has zero providers and zero models, then drives
+  `planVerdict` and `canMerge` with provider env stripped: the verdict records the size and the
+  gate refuses for the documented missing approval.
 
 ## Acceptance (2026-11-28)
 
