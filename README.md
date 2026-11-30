@@ -40,12 +40,6 @@ pi -p --no-session "/factory status"
 # Expected: Factory mode off for <cwd>. Durable store: <cwd>/.pi/factory/durable/factory.sqlite.
 ```
 
-Optional: run the package self-check inside the `zanish-factory` clone:
-
-```bash
-bash scripts/verify-factory.sh
-```
-
 ## 3. Setup a project
 
 Inside your project's git repository, run:
@@ -64,9 +58,32 @@ What setup writes and wires:
 - `.pi/factory/task-zero.md` — starts task zero, which generates `.pi/skills/verify-<app>/SKILL.md`
   (in headless/print mode, send one follow-up prompt such as `Continue with task zero.`)
 
-Edit `commitScopes` in `.pi/factory.json` at any time to change allowed commit scopes.
+Re-running `/setup-factory` later updates the existing configuration in place (repairing hooks,
+`.gitignore`, identity, `commitScopes`, and check). Edit `commitScopes` in `.pi/factory.json` at
+any time to change allowed commit scopes.
 
-## 4. Run your first task
+## 4. Verify factory works
+
+Prove the installed factory engine works from inside your `zanish-factory` clone:
+
+```bash
+bash scripts/verify-factory.sh
+```
+
+This runs the static contract checks, commit-guard checks (skipping workspace-only hook/range
+checks on an unconfigured clone), the model-only subagent handoff regression check
+(`skills/verify-factory/scripts/check-model-only-handoff.mjs`), and the full deterministic
+behavioral tool suite (`node scripts/verify-tools.mjs`, 578+ assertions against temp repos).
+
+For a full preflight (runtime, hooks, gate, worktrees, and optional live fixture check) or
+per-feature verification recipes, use the verification skill shipped in this repo at
+[`skills/verify-factory/SKILL.md`](skills/verify-factory/SKILL.md):
+
+```bash
+bash skills/verify-factory/scripts/doctor.sh
+```
+
+## 5. Run your first task
 
 Once task zero has generated `.pi/skills/verify-<app>/SKILL.md`, factory mode is active (toggle
 anytime with `/factory` or `/factory off`). Send a normal message describing the change you want.
@@ -80,7 +97,7 @@ Inspect task state and lanes anytime with:
 /factory status
 ```
 
-## 5. When something fails
+## 6. When something fails
 
 | Symptom | Cause & fix |
 | --- | --- |
