@@ -182,6 +182,7 @@ function harness(cwd, options = {}, m = mod) {
         return { toolCall: { name, arguments: args }, result: { content: [{ type: "text", text: "nested spawn unavailable" }] }, isError: true };
       }
       if (name === "subagent" && typeof ui.subagentError === "string") {
+        if (ui.subagentThrows === true) throw new Error(ui.subagentError);
         return { toolCall: { name, arguments: args }, result: { content: [{ type: "text", text: ui.subagentError }] }, isError: true };
       }
       if (name === "subagent" && args?.task?.includes("MAKE-IT-FAIL")) {
@@ -4387,6 +4388,83 @@ test("missing pi-subagents prerequisite is caught at setup and launchAgent", asy
   const rawOut = await callRaw("launchAgent", { taskId: "sub2", role: "builder", task: "build" });
   record(rawOut.includes("pi install npm:pi-subagents"), "raw Tool subagent not found turns into install guidance", rawOut);
   record(!rawOut.includes("directly with the subagent tool"), "raw Tool subagent not found never tells the head to call the missing tool", rawOut);
+});
+
+test("model-only subagent tool falls through to direct-launch handoff and latches", async () => {
+  // Real Pi with pi-subagents installed: `subagent` is present in pi.getAllTools() with
+  // exposure "model-only", so ctx.executeTool("subagent", ...) fails with "Tool subagent not found".
+  // launchAgent must NOT misreport pi-subagents as missing: it must latch childLaunchFails and
+  // return the direct-launch handoff with role brief, lane path, commit protocol, verifier skill, and skill scoping.
+  const dir = workspace();
+  fakeVerify(dir);
+  const lanes = new Set();
+  const { call, subagentCalls } = harness(dir, {
+    hostTools: ["read", "bash", "subagent"],
+    subagentError: "Tool subagent not found",
+    bashResult: laneStub(lanes),
+  });
+  await call("planVerdict", { taskId: "mo1", size: "small", why: "model-only handoff probe" });
+  await call("ensureWorktree", { taskId: "mo1" });
+  const lanePath = path.join(dir, ".pi", "factory", "worktrees", "mo1");
+
+  const first = await call("launchAgent", { taskId: "mo1", role: "builder", task: "implement feature" });
+  record(
+    !/Missing prerequisite: the "subagent" tool is not installed/i.test(first),
+    "model-only Tool subagent not found does not falsely claim pi-subagents is missing",
+    first.slice(0, 240),
+  );
+  record(
+    first.includes("Nested launch unavailable") && first.includes("directly with the subagent tool"),
+    "model-only error falls through to nested-unavailable direct-launch handoff",
+    first.slice(0, 240),
+  );
+  record(first.includes("# Builder") && first.includes("Assignment: implement feature"), "handoff carries the composed builder role brief", first.slice(-200));
+  record(first.includes(lanePath), "handoff carries the recorded lane path", first.slice(0, 400));
+  record(first.includes("skills/commit-protocol/SKILL.md"), "handoff carries the commit protocol path", first.slice(0, 500));
+
+  // Second launch in the same scope must latch (no second nested executeTool("subagent") attempt)
+  // and deliver the verifier skill path in its handoff.
+  const attemptsAfterFirst = subagentCalls.filter((c) => c.name === "subagent").length;
+  const second = await call("launchAgent", { taskId: "mo1", role: "verifier", task: "verify feature" });
+  record(
+    subagentCalls.filter((c) => c.name === "subagent").length === attemptsAfterFirst,
+    "model-only failure latches childLaunchFails so subsequent launches skip nested executeTool",
+    `before=${attemptsAfterFirst} after=${subagentCalls.filter((c) => c.name === "subagent").length}`,
+  );
+  record(
+    !/Missing prerequisite/i.test(second) && second.includes("directly with the subagent tool"),
+    "second launch after latch returns direct-launch handoff without false missing error",
+    second.slice(0, 240),
+  );
+  const verifySkillPath = path.join(dir, ".pi", "skills", "verify-app", "SKILL.md");
+  record(
+    second.includes(`Verification skill: ${verifySkillPath}.`),
+    "latched verifier handoff carries the verification skill path",
+    second.slice(0, 500),
+  );
+
+  // Same guarantee when executeTool throws instead of returning isError.
+  const dirThrow = workspace();
+  fakeVerify(dirThrow);
+  const { call: callThrow, subagentCalls: throwCalls } = harness(dirThrow, {
+    hostTools: ["read", "bash", "subagent"],
+    subagentError: "Tool subagent not found",
+    subagentThrows: true,
+  });
+  await callThrow("planVerdict", { taskId: "mo2", size: "small", why: "model-only throw probe" });
+  const thrown = await callThrow("launchAgent", { taskId: "mo2", role: "reviewer", task: "review feature" });
+  record(
+    !/Missing prerequisite/i.test(thrown) && thrown.includes("directly with the subagent tool") && thrown.includes("# Reviewer"),
+    "thrown model-only Tool subagent not found also hands off with role brief",
+    thrown.slice(0, 240),
+  );
+  const throwAttempts = throwCalls.filter((c) => c.name === "subagent").length;
+  await callThrow("launchAgent", { taskId: "mo2", role: "builder", task: "build after throw" });
+  record(
+    throwCalls.filter((c) => c.name === "subagent").length === throwAttempts,
+    "thrown model-only failure also latches childLaunchFails",
+    `before=${throwAttempts} after=${throwCalls.filter((c) => c.name === "subagent").length}`,
+  );
 });
 
 test("setup-factory ensures .pi/ is gitignored so factory state and evidence cannot be committed", async () => {

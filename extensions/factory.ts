@@ -1433,7 +1433,8 @@ export default function factory(pi: ExtensionAPI): void {
           `Refused: this request is architecture-sized and has no plan for "${params.taskId}". Launch the planner first. Expected ${planPath(ctx.cwd, params.taskId)}.`,
           { taskId: params.taskId, role: params.role },
         );
-      if (detectSubagentTool(pi) === false)
+      const subagentDetected = detectSubagentTool(pi);
+      if (subagentDetected === false)
         return textResult(
           `Refused: ${subagentMissingMessage()} No role session was opened for ${params.role} on "${params.taskId}".`,
           { taskId: params.taskId, role: params.role, missingPrerequisite: "pi-subagents" },
@@ -1522,7 +1523,11 @@ export default function factory(pi: ExtensionAPI): void {
         const outcome = await ctx.executeTool("subagent", { agent: agentName, task: composed, async: false, skill: skillValue });
         if (outcome?.isError) {
           const reason = toolText(outcome) || "no message";
-          if (/Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
+          // Only treat "Tool subagent not found" as a missing prerequisite when the tool was NOT
+          // detected in the host session. When detectSubagentTool(pi) returned true, pi-subagents
+          // is installed with exposure "model-only", so Pi hides `subagent` from nested executeTool
+          // calls with that exact error — fall through to the direct-launch handoff instead.
+          if (subagentDetected !== true && /Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
             await markLaunch("handoff");
             return textResult(
               `${subagentMissingMessage()} (Raw error: ${reason}). Dispatch RECORDED for ${params.role}, but do not try to call the missing subagent tool until pi-subagents is installed.`,
@@ -1548,7 +1553,7 @@ export default function factory(pi: ExtensionAPI): void {
         });
       } catch (e: any) {
         const reason = e?.message ?? "no message";
-        if (/Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
+        if (subagentDetected !== true && /Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
           await markLaunch("handoff");
           return textResult(
             `${subagentMissingMessage()} (Raw error: ${reason}). Dispatch RECORDED for ${params.role}, but do not try to call the missing subagent tool until pi-subagents is installed.`,
