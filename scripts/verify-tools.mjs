@@ -854,6 +854,67 @@ test("a role-session receipt cannot be borrowed across tasks", async () => {
   );
 });
 
+test("the unsettled receipt note names the timeout and stays fail-closed", () => {
+  const { unsettledReceiptNote } = durableOf(mod);
+  const live = { taskId: 4242, kind: "factory.role", status: "sleeping", abortRequested: false, owner: 1, input: null, outcome: null };
+  const terminal = { ...live, status: "terminal" };
+  const nullNote = unsettledReceiptNote(null, 2000);
+  record(
+    nullNote.includes("2000 ms") && nullNote.includes("fail-closed") && nullNote.includes("recorded"),
+    "the note for a null session names the timeout and the fail-closed gate",
+    nullNote,
+  );
+  const liveNote = unsettledReceiptNote(live, 2000);
+  record(
+    liveNote.includes("4242") && liveNote.includes("2000 ms") && liveNote.includes("fail-closed"),
+    "the note for a live session names its id, the timeout, and the fail-closed gate",
+    liveNote,
+  );
+  record(unsettledReceiptNote(terminal, 2000) === "", "a terminal session needs no note", unsettledReceiptNote(terminal, 2000));
+});
+
+test("the gate refuses a receipt whose session never settled", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  const durable = durableOf(mod);
+  await call("planVerdict", { taskId: "to1", size: "small", why: "timeout probe" });
+  await call("launchAgent", { taskId: "to1", role: "builder", task: "build" });
+  await call("setStatus", { taskId: "to1", status: "reviewing", commit: "abcdef1" });
+  await call("launchAgent", { taskId: "to1", role: "reviewer", task: "review" });
+  const live = (await readTaskFile(dir, "to1")).sessions.at(-1);
+  // The exact shape a timed-out wait leaves behind: the approval is committed and its role
+  // session has not reached terminal, so the receipt the gate wants does not exist yet.
+  await durable.updateTask(dir, "to1", (t) => {
+    t.approvals = [{ role: "reviewer", commit: "abcdef1", ok: true, sessionTaskId: live.taskId }];
+  });
+  const refused = await call("canMerge", { taskId: "to1" });
+  record(
+    refused.includes(`whose role session ${live.taskId} is sleeping`) && refused.includes("Next:"),
+    "the gate refuses the unsettled receipt and names the live session",
+    refused,
+  );
+
+  // Once that session settles, the same approval is a receipt and the gate moves on.
+  await call("recordApproval", { taskId: "to1", role: "reviewer", commit: "abcdef1", ok: true });
+  const after = await call("canMerge", { taskId: "to1" });
+  record(after.includes("lacks verifier approval"), "a terminal session turns the same approval into a receipt", after);
+});
+
+test("a settled approval carries no timeout note", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const { call } = harness(dir);
+  await call("launchAgent", { taskId: "st1", role: "reviewer", task: "review" });
+  const text = await call("recordApproval", { taskId: "st1", role: "reviewer", commit: "abcdef1", ok: true });
+  record(
+    text === 'Recorded reviewer approval for "st1" at abcdef1: ok=true.',
+    "a settled approval's text carries no timeout note",
+    text,
+  );
+  record(!text.includes("fail-closed") && !text.includes(" ms"), "no timeout wording leaks into a settled approval", text);
+});
+
 test("an approval receipt must be a role session, not just any task record", async () => {
   const dir = workspace();
   fakeVerify(dir);
@@ -1323,6 +1384,56 @@ test("a crash after a commit reopens intact", async () => {
     JSON.stringify(out.events),
   );
   record(typeof out.task?.anchorTaskId === "number", "the durable anchor task id survived the crash", JSON.stringify(out.task?.anchorTaskId));
+});
+
+test("the behavioural gate proves providerless planVerdict and canMerge on the real store", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  const durable = durableOf(mod);
+  // Providerless is a property of the runtime the tools open, and the ambient environment must
+  // not be able to supply a provider either. The catalog is already empty by construction
+  // (createModels() registers nothing), so this strip only covers the keys a resolver could still
+  // read: variables ending in API_KEY, BASE_URL, BEDROCK, or VERTEX, and anything carrying an
+  // AWS_, AZURE_OPENAI_, or GEMINI_ prefix. The environment comes back after the open and calls.
+  const providerKeys = Object.keys(process.env).filter(
+    (key) => /(^|_)(API_KEY|BASE_URL|BEDROCK|VERTEX)$/.test(key) || /^(AWS|AZURE_OPENAI|GEMINI)_/.test(key),
+  );
+  const saved = new Map(providerKeys.map((key) => [key, process.env[key]]));
+  for (const key of providerKeys) delete process.env[key];
+  try {
+    const store = await durable.storeFor(dir);
+    const models = store.runtime.models;
+    record(
+      models.getProviders().length === 0,
+      "the opened runtime's model catalog has zero providers",
+      models.getProviders().map((provider) => provider.id).join(",") || "(none)",
+    );
+    record(models.getModels().length === 0, "the opened runtime's model catalog has zero models", String(models.getModels().length));
+    record(!models.getProvider("anthropic"), "no provider resolves by id either", String(models.getProvider("anthropic")));
+
+    const { call } = harness(dir);
+    const verdict = await call("planVerdict", { taskId: "np1", size: "small", why: "providerless gate probe" });
+    record(
+      verdict === 'Recorded size verdict "small" for "np1" at event-1: providerless gate probe',
+      "planVerdict records the size through the providerless store",
+      verdict,
+    );
+    await call("launchAgent", { taskId: "np1", role: "builder", task: "build" });
+    await call("setStatus", { taskId: "np1", status: "reviewing", commit: "abcdef1" });
+    const gate = await call("canMerge", { taskId: "np1" });
+    record(
+      gate.includes('Task "np1" lacks reviewer approval (dispatched: builder)') && gate.includes('Next: launchAgent("np1","reviewer")'),
+      "canMerge refuses for the documented missing approval with zero providers",
+      gate,
+    );
+    record(
+      models.getProviders().length === 0 && models.getModels().length === 0,
+      "the store is still providerless after both calls",
+      `${models.getProviders().length}/${models.getModels().length}`,
+    );
+  } finally {
+    for (const [key, value] of saved) process.env[key] = value;
+  }
 });
 
 test("missing pi-durable fails closed with the install line", async () => {
@@ -2453,6 +2564,80 @@ test("a worktree of another repository is diagnosed dead", async () => {
   record(fs.existsSync(path.join(lane, "README.md")), "the other repository's worktree is untouched", "foreign worktree missing");
 });
 
+test("two task ids that sanitize alike get distinct lanes and branches", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call } = harness(dir, { bashResult: realBash(dir) });
+  // Both pairs collide under the old sanitizer: a/b and a?b both become a_b, p/1 becomes p_1,
+  // and p_1 is already clean. Distinct ids must still own distinct trees and branches.
+  const ids = ["a/b", "a?b", "p/1", "p_1"];
+  const opened = [];
+  for (const taskId of ids) opened.push(await call("ensureWorktree", { taskId }));
+  record(
+    opened.every((out) => out.startsWith("Lane created")),
+    "each colliding task id opens its own lane",
+    opened.join(" | "),
+  );
+  const laneRoot = path.join(dir, ".pi", "factory", "worktrees");
+  const laneNames = fs.readdirSync(laneRoot).sort();
+  record(
+    laneNames.length === ids.length && new Set(laneNames).size === ids.length,
+    "every colliding id has its own lane directory",
+    laneNames.join(","),
+  );
+  const branches = runGit(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads/factory"])
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  record(
+    branches.length === ids.length && new Set(branches).size === ids.length,
+    "every colliding id has its own factory branch",
+    branches.join(","),
+  );
+  const lanes = new Map();
+  for (const taskId of ids) lanes.set(taskId, (await readTaskFile(dir, taskId)).lane);
+  record(
+    ids.every((id) => lanes.get(id)?.state === "live"),
+    "each colliding id is recorded live",
+    ids.map((id) => `${id}:${lanes.get(id)?.state}`).join(" "),
+  );
+  const paths = ids.map((id) => lanes.get(id)?.path);
+  record(new Set(paths).size === ids.length, "the recorded lane paths are all distinct", paths.join(","));
+  record(
+    ids.every((id) => {
+      const lane = lanes.get(id);
+      return (
+        typeof lane?.branch === "string" &&
+        lane.branch.startsWith("factory/") &&
+        path.basename(lane.path) === lane.branch.slice("factory/".length)
+      );
+    }),
+    "each recorded branch names its own lane directory",
+    ids.map((id) => `${lanes.get(id)?.branch} @ ${lanes.get(id)?.path}`).join(" | "),
+  );
+  record(
+    ids.every((id) => {
+      const lane = lanes.get(id);
+      return typeof lane?.path === "string" && runGit(lane.path, ["rev-parse", "--abbrev-ref", "HEAD"]).trim() === lane.branch;
+    }),
+    "each lane is checked out on its own branch",
+    ids.map((id) => `${id}:${lanes.get(id)?.path}`).join(" | "),
+  );
+  const first = lanes.get("a/b");
+  const repeat = await call("ensureWorktree", { taskId: "a/b" });
+  record(
+    repeat.startsWith(`Task "a/b" already has a live lane at ${first?.path} on branch ${first?.branch} `),
+    "the same id resolves to the same lane and branch on a repeat call",
+    repeat,
+  );
+  record(
+    fs.readdirSync(laneRoot).length === ids.length,
+    "the repeat call opens nothing new",
+    fs.readdirSync(laneRoot).join(","),
+  );
+});
+
 test("a refused lane does not pin the base", async () => {
   const dir = gitLaneRepo();
   fakeVerify(dir);
@@ -3505,6 +3690,75 @@ test("update with neither recorded nor git identity writes nothing and prints th
     logs.join("\n"),
   );
   record(fs.readFileSync(cfg, "utf8") === bytes, "no identity write means no config write", "config changed");
+});
+
+test("update mode re-detects a check that appears after the first setup", async () => {
+  const repo = existingFactoryRepo();
+  await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const cfg = path.join(repo, ".pi", "factory.json");
+  // No check recorded and nothing to detect: drop the command and the fixture's prove.sh.
+  const stripped = readConfig(repo);
+  delete stripped.check;
+  fs.writeFileSync(cfg, `${JSON.stringify(stripped, null, 2)}\n`);
+  fs.rmSync(path.join(repo, "scripts", "prove.sh"), { force: true });
+  const bytes = fs.readFileSync(cfg, "utf8");
+  const none = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  record(
+    !("check" in readConfig(repo)),
+    "a missing check with nothing to detect records no check",
+    JSON.stringify(readConfig(repo).check ?? null),
+  );
+  record(
+    fs.readFileSync(cfg, "utf8") === bytes,
+    "a missing check with nothing to detect leaves the config byte-identical",
+    "config changed",
+  );
+  const noneText = none.join("\n");
+  record(
+    noneText.includes("Range check: no check configured, so nothing is wired."),
+    "the unchanged no-check line is printed",
+    noneText,
+  );
+  record(
+    noneText.includes("Still needs a human:") && noneText.includes("no check is configured"),
+    "the no-check human line is kept",
+    noneText,
+  );
+
+  // scripts/prove.sh appears: the next update detects it and wires the range check.
+  fs.writeFileSync(path.join(repo, "scripts", "prove.sh"), "#!/bin/sh\nexit 0\n");
+  const detected = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  const wired = readConfig(repo).check?.command ?? "";
+  record(wired.startsWith("bash scripts/prove.sh"), "the newly added prove.sh is detected and recorded", wired);
+  record(countOccurrences(wired, "check-commits.sh") === 1, "the range line is appended exactly once", wired);
+  const detectedText = detected.join("\n");
+  record(detectedText.includes("Range check: detected bash scripts/prove.sh"), "the run reports the detected check", detectedText);
+  record(detectedText.includes("Changed: check command."), "the detection is reported as a change", detectedText);
+
+  // A recorded check is present now: the third run changes nothing and says so.
+  const recorded = fs.readFileSync(cfg, "utf8");
+  const third = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  record(fs.readFileSync(cfg, "utf8") === recorded, "the third run leaves the config byte-identical", "config changed");
+  record(
+    countOccurrences(readConfig(repo).check?.command ?? "", "check-commits.sh") === 1,
+    "the range line is still exactly once",
+    readConfig(repo).check?.command,
+  );
+  const thirdText = third.join("\n");
+  record(thirdText.includes("Changed: nothing."), "the third run reports Changed: nothing.", thirdText);
+  record(thirdText.includes("Range check: already wired (unchanged)"), "the third run reports the unchanged wiring", thirdText);
 });
 
 test("a non-editable check command is left alone and the range line is printed", async () => {

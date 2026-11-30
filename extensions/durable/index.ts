@@ -311,6 +311,17 @@ export async function waitForSessionTerminal(
 }
 
 /**
+ * The note a timed-out approval carries. The settle signal is committed with the approval, so the
+ * session is about to reach terminal; until it does, the approval stands and the merge gate still
+ * refuses it. Empty for a terminal session (the normal case).
+ */
+export function unsettledReceiptNote(session: SessionSnapshot | null, timeoutMs: number): string {
+  if (session && session.status === "terminal") return "";
+  const id = session ? String(session.taskId) : "unknown";
+  return `Role session ${id} was still unsettled after ${timeoutMs} ms, so the approval is recorded while the merge gate refuses it until that session is terminal (fail-closed).`;
+}
+
+/**
  * Open one role session for a `launchAgent` call: a `factory.role` task owned by the factory
  * task's live anchor, recorded on the ledger task in the same commit. The session exists before
  * the spawn attempt, so a failed spawn still leaves the role legally dispatched.

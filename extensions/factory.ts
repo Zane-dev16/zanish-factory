@@ -17,6 +17,7 @@ import {
   resolveScopeDir,
   storePath,
   taskRoles,
+  unsettledReceiptNote,
   updateTask,
   waitForSessionTerminal,
   type LedgerApproval as Approval,
@@ -80,6 +81,10 @@ function commitProtocolPath(): string {
 }
 const DEACTIVATING = [/^stop factory$/i, /^factory off$/i, /^exit factory$/i, /^factory stop$/i];
 const CORE_ROLES = ["builder", "verifier", "reviewer"];
+// The approval's settle signal lands in the same commit, so the scheduler usually transitions the
+// session before the next line; the timeout branch is therefore not reachable deterministically
+// through the tool, which is why the note it writes is a tested pure function instead.
+const APPROVAL_WAIT_MS = 2000;
 const CODE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".py", ".swift", ".go", ".rs", ".rb", ".java", ".kt", ".c", ".cpp", ".cs", ".vue", ".svelte"]);
 const SCAN_SKIP = new Set([".git", ".pi", "node_modules", "dist", "build", "vendor", "Pods"]);
 
@@ -522,8 +527,20 @@ function durableTool<T extends { execute: (...args: any[]) => Promise<any> }>(de
 
 // Pause/resume log lines live in the ledger now. LogLine: "- <time> | <event> | <commit>".
 // Git branch and worktree stay the source of truth; the event list is only a bookmark.
+// A lane path and branch come from the task id alone. A sanitized id that lost or truncated
+// characters would let two different tasks share one tree, so it carries an FNV-1a digest of the
+// ORIGINAL id: the same id yields the same suffix in every process, and a clean id never moves.
+function taskIdDigest(taskId: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < taskId.length; i += 1) {
+    hash = Math.imul(hash ^ taskId.charCodeAt(i), 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
 function safeTaskId(taskId: string): string {
-  return taskId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80) || "task";
+  const safe = taskId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80) || "task";
+  return safe === taskId ? safe : `${safe}-${taskIdDigest(taskId)}`;
 }
 
 // One lane per task, owned by the factory: the path and branch derive from the task id alone,
@@ -1903,14 +1920,19 @@ export default function factory(pi: ExtensionAPI): void {
           : {},
       );
       // The next call in a real flow is usually the gate, so wait for the receipt this commit
-      // just produced instead of leaving the caller to race the scheduler.
-      if (verdict.state === "live") await waitForSessionTerminal(ctx.cwd, newest.taskId);
+      // just produced instead of leaving the caller to race the scheduler. A wait that times out
+      // still leaves the approval recorded and the gate fail-closed, and says so in the result.
+      let receiptNote = "";
+      if (verdict.state === "live") {
+        const settled = await waitForSessionTerminal(ctx.cwd, newest.taskId, APPROVAL_WAIT_MS);
+        receiptNote = unsettledReceiptNote(settled, APPROVAL_WAIT_MS);
+      }
       const sessionNote =
         params.role === "verifier" && params.ok === true && !configuredCheck
           ? ` This approval rests on the recorded role session because no check is configured for this scope.`
           : "";
       return textResult(
-        `Recorded ${params.role} approval for "${params.taskId}" at ${params.commit}: ok=${params.ok}.${sessionNote}`,
+        `Recorded ${params.role} approval for "${params.taskId}" at ${params.commit}: ok=${params.ok}.${sessionNote}${receiptNote ? ` ${receiptNote}` : ""}`,
         { taskId: params.taskId, role: params.role, commit: params.commit, ok: params.ok },
       );
     },
@@ -2511,9 +2533,25 @@ async function updateFactory(ctx: any): Promise<void> {
 
   const command = typeof config?.check?.command === "string" ? config.check.command.trim() : "";
   if (!command) {
-    unchanged.push("check command");
-    emit(ctx, `Range check: no check configured, so nothing is wired. One line covers it once a check exists: ${rangeWiringLine()}`);
-    human.push(`no check is configured; add one and re-run /setup-factory to wire the range check (${rangeWiringLine()}).`);
+    // A check added after the first setup is detected here, on the same rule fresh create uses.
+    // Only a missing command is looked up: a recorded check is never overwritten.
+    const detected = inspectRepo(scopeDir).check;
+    if (!detected) {
+      unchanged.push("check command");
+      emit(ctx, `Range check: no check configured, so nothing is wired. One line covers it once a check exists: ${rangeWiringLine()}`);
+      human.push(`no check is configured; add one and re-run /setup-factory to wire the range check (${rangeWiringLine()}).`);
+    } else {
+      const wiring = wireRangeCheck(scopeDir, detected);
+      config.check = { ...(config.check ?? {}), command: wiring.command };
+      changed.push("check command");
+      if (wiring.action === "appended" || wiring.action === "replaced")
+        emit(ctx, `Range check: detected ${detected}, ${wiring.action} ${wiring.note}`);
+      else if (wiring.action === "unchanged") emit(ctx, `Range check: detected ${detected}; already wired (unchanged)`);
+      else {
+        emit(ctx, `Range check: detected ${detected}, but this check is not an editable shell script owned by this repo, so it was left alone. Wire it by appending: ${wiring.note}`);
+        human.push(`the detected check "${detected}" is not an editable shell script owned by this repo; append the range line by hand: ${wiring.note}`);
+      }
+    }
   } else {
     const wiring = wireRangeCheck(scopeDir, command);
     if (wiring.action === "appended" || wiring.action === "replaced") {

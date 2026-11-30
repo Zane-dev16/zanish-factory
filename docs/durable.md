@@ -70,9 +70,15 @@ record (path, branch, base, tip, state); a **worker** is one `factory.role` sess
   tree because the registry was unreachable at build time; the registry was not verified, and
   there is no lockfile. 1.6.1 is published but unverified here. Bump the pin manually after
   reading pi-durable's CHANGELOG Breaking Changes and rerunning the gate; never auto-update.
-- The providerless harness is proven by `scripts/durable-probe.mjs` and the verifier probes
-  (`planVerdict` + `canMerge` with zero providers). The gate suite does not yet include that
-  providerless case.
+- The providerless harness is proven in three places: `scripts/durable-probe.mjs`, the verifier
+  probes, and the gate's own behavioural suite. `scripts/verify-factory.sh` runs the static
+  greps, the commit-guard hook, range, and example checks for the package and the enclosing
+  repo, and the behavioural suite `scripts/verify-tools.mjs`. The providerless proof lives in
+  that suite, not the greps, because it must open the real store and drive the tools, which a
+  grep cannot do: the suite opens the store for a temp scope, asserts the opened runtime's model
+  catalog has zero providers and zero models, then drives `planVerdict` and `canMerge` with
+  provider env stripped: the verdict records the size and the gate refuses for the documented
+  missing approval.
 
 ## Acceptance (2026-11-28)
 
@@ -111,11 +117,16 @@ The old JSON/latch engine was deleted only after both dummy runs and the real ta
 
 ## Known limits
 
-- `/setup-factory` update mode keeps the recorded check and does not re-inspect a newly added
-  `scripts/prove.sh`; a fresh setup with the script present does record it.
-- `recordApproval` waits up to 2 s for the terminal receipt it just signalled. On timeout the
-  approval is still recorded and `canMerge` refuses until the session is terminal (fail-closed).
+- `/setup-factory` update mode never overwrites a recorded check; when the recorded
+  `check.command` is missing it re-inspects the repo and records a newly added `scripts/prove.sh`
+  (or a `package.json` test script), wiring the range check exactly as a fresh setup does.
+- `recordApproval` waits up to 2 s for the terminal receipt it just signalled and names the
+  timeout in its result: the approval is still recorded, and `canMerge` keeps refusing it until
+  that session is terminal (fail-closed).
 - The locked-worktree refusal hint depends on git's English wording; older git gets the truthful
   generic fallback.
-- Two task ids that sanitize to the same `safeTaskId` share a lane path and branch; the lane
-  record is keyed by the task, so colliding ids must be avoided.
+- Lane paths and branches derive from the task id, sanitized to `[A-Za-z0-9_-]`. An id that
+  sanitization changed or truncated carries a stable 8-hex FNV-1a suffix of the original id, so
+  `a/b` and `a?b` still get distinct lanes. The residual: a clean id keeps its unsuffixed lane
+  and branch, so a clean id byte-equal to another id's derived name (e.g. `a_b-1ab552d1`) still
+  shares that lane, and the digest is only 32-bit.
