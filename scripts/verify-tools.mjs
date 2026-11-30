@@ -3949,6 +3949,19 @@ test("the hook wiring check fails when the hook is missing or not executable", a
   runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
   const wired = runGuard(["--hooks", repo], repo);
   record(wired.status === 0, "the hook check passes when wired to the tracked hooks dir", wired.stdout);
+  // core.hooksPath is repo-global, so a lane's gate sees the hooks wired from the repo's main
+  // checkout. The check must accept that identical hook and reject a drifted copy of it.
+  const copy = path.join(repo, "copied-hooks");
+  fs.mkdirSync(copy);
+  fs.copyFileSync(path.join(TRACKED_HOOKS, "commit-msg"), path.join(copy, "commit-msg"));
+  fs.chmodSync(path.join(copy, "commit-msg"), 0o755);
+  runGit(repo, ["config", "core.hooksPath", copy]);
+  const sameHook = runGuard(["--hooks", repo], repo);
+  record(sameHook.status === 0, "the hook check accepts an identical tracked hook from another worktree", sameHook.stdout);
+  fs.appendFileSync(path.join(copy, "commit-msg"), "\n# local drift\n");
+  const drifted = runGuard(["--hooks", repo], repo);
+  record(drifted.status !== 0, "the hook check fails when the installed hook has drifted", drifted.stdout);
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
 });
 
 // A complete package copy inside a temp enclosing repo. The copied gate resolves the

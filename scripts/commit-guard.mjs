@@ -264,8 +264,11 @@ function checkRange(range, repo) {
 }
 
 /**
- * Wiring mode: fail unless core.hooksPath is the tracked hooks dir with an executable
- * commit-msg that runs this guard.
+ * Wiring mode: fail unless core.hooksPath carries this checkout's tracked commit-msg hook, the
+ * hook is executable, and it runs this guard. The directory need not be this checkout's own
+ * copy: core.hooksPath is one repo-global value shared by every worktree, so a lane's gate has
+ * to accept the hooks wired from the repo's other checkout. Content equality is what proves the
+ * installed hook is the tracked one; a path string only proves which directory it came from.
  * @param {string} repo
  * @returns {void} exits
  */
@@ -273,17 +276,21 @@ function checkHooks(repo) {
   const hooksPath = configValue(repo, "core.hooksPath");
   if (!hooksPath) reject(`core.hooksPath is not set in ${repo}; run scripts/install-hooks.sh`);
   const resolved = path.isAbsolute(hooksPath) ? path.resolve(hooksPath) : path.resolve(repo, hooksPath);
-  if (resolved !== TRACKED_HOOKS)
-    reject(`core.hooksPath ${hooksPath} is not the tracked hooks dir ${TRACKED_HOOKS}`);
-  const hook = path.join(TRACKED_HOOKS, "commit-msg");
-  if (!fs.existsSync(hook)) reject(`tracked hook missing: ${hook}`);
+  const trackedHook = path.join(TRACKED_HOOKS, "commit-msg");
+  if (!fs.existsSync(trackedHook)) reject(`tracked hook missing: ${trackedHook}`);
+  const tracked = fs.readFileSync(trackedHook, "utf8");
+  const hook = path.join(resolved, "commit-msg");
+  if (!fs.existsSync(hook))
+    reject(`core.hooksPath ${hooksPath} has no commit-msg hook (expected this package's tracked hook ${trackedHook}); run scripts/install-hooks.sh`);
   try {
     fs.accessSync(hook, fs.constants.X_OK);
   } catch {
-    reject(`tracked hook is not executable: ${hook}`);
+    reject(`the installed commit-msg hook is not executable: ${hook}`);
   }
-  if (!fs.readFileSync(hook, "utf8").includes("commit-guard.mjs")) reject(`tracked hook does not run the guard: ${hook}`);
-  console.log(`hooks wired: ${repo} -> ${TRACKED_HOOKS}`);
+  if (fs.readFileSync(hook, "utf8") !== tracked)
+    reject(`core.hooksPath ${hooksPath} does not carry this checkout's tracked commit-msg hook (${trackedHook}); run scripts/install-hooks.sh from this checkout`);
+  if (!tracked.includes("commit-guard.mjs")) reject(`tracked hook does not run the guard: ${trackedHook}`);
+  console.log(`hooks wired: ${repo} -> ${resolved}`);
   process.exit(0);
 }
 
