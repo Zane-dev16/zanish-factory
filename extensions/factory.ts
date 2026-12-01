@@ -1828,15 +1828,50 @@ export default function factory(pi: ExtensionAPI): void {
           );
       }
       // One bash call, so the recorded commit cannot drift from the work the check measured.
+      // Portable timeout: prefer GNU `timeout`, then Homebrew coreutils `gtimeout`, else a pure
+      // bash background+watchdog fallback enforcing the same 900s bound without extra binaries.
       const script = [
-        `cd '${safeQuote(cwd)}' || { echo 'CHECK:no-cwd:-1:dirty'; exit 0; }`,
+        `cd '${safeQuote(cwd)}' || { echo 'CHECK:no-cwd:-1:dirty:none'; exit 0; }`,
         `SHA=$(git rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null) || SHA=no-commit`,
         // Untracked files are not in the commit under test, so an unrelated scratch file must not
         // make every commit unprovable. Tracked edits are what would falsify the result.
         `DIRTY=$(git status --porcelain --untracked-files=no -- . ':(exclude).pi' 2>/dev/null | head -1)`,
+        `run_with_timeout() {`,
+        `  local bound="$1"; shift`,
+        `  if command -v timeout >/dev/null 2>&1; then timeout "$bound" "$@"; return $?; fi`,
+        `  if command -v gtimeout >/dev/null 2>&1; then gtimeout "$bound" "$@"; return $?; fi`,
+        `  local flag cpid wpid ec`,
+        `  flag=$(mktemp "\${TMPDIR:-/tmp}/factory-timeout.XXXXXX" 2>/dev/null) || flag=""`,
+        `  [ -n "$flag" ] && rm -f "$flag"`,
+        `  "$@" &`,
+        `  cpid=$!`,
+        `  (`,
+        `    sleep "$bound" &`,
+        `    spid=$!`,
+        `    trap 'kill "$spid" 2>/dev/null; exit 0' TERM INT`,
+        `    wait "$spid" 2>/dev/null`,
+        `    if kill -0 "$cpid" 2>/dev/null; then`,
+        `      [ -n "$flag" ] && : > "$flag"`,
+        `      kill -TERM "$cpid" 2>/dev/null`,
+        `      sleep 1 &`,
+        `      kpid=$!`,
+        `      trap 'kill "$kpid" 2>/dev/null; exit 0' TERM INT`,
+        `      wait "$kpid" 2>/dev/null`,
+        `      kill -KILL "$cpid" 2>/dev/null`,
+        `    fi`,
+        `  ) >/dev/null 2>&1 &`,
+        `  wpid=$!`,
+        `  wait "$cpid"`,
+        `  ec=$?`,
+        `  kill -TERM "$wpid" 2>/dev/null`,
+        `  wait "$wpid" 2>/dev/null`,
+        `  if [ -n "$flag" ] && [ -e "$flag" ]; then rm -f "$flag"; return 124; fi`,
+        `  return "$ec"`,
+        `}`,
+        `if command -v timeout >/dev/null 2>&1; then TIMEOUT_RUNNER=timeout; elif command -v gtimeout >/dev/null 2>&1; then TIMEOUT_RUNNER=gtimeout; else TIMEOUT_RUNNER=bash-fallback; fi`,
         // Not a login shell: a profile that writes to stdout would land in the summary as noise.
-        `OUT=$(timeout 900 bash -c '${safeQuote(command)}' 2>&1); CODE=$?`,
-        `printf 'CHECK:%s:%s:%s\\n' "$SHA" "$CODE" "\${DIRTY:+dirty}"`,
+        `OUT=$(run_with_timeout 900 bash -c '${safeQuote(command)}' 2>&1); CODE=$?`,
+        `printf 'CHECK:%s:%s:%s:%s\\n' "$SHA" "$CODE" "\${DIRTY:+dirty}" "$TIMEOUT_RUNNER"`,
         `printf '%s\\n' "$OUT" | tail -6`,
       ].join("\n");
       let text: string;
@@ -1859,7 +1894,7 @@ export default function factory(pi: ExtensionAPI): void {
       let marker = -1;
       let parsed: RegExpExecArray | null = null;
       for (let i = 0; i < lines.length; i += 1) {
-        const m = /^CHECK:([^:]*):(-?\d*):(dirty)?$/.exec(lines[i]);
+        const m = /^CHECK:([^:]*):(-?\d*):(dirty)?(?::([A-Za-z0-9_-]*))?$/.exec(lines[i]);
         if (m) {
           marker = i;
           parsed = m;
@@ -1879,6 +1914,7 @@ export default function factory(pi: ExtensionAPI): void {
       const parsedCode = Number(parsed[2]);
       const exitCode = Number.isFinite(parsedCode) ? parsedCode : -1;
       const dirty = parsed[3] === "dirty";
+      const timeoutRunner = parsed[4] || "";
       const run: CheckRun = {
         command,
         cwd,
@@ -1889,9 +1925,10 @@ export default function factory(pi: ExtensionAPI): void {
         summary: lines.slice(marker + 1).join("\n").trim().slice(0, 300),
       };
       await updateTask(ctx.cwd, params.taskId, (t) => { t.check = run; });
+      const runnerNote = timeoutRunner ? `, timeout via ${timeoutRunner} (900s)` : "";
       return textResult(
-        `Check ${run.ok ? "passed" : "failed"} for "${params.taskId}": "${command}" in ${cwd} on ${canonicalCommit}, exit ${exitCode}, tree ${dirty ? "dirty" : "clean"}.${run.summary ? `\n${run.summary}` : ""}`,
-        { taskId: params.taskId, check: run },
+        `Check ${run.ok ? "passed" : "failed"} for "${params.taskId}": "${command}" in ${cwd} on ${canonicalCommit}, exit ${exitCode}, tree ${dirty ? "dirty" : "clean"}${runnerNote}.${run.summary ? `\n${run.summary}` : ""}`,
+        { taskId: params.taskId, check: run, ...(timeoutRunner ? { timeoutRunner } : {}) },
       );
     },
   }));

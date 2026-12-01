@@ -4882,6 +4882,84 @@ test("direct durable updateTask and readTask on the same scope serialise without
   );
 });
 
+test("runCheck is portable when timeout/gtimeout are absent on PATH and names the timeout runner", async () => {
+  const dir = gitLaneRepo();
+  withCheck(dir, "echo portable-pass");
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-no-timeout-"));
+  dirs.push(binDir);
+  for (const bin of ["bash", "git", "head", "tail", "sleep", "kill", "rm", "mktemp", "echo", "printf", "test"]) {
+    const found = spawnSync("which", [bin], { encoding: "utf8" }).stdout.trim();
+    if (found) fs.symlinkSync(found, path.join(binDir, bin));
+  }
+  const pathlessBash = (command) => {
+    const res = spawnSync("bash", ["-c", command], {
+      encoding: "utf8",
+      cwd: dir,
+      env: { ...cleanEnv(), PATH: binDir },
+    });
+    return `${res.stdout ?? ""}${res.stderr ?? ""}`;
+  };
+  const { call } = harness(dir, { bashResult: pathlessBash });
+  await call("planVerdict", { taskId: "port-pass", size: "small", why: "portability probe" });
+  const passOut = await call("runCheck", { taskId: "port-pass" });
+  const passTask = await readTaskFile(dir, "port-pass");
+  record(
+    passTask.check?.ok === true && passTask.check?.exitCode === 0,
+    "runCheck succeeds via the fallback path when timeout and gtimeout are absent on PATH",
+    JSON.stringify({ passOut, check: passTask.check }),
+  );
+  record(
+    passOut.includes("passed") && passOut.includes("bash-fallback"),
+    "runCheck reports the fallback timeout runner when timeout/gtimeout are absent",
+    passOut,
+  );
+
+  // Failing check must also name the timeout runner used.
+  withCheck(dir, "echo portable-fail; exit 7");
+  await call("planVerdict", { taskId: "port-fail", size: "small", why: "portability failure probe" });
+  const failOut = await call("runCheck", { taskId: "port-fail" });
+  const failTask = await readTaskFile(dir, "port-fail");
+  record(
+    failTask.check?.ok === false && failTask.check?.exitCode === 7,
+    "runCheck records the command exit code through the fallback path",
+    JSON.stringify({ failOut, check: failTask.check }),
+  );
+  record(
+    failOut.includes("failed") && failOut.includes("exit 7") && failOut.includes("bash-fallback"),
+    "failing runCheck names the timeout runner used (bash-fallback)",
+    failOut,
+  );
+
+  // When gtimeout is present (and GNU timeout is absent), gtimeout is preferred over bash-fallback.
+  const gtimeoutDir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-gtimeout-"));
+  dirs.push(gtimeoutDir);
+  for (const entry of fs.readdirSync(binDir)) {
+    fs.symlinkSync(path.join(binDir, entry), path.join(gtimeoutDir, entry));
+  }
+  const realTimeout = spawnSync("which", ["timeout"], { encoding: "utf8" }).stdout.trim();
+  if (realTimeout) {
+    fs.symlinkSync(realTimeout, path.join(gtimeoutDir, "gtimeout"));
+    withCheck(dir, "echo gtimeout-pass");
+    const gtimeoutBash = (command) => {
+      const res = spawnSync("bash", ["-c", command], {
+        encoding: "utf8",
+        cwd: dir,
+        env: { ...cleanEnv(), PATH: gtimeoutDir },
+      });
+      return `${res.stdout ?? ""}${res.stderr ?? ""}`;
+    };
+    const gH = harness(dir, { bashResult: gtimeoutBash });
+    await gH.call("planVerdict", { taskId: "port-gtimeout", size: "small", why: "gtimeout probe" });
+    const gOut = await gH.call("runCheck", { taskId: "port-gtimeout" });
+    const gTask = await readTaskFile(dir, "port-gtimeout");
+    record(
+      gTask.check?.ok === true && gOut.includes("gtimeout"),
+      "runCheck selects gtimeout when timeout is absent and gtimeout is on PATH",
+      gOut,
+    );
+  }
+});
+
 // A fake git that owns a set of worktree lanes. Answers the LANE diagnosis the factory asks
 // for, answers the WT markers on add, registers lanes on add, and drops them on remove.
 // `branches` carries a branch with a tip but no lane, for the resume path; real worktree state
