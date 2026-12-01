@@ -239,13 +239,37 @@ function factoryExists(cwd: string): boolean {
   }
 }
 
-function checkCommand(scopeDir: string): string | null {
+type CheckCommandResult = { ok: true; command: string | null } | { ok: false; error: string };
+
+function readCheckCommand(scopeDir: string): CheckCommandResult {
+  const file = configPath(scopeDir);
+  let raw: string;
   try {
-    const command = JSON.parse(fs.readFileSync(configPath(scopeDir), "utf-8"))?.check?.command;
-    return typeof command === "string" && command.trim() ? command.trim() : null;
-  } catch {
-    return null;
+    raw = fs.readFileSync(file, "utf-8");
+  } catch (error: any) {
+    if (error?.code === "ENOENT") return { ok: true, command: null };
+    return {
+      ok: false,
+      error: `unreadable factory config at ${file}: ${error?.message ?? "read failed"}`,
+    };
   }
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error: any) {
+    return {
+      ok: false,
+      error: `unreadable factory config at ${file}: ${error?.message ?? "invalid JSON"}`,
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      error: `unreadable factory config at ${file}: expected a JSON object`,
+    };
+  }
+  const command = parsed?.check?.command;
+  return { ok: true, command: typeof command === "string" && command.trim() ? command.trim() : null };
 }
 
 // One rule, three readers: the gate, the approval and the task listing must agree about it.
@@ -256,7 +280,9 @@ function checkRequirement(
   commit: string | null,
   checkCommit: string | null = task.check?.commit ?? null,
 ): string | null {
-  if (!checkCommand(scopeDir)) return null;
+  const check = readCheckCommand(scopeDir);
+  if (!check.ok) return `${check.error}; fix or repair ${configPath(scopeDir)}`;
+  if (!check.command) return null;
   const run = task.check;
   if (run && run.ok === true && checkCommit === commit && commit) return null;
   return `no passing check at ${commit ?? "no commit"}`;
@@ -1796,7 +1822,13 @@ export default function factory(pi: ExtensionAPI): void {
       if (!task) return textResult(`Unknown task "${params.taskId}".`, { taskId: params.taskId });
       if (task.status === "paused" || task.status === "abandoned")
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
-      const command = checkCommand(ctx.cwd);
+      const check = readCheckCommand(ctx.cwd);
+      if (!check.ok)
+        return textResult(
+          `Refused: ${check.error}. Fix ${configPath(ctx.cwd)} and run runCheck("${params.taskId}") again.`,
+          { taskId: params.taskId, error: check.error },
+        );
+      const command = check.command;
       if (!command)
         return textResult(
           `No check configured for ${ctx.cwd}. The merge gate therefore rests on the cold review verdict alone. Add {"check": {"command": "npm test"}} to ${configPath(ctx.cwd)} to require a passing check at the reviewed commit.`,
@@ -1847,8 +1879,11 @@ export default function factory(pi: ExtensionAPI): void {
         `  if command -v timeout >/dev/null 2>&1; then timeout "$bound" "$@"; return $?; fi`,
         `  if command -v gtimeout >/dev/null 2>&1; then gtimeout "$bound" "$@"; return $?; fi`,
         `  local flag cpid wpid ec`,
-        `  flag=$(mktemp "\${TMPDIR:-/tmp}/factory-timeout.XXXXXX" 2>/dev/null) || flag=""`,
-        `  [ -n "$flag" ] && rm -f "$flag"`,
+        `  if ! flag=$(mktemp "\${TMPDIR:-/tmp}/factory-timeout.XXXXXX" 2>/dev/null) || [ -z "$flag" ]; then`,
+        `    printf 'run_with_timeout: cannot create timeout flag via mktemp in %s\\n' "\${TMPDIR:-/tmp}" >&2`,
+        `    return 125`,
+        `  fi`,
+        `  rm -f "$flag"`,
         `  "$@" &`,
         `  cpid=$!`,
         `  (`,
@@ -1857,7 +1892,7 @@ export default function factory(pi: ExtensionAPI): void {
         `    trap 'kill "$spid" 2>/dev/null; exit 0' TERM INT`,
         `    wait "$spid" 2>/dev/null`,
         `    if kill -0 "$cpid" 2>/dev/null; then`,
-        `      [ -n "$flag" ] && : > "$flag"`,
+        `      : > "$flag"`,
         `      kill -TERM "$cpid" 2>/dev/null`,
         `      sleep 1 &`,
         `      kpid=$!`,
@@ -1871,7 +1906,7 @@ export default function factory(pi: ExtensionAPI): void {
         `  ec=$?`,
         `  kill -TERM "$wpid" 2>/dev/null`,
         `  wait "$wpid" 2>/dev/null`,
-        `  if [ -n "$flag" ] && [ -e "$flag" ]; then rm -f "$flag"; return 124; fi`,
+        `  if [ -e "$flag" ]; then rm -f "$flag"; return 124; fi`,
         `  return "$ec"`,
         `}`,
         `if command -v timeout >/dev/null 2>&1; then TIMEOUT_RUNNER=timeout; elif command -v gtimeout >/dev/null 2>&1; then TIMEOUT_RUNNER=gtimeout; else TIMEOUT_RUNNER=bash-fallback; fi`,
@@ -1900,16 +1935,16 @@ export default function factory(pi: ExtensionAPI): void {
       let marker = -1;
       let parsed: RegExpExecArray | null = null;
       for (let i = 0; i < lines.length; i += 1) {
-        const m = /^CHECK:([^:]*):(-?\d*):(dirty)?(?::([A-Za-z0-9_-]*))?$/.exec(lines[i]);
+        const m = /^CHECK:([^:]*):(-?\d+):(dirty)?(?::([A-Za-z0-9_-]*))?$/.exec(lines[i]);
         if (m) {
           marker = i;
           parsed = m;
           break;
         }
       }
-      if (!parsed)
+      if (!parsed || !parsed[2])
         return textResult(
-          `Check ran but printed no CHECK line, so nothing was recorded. Last output:\n${text.slice(-300) || "(no output)"}`,
+          `Check ran but printed no valid CHECK line, so nothing was recorded. Last output:\n${text.slice(-300) || "(no output)"}`,
           { taskId: params.taskId },
         );
       const commit = parsed[1] || "no-commit";
@@ -1917,7 +1952,7 @@ export default function factory(pi: ExtensionAPI): void {
         commit !== "no-commit" && !/^[0-9a-f]{40}$/i.test(commit)
           ? (await resolveCommit(ctx, commit, task)) ?? commit
           : commit;
-      const parsedCode = Number(parsed[2]);
+      const parsedCode = /^-?\d+$/.test(parsed[2]) ? Number(parsed[2]) : NaN;
       const exitCode = Number.isFinite(parsedCode) ? parsedCode : -1;
       const dirty = parsed[3] === "dirty";
       const timeoutRunner = parsed[4] || "";
@@ -2029,15 +2064,22 @@ export default function factory(pi: ExtensionAPI): void {
       const spec: ReviewAxis | null = specParam ? { ok: specParam.ok === true, findings: specParam.findings.trim() } : null;
       // A pass on one axis never approves: both must pass, and an explicit ok:true must accompany them.
       const approved = params.ok === true && standards !== null && spec !== null && standards.ok && spec.ok;
-      const configuredCheck = checkCommand(ctx.cwd);
-      if (approved && configuredCheck) {
-        const checkCommit = task.check?.commit ? await canonicaliseStoredCommit(ctx, task.check.commit, task) : null;
-        const gap = checkRequirement(task, ctx.cwd, canonicalCommit, checkCommit);
-        if (gap)
+      const configuredCheck = readCheckCommand(ctx.cwd);
+      if (approved) {
+        if (!configuredCheck.ok)
           return textResult(
-            `Refused: ${ctx.cwd} configures check "${configuredCheck}" and task "${params.taskId}" has ${gap}. Run runCheck("${params.taskId}") in the tree where ${canonicalCommit} is checked out (runCheck defaults to the recorded lane), then record the review.`,
-            { taskId: params.taskId, commit: canonicalCommit },
+            `Refused: ${configuredCheck.error}. Fix ${configPath(ctx.cwd)} before recording an approving review for "${params.taskId}".`,
+            { taskId: params.taskId, commit: canonicalCommit, error: configuredCheck.error },
           );
+        if (configuredCheck.command) {
+          const checkCommit = task.check?.commit ? await canonicaliseStoredCommit(ctx, task.check.commit, task) : null;
+          const gap = checkRequirement(task, ctx.cwd, canonicalCommit, checkCommit);
+          if (gap)
+            return textResult(
+              `Refused: ${ctx.cwd} configures check "${configuredCheck.command}" and task "${params.taskId}" has ${gap}. Run runCheck("${params.taskId}") in the tree where ${canonicalCommit} is checked out (runCheck defaults to the recorded lane), then record the review.`,
+              { taskId: params.taskId, commit: canonicalCommit },
+            );
+        }
       }
       const summary =
         standards && spec

@@ -5074,6 +5074,48 @@ test("runCheck is portable when timeout/gtimeout are absent on PATH and names th
     failOut,
   );
 
+  // Actual timeout kill on bash-fallback returns 124 even when the child traps SIGTERM and exits 0.
+  withCheck(dir, 'trap "exit 0" TERM; sleep 5 & wait $!');
+  const fastTimeoutBash = (command) => {
+    const fast = command.replace("run_with_timeout 900", "run_with_timeout 1");
+    const res = spawnSync("bash", ["-c", fast], {
+      encoding: "utf8",
+      cwd: dir,
+      env: { ...cleanEnv(), PATH: binDir },
+    });
+    return `${res.stdout ?? ""}${res.stderr ?? ""}`;
+  };
+  const timeoutH = harness(dir, { bashResult: fastTimeoutBash });
+  await timeoutH.call("planVerdict", { taskId: "port-timeout", size: "small", why: "timeout kill probe" });
+  const timeoutOut = await timeoutH.call("runCheck", { taskId: "port-timeout" });
+  const timeoutTask = await readTaskFile(dir, "port-timeout");
+  record(
+    timeoutTask.check?.ok === false && timeoutTask.check?.exitCode === 124,
+    "bash-fallback timeout kill returns exit 124 even when child traps SIGTERM and exits 0",
+    JSON.stringify({ timeoutOut, check: timeoutTask.check }),
+  );
+
+  // When mktemp fails in bash-fallback (unwritable TMPDIR), run_with_timeout fails closed (exit 125)
+  // instead of proceeding with flag="" and coercing a SIGTERM-trapping child into exit 0.
+  const brokenTmpBash = (command) => {
+    const fast = command.replace("run_with_timeout 900", "run_with_timeout 1");
+    const res = spawnSync("bash", ["-c", fast], {
+      encoding: "utf8",
+      cwd: dir,
+      env: { ...cleanEnv(), PATH: binDir, TMPDIR: "/nonexistent-factory-tmpdir" },
+    });
+    return `${res.stdout ?? ""}${res.stderr ?? ""}`;
+  };
+  const mktempH = harness(dir, { bashResult: brokenTmpBash });
+  await mktempH.call("planVerdict", { taskId: "port-mktemp-fail", size: "small", why: "mktemp fail-closed probe" });
+  const mktempOut = await mktempH.call("runCheck", { taskId: "port-mktemp-fail" });
+  const mktempTask = await readTaskFile(dir, "port-mktemp-fail");
+  record(
+    mktempTask.check?.ok === false && mktempTask.check?.exitCode === 125 && mktempOut.includes("mktemp"),
+    "bash-fallback fails closed with exit 125 and clear message when mktemp fails",
+    JSON.stringify({ mktempOut, check: mktempTask.check }),
+  );
+
   // When gtimeout is present (and GNU timeout is absent), gtimeout is preferred over bash-fallback.
   const gtimeoutDir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-gtimeout-"));
   dirs.push(gtimeoutDir);
@@ -5102,6 +5144,64 @@ test("runCheck is portable when timeout/gtimeout are absent on PATH and names th
       gOut,
     );
   }
+});
+
+test("runCheck, recordReview, and canMerge fail closed on unreadable .pi/factory.json and reject empty CHECK exit codes", async () => {
+  // 1A: malformed .pi/factory.json must never be treated as "no check configured".
+  const dir = gitLaneRepo();
+  const sha = spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), "{broken json\n");
+  const realBash = (command) => {
+    const res = spawnSync("bash", ["-c", command], { encoding: "utf8", cwd: dir });
+    return `${res.stdout ?? ""}${res.stderr ?? ""}`;
+  };
+  const h = harness(dir, { bashResult: realBash, sessionId: "head-1" });
+  await h.call("planVerdict", { taskId: "bad-cfg", size: "small", why: "unreadable config check" });
+  await h.call("setStatus", { taskId: "bad-cfg", status: "reviewing", commit: sha, authorSessionId: "worker-1" });
+
+  const rcOut = await h.call("runCheck", { taskId: "bad-cfg" });
+  record(
+    rcOut.includes("Refused:") && rcOut.includes("unreadable factory config") && !rcOut.includes("No check configured"),
+    "runCheck refuses an unreadable .pi/factory.json instead of claiming no check is configured",
+    rcOut,
+  );
+
+  const revOut = await h.call("recordReview", {
+    taskId: "bad-cfg",
+    commit: sha,
+    ok: true,
+    reviewerSessionId: "reviewer-1",
+    standards: { ok: true, findings: "clean" },
+    spec: { ok: true, findings: "matches" },
+  });
+  record(
+    revOut.includes("Refused:") && revOut.includes("unreadable factory config"),
+    "recordReview refuses approving review when .pi/factory.json is unreadable",
+    revOut,
+  );
+
+  const cmOut = await h.call("canMerge", { taskId: "bad-cfg" });
+  record(
+    !cmOut.includes("meets the merge gate") && cmOut.includes("unreadable factory config"),
+    "canMerge fails closed when .pi/factory.json is unreadable",
+    cmOut,
+  );
+
+  // 1B: empty exit code in CHECK:<sha>:::bash-fallback must not parse as Number("") === 0 (PASS).
+  withCheck(dir, "false");
+  const emptyCodeH = harness(dir, {
+    bashResult: (command) =>
+      command.includes("run_with_timeout") ? `CHECK:${sha}:::bash-fallback\n` : realBash(command),
+  });
+  await emptyCodeH.call("planVerdict", { taskId: "empty-code", size: "small", why: "empty exit code check" });
+  const emptyOut = await emptyCodeH.call("runCheck", { taskId: "empty-code" });
+  const emptyTask = await readTaskFile(dir, "empty-code");
+  record(
+    emptyOut.includes("no valid CHECK line") && !emptyOut.includes("passed") && emptyTask.check == null,
+    "runCheck rejects an empty exit-code CHECK marker instead of coercing it to exit 0",
+    JSON.stringify({ emptyOut, check: emptyTask.check }),
+  );
 });
 
 test("/factory status opens the durable store and fails loudly when pi-durable is missing", async () => {
