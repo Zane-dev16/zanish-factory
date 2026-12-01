@@ -13,7 +13,7 @@ const TRACKED_HOOKS = fileURLToPath(new URL("../scripts/hooks", import.meta.url)
 const PROBE = fileURLToPath(new URL("../scripts/durable-probe.mjs", import.meta.url));
 // The durable store's own pinned 1.6.0 set. The sandbox links these by real path, so the
 // extension and pi-durable share one copy of each package (module identity matters to pi-ai).
-const DURABLE_PACKAGES = ["pi-durable", "pi-ai", "chord", "pi-schema", "pi-telemetry", "pi-codemode"];
+const DURABLE_PACKAGES = ["pi-durable", "pi-ai", "chord", "pi-schema", "pi-telemetry"];
 
 /**
  * A temp package copy carrying the real extension, agents, skills, and scripts, with a
@@ -3114,6 +3114,28 @@ test("peerDependencies name only the three host-provided packages", () => {
     pkg?.dependencies?.["@earendil-works/pi-durable"] === "1.6.0",
     "pi-durable stays the one declared runtime dependency",
     JSON.stringify(pkg?.dependencies),
+  );
+});
+
+test("the sandbox durable set drops the dead pi-codemode and keeps partial-json reachable", async () => {
+  record(DURABLE_PACKAGES.length === 5, "the sandbox links five durable packages", DURABLE_PACKAGES.join(","));
+  for (const name of ["pi-durable", "pi-ai", "chord", "pi-schema", "pi-telemetry"])
+    record(DURABLE_PACKAGES.includes(name), `the sandbox links ${name}`, DURABLE_PACKAGES.join(","));
+  record(!DURABLE_PACKAGES.includes("pi-codemode"), "pi-codemode is not a sandbox durable package", DURABLE_PACKAGES.join(","));
+  const { dir } = sandbox();
+  dirs.push(dir);
+  const codemode = path.join(dir, "node_modules", "@earendil-works", "pi-codemode");
+  record(!fs.existsSync(codemode), "the sandbox has no @earendil-works/pi-codemode", codemode);
+  // pi-ai's json-parse imports partial-json at module load; importing it through the sandbox
+  // proves that dependency still resolves without pi-codemode linked.
+  const probe = path.join(dir, "probe-json-parse.mjs");
+  fs.writeFileSync(probe, 'export { parseStreamingJson } from "@earendil-works/pi-ai/utils/json-parse";\n');
+  const { parseStreamingJson } = await import(pathToFileURL(probe).href);
+  const partial = parseStreamingJson('{"a": 1, "b": "hel');
+  record(
+    JSON.stringify(partial) === '{"a":1,"b":"hel"}',
+    "parseStreamingJson parses partial JSON through the sandbox pi-ai",
+    JSON.stringify(partial),
   );
 });
 
