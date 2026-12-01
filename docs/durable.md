@@ -17,7 +17,7 @@ One authority per fact:
 Mapping: the **head** is the scope ledger conversation; a **lane** is the task's one `lane`
 record (path, branch, base, tip, state); each task owns one `factory.task` anchor. Worker and
 cold-reviewer runs execute directly via native Pi `subagent` (`agent="delegate"`, `cwd=<lane>`,
-explicit `options.skill`) with no fake-nesting `factory.role` state machine.
+explicit `skill: false`) with no fake-nesting `factory.role` state machine.
 
 ## Task state
 
@@ -33,7 +33,7 @@ explicit `options.skill`) with no fake-nesting `factory.role` state machine.
 ## Cold review and the merge gate
 
 - The head dispatches workers and cold reviewers directly with Pi's native `subagent` tool
-  (`agent="delegate"`, `async=false`, `cwd=<lane>`, explicit `options.skill`). `launchAgent`,
+  (`agent="delegate"`, `async=false`, `cwd=<lane>`, explicit `skill: false`). `launchAgent`,
   `recordApproval`, `approvalReceipt`, and the sleeping `factory.role` session state machine were
   deleted because `pi-subagents` marks `subagent` model-only and head-issued receipts only proved
   tool-call order, not independent review.
