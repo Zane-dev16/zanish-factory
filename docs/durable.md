@@ -40,20 +40,29 @@ explicit `options.skill`) with no fake-nesting `factory.role` state machine.
   tool-call order, not independent review.
 - `setStatus` records the candidate commit and its `authorSessionId` (explicitly, from the
   commit's `Factory-Author-Session` trailer, or from the caller's session).
-- `recordReview(taskId, commit, ok, reviewerSessionId?, summary?)` is called by the head after the
-  cold gatekeeper returns its structured `VERDICT` (covering real-artifact verification via
-  `.pi/skills/verify-<app>/SKILL.md` plus unmerged Standards and Spec diff passes), because
-  `pi-subagents`'s `delegate` agent exposes built-in tools only and has no factory extension tools.
-  The head passes the child run/session id from the `subagent` dispatch result (`details.runId` /
-  `details.results[0].sessionFile`), not self-reported text from the child's reply. `recordReview`
-  refuses any verdict whose `reviewerSessionId` matches the author session or is missing. When the
-  scope configures a `check`, `ok: true` also requires a passing clean-tree `runCheck` at that
-  exact commit.
+- `recordReview(taskId, commit, ok, reviewerSessionId?, standards?, spec?, summary?)` is called by
+  the head after the cold gatekeeper returns its structured `VERDICT` (covering real-artifact
+  verification via `.pi/skills/verify-<app>/SKILL.md` plus unmerged Standards and Spec diff
+  passes), because `pi-subagents`'s `delegate` agent exposes built-in tools only and has no
+  factory extension tools. The head passes the child run/session id from the `subagent` dispatch
+  result (`details.runId` / `details.results[0].sessionFile`), not self-reported text from the
+  child's reply. `recordReview` refuses any verdict whose `reviewerSessionId` matches the author
+  session or is missing. Approval requires both axis verdicts: `standards` (repo conventions,
+  cited by `file:line`) and `spec` (the task as written, cited by requirement), each with
+  non-empty findings/evidence. `ok` is derived from `standards.ok && spec.ok` (an explicit
+  `ok: false` still rejects), so a pass on one axis never approves and a single combined "looks
+  fine" without axes is refused. A bare `ok: false` rejection without axes is still recorded.
+  When the scope configures a `check`, approval also requires a passing clean-tree `runCheck` at
+  that exact commit. The stored summary keeps `### STANDARDS (PASS|FAIL)` and `### SPEC
+  (PASS|FAIL)` as separate sections, with any extra summary under `### SUMMARY`.
 - `canMerge` enforces: size verdict (plus per-task plan for `architecture`), passing `runCheck`
-  at the exact commit when configured, and a passing cold review whose `reviewerSessionId` is
-  strictly distinct from both the task's `authorSessionId` and any `Factory-Author-Session`
-  trailer on the commit. If no separate author session is recorded, `canMerge` fails closed when
-  `reviewerSessionId` matches the calling session.
+  at the exact commit when configured, and a passing two-axis cold review whose
+  `reviewerSessionId` is strictly distinct from both the task's `authorSessionId` and any
+  `Factory-Author-Session` trailer on the commit. A verdict with missing axes never approves,
+  including reviews stored before the two-axis gate; a failing axis is named in the refusal
+  (`failed cold review on STANDARDS (STANDARDS: FAIL, SPEC: PASS)`). If no separate author
+  session is recorded, `canMerge` fails closed when `reviewerSessionId` matches the calling
+  session.
 - `merged` and `abandoned` settle the task's `factory.task` anchor; `paused` leaves it live.
 
 ## Commit scopes (`commitScopes`)

@@ -30,7 +30,7 @@ Preconditions:
   `skills/verify-factory/scripts/doctor.sh` prints
   `warn: fixture repo unreachable (offline or no auth); skipping live check` when unavailable,
   and the live part is then `verified-unreachable`, not failing.
-- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including 540+ behavioral
+- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including 568+ behavioral
   assertions; 3 clean-clone skips on an unconfigured clone).
 
 - **Clone.** Run `gh repo clone Zane-dev16/factory-verify-fixture` (SSH) into a temp dir, then

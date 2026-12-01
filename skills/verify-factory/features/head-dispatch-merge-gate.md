@@ -18,7 +18,10 @@ mechanics) and merges only through the `canMerge` gate into `mergeTask`.
 - `cold-review` requires a `recordReview` verdict on the exact candidate commit from a fresh
   reviewer session strictly distinct from the author session (`authorSessionId` or commit
   `Factory-Author-Session` trailer). The cold reviewer executes both the project's `verify-<app>`
-  skill and unmerged Standards/Spec review.
+  skill and unmerged Standards/Spec review, returning separate `### STANDARDS` (findings cite
+  `file:line`), `### SPEC` (findings cite the requirement), and `### VERIFY` sections plus a
+  per-axis `VERDICT`. The verdict must carry both axes with findings; a pass on one axis and a
+  fail on the other is stored as a rejection, and a combined approval without axes is refused.
 - `merge-pr` is head-owned git and gh. `gh pr create` opens the PR and the head performs the
   merge without `--delete-branch` (the lane worktree is still checked out, so `--delete-branch`
   makes git exit 1 and breaks chained `&& git pull`), updates the base branch, then calls
@@ -42,7 +45,7 @@ Preconditions:
 
 - Configured factory (`.pi/factory.json` present).
 - Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including the behavioral
-  tool gate of 540+ passing assertions; 3 clean-clone skips on an unconfigured clone).
+  tool gate of 568+ passing assertions; 3 clean-clone skips on an unconfigured clone).
 
 - **Dispatch.** Send the request as a normal message. The head prompt contains scope dir, config
   JSON, agreed roles, direct native `subagent` dispatch (`agent="delegate"`, `async=false`,
@@ -52,9 +55,12 @@ Preconditions:
   Then `git worktree list` shows the lane and `/factory tasks` shows `lane present at ...`.
 - **Gate.** Call `canMerge(taskId)`. Refusals carry a `Next: ...` repair call, e.g.
   `has no size verdict. Next: planVerdict(...)` on a fresh task,
-  `cold review verdict is stale at <old> vs <new>` after new commits, and
-  `came from the author session` if an author tries to self-approve. Confirm it also blocks
-  paused, abandoned, merged, and unresolved blockers.
+  `cold review verdict is stale at <old> vs <new>` after new commits,
+  `lacks separate Standards and Spec axis verdicts` for a legacy/combined-only review, and
+  `failed cold review on STANDARDS (STANDARDS: FAIL, SPEC: PASS)` / `... on SPEC
+  (STANDARDS: PASS, SPEC: FAIL)` for a one-axis failure. `recordReview` refuses a combined
+  `ok: true` without both axes, and records `ok: false` when the caller passes `ok: true` but an
+  axis failed. Confirm it also blocks paused, abandoned, merged, and unresolved blockers.
 - **Merge.** Perform the git/gh merge yourself, then call `mergeTask(taskId)`. Before the commit
   reaches the base branch it refuses with
   `Refused: <sha> is not on <base>. Merge it there first...`; after, it returns
@@ -79,13 +85,15 @@ Preconditions:
   worktree and branch intact until `cleanupTask` runs after `mergeTask`.
 - `delegate` tool allowlist: `pi-subagents`'s `delegate` agent only gets built-in tools
   (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `contact_supervisor`), not factory
-  extension tools (`recordReview`). The reviewer brief asks the child to return a structured
-  `VERDICT` (PASS/FAIL, exact commit SHA, and per-axis reasons) in its final message rather than
-  calling `recordReview`. After the child returns, the head calls
-  `recordReview(taskId, commit, ok, reviewerSessionId, summary)` using the child run/session id
-  from the `subagent` dispatch result (`details.runId` / `details.results[0].sessionFile`), not
-  self-reported text from the child's reply, avoiding a `contact_supervisor` round trip (0
-  supervisor calls expected). Note: `pi-subagents` returns `Mission: <missionId> (completed)` in
+  extension tools (`recordReview`). The reviewer brief asks the child to return, in one final
+  message, separate `### STANDARDS` (findings cite `file:line`), `### SPEC` (findings cite the
+  requirement), and `### VERIFY` sections plus a structured per-axis `VERDICT` (PASS/FAIL, exact
+  commit SHA) rather than calling `recordReview`. After the child returns, the head calls
+  `recordReview(taskId, commit, ok: standards.ok && spec.ok, reviewerSessionId, standards, spec,
+  summary)` using the child run/session id from the `subagent` dispatch result (`details.runId` /
+  `details.results[0].sessionFile`), not self-reported text from the child's reply, avoiding a
+  `contact_supervisor` round trip (0 supervisor calls expected). A single combined "looks fine"
+  verdict is refused; both axes must pass. Note: `pi-subagents` returns `Mission: <missionId> (completed)` in
   tool text while `details.runId` and `details.results[0].sessionFile` live in tool `details`;
   verify the recorded `reviewerSessionId` comes from dispatch metadata and never equals the
   builder's `authorSessionId`.
