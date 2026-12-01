@@ -129,6 +129,11 @@ has "$ROOT/agents/builder.md" 'prototype-variants' && ok "builder prototype-vari
 has "$ROOT/agents/reviewer.md" 'named shapes' && ok "reviewer shape check present" || no "reviewer shape check present"
 has "$ROOT/agents/reviewer.md" 'parent of `SKILL.md`' && ok "reviewer resolves verification skill-relative paths against the skill directory" || no "reviewer resolves verification skill-relative paths against the skill directory"
 has "$ROOT/agents/reviewer.md" 'Two-axis' && ok "reviewer two-axis present" || no "reviewer two-axis present"
+has "$ROOT/agents/reviewer.md" 'VERDICT:' && ok "reviewer brief asks for a structured VERDICT instead of calling recordReview" || no "reviewer brief asks for a structured VERDICT instead of calling recordReview"
+! grep -qE 'with `recordReview\(' "$ROOT/agents/reviewer.md" && ok "reviewer brief does not instruct delegate to call recordReview" || no "reviewer brief does not instruct delegate to call recordReview"
+has "$ROOT/agents/head.md" 'details.runId' && ok "head brief records reviewer verdict using child dispatch id" || no "head brief records reviewer verdict using child dispatch id"
+has "$ROOT/agents/head.md" 'never pass `--delete-branch`' && ok "head brief forbids --delete-branch before cleanupTask" || no "head brief forbids --delete-branch before cleanupTask"
+has "$ROOT/skills/verify-factory/SKILL.md" 'never pass `--delete-branch`' && ok "verify-factory cleanup section forbids --delete-branch before cleanupTask" || no "verify-factory cleanup section forbids --delete-branch before cleanupTask"
 has "$ROOT/agents/head.md" 'one short question' && ok "head clarify-if-unclear present" || no "head clarify-if-unclear present"
 
 [ -f "$ROOT/agents/planner.md" ] && ok "agents/planner.md exists" || no "agents/planner.md exists"

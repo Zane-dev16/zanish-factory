@@ -40,11 +40,15 @@ explicit `options.skill`) with no fake-nesting `factory.role` state machine.
   tool-call order, not independent review.
 - `setStatus` records the candidate commit and its `authorSessionId` (explicitly, from the
   commit's `Factory-Author-Session` trailer, or from the caller's session).
-- `recordReview(taskId, commit, ok, reviewerSessionId?, summary?)` records the cold gatekeeper's
-  verdict (covering real-artifact verification via `.pi/skills/verify-<app>/SKILL.md` plus
-  unmerged Standards and Spec diff passes). It refuses any verdict whose `reviewerSessionId`
-  matches the author session or is missing. When the scope configures a `check`, `ok: true` also
-  requires a passing clean-tree `runCheck` at that exact commit.
+- `recordReview(taskId, commit, ok, reviewerSessionId?, summary?)` is called by the head after the
+  cold gatekeeper returns its structured `VERDICT` (covering real-artifact verification via
+  `.pi/skills/verify-<app>/SKILL.md` plus unmerged Standards and Spec diff passes), because
+  `pi-subagents`'s `delegate` agent exposes built-in tools only and has no factory extension tools.
+  The head passes the child run/session id from the `subagent` dispatch result (`details.runId` /
+  `details.results[0].sessionFile`), not self-reported text from the child's reply. `recordReview`
+  refuses any verdict whose `reviewerSessionId` matches the author session or is missing. When the
+  scope configures a `check`, `ok: true` also requires a passing clean-tree `runCheck` at that
+  exact commit.
 - `canMerge` enforces: size verdict (plus per-task plan for `architecture`), passing `runCheck`
   at the exact commit when configured, and a passing cold review whose `reviewerSessionId` is
   strictly distinct from both the task's `authorSessionId` and any `Factory-Author-Session`
@@ -146,9 +150,10 @@ The old JSON/latch engine was deleted only after both dummy runs and the real ta
   `check.command` is missing it re-inspects the repo and records a newly added `scripts/prove.sh`
   (or a `package.json` test script), wiring the range check exactly as a fresh setup does.
 - Cold review separation relies on session identity (`ctx.sessionManager.getSessionId()`,
-  `Factory-Author-Session` commit trailers, and `authorSessionId`/`reviewerSessionId`). A host
-  context that does not expose a session id must pass an explicit `reviewerSessionId` distinct
-  from the author session; missing or matching session ids fail closed.
+  `Factory-Author-Session` commit trailers, and `authorSessionId`/`reviewerSessionId`). Because
+  `delegate` has no factory tools, the head calls `recordReview` using the child run/session id
+  from the `subagent` dispatch result (never self-reported text); missing or author-matching
+  session ids fail closed.
 - The locked-worktree refusal hint depends on git's English wording; older git gets the truthful
   generic fallback.
 - Lane paths and branches derive from the task id, sanitized to `[A-Za-z0-9_-]`. An id that

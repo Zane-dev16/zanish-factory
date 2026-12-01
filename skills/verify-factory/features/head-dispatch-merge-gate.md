@@ -20,9 +20,12 @@ mechanics) and merges only through the `canMerge` gate into `mergeTask`.
   `Factory-Author-Session` trailer). The cold reviewer executes both the project's `verify-<app>`
   skill and unmerged Standards/Spec review.
 - `merge-pr` is head-owned git and gh. `gh pr create` opens the PR and the head performs the
-  merge, then `mergeTask` confirms it. `mergeTask` refuses unless the approved commit is already
-  an ancestor of the base branch, and `setStatus` refuses to record merged, so a status flip
-  cannot stand in for a merge.
+  merge without `--delete-branch` (the lane worktree is still checked out, so `--delete-branch`
+  makes git exit 1 and breaks chained `&& git pull`), updates the base branch, then calls
+  `mergeTask` to confirm reachability. In a separate turn after `mergeTask`, `cleanupTask`
+  removes the worktree first and then deletes both the local and `origin` remote lane branches.
+  `mergeTask` refuses unless the approved commit is already an ancestor of the base branch, and
+  `setStatus` refuses to record merged, so a status flip cannot stand in for a merge.
 
 ## How to get to it (user POV)
 
@@ -71,7 +74,9 @@ Preconditions:
   `lacks a cold review verdict` or skipping merged-task branch deletion.
 - `delegate` tool allowlist: `pi-subagents`'s `delegate` agent only gets built-in tools
   (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `contact_supervisor`), not factory
-  extension tools (`recordReview`). When dispatching a cold reviewer with `agent="delegate"`,
-  instruct it to return its Standards/Spec/Verification verdict and exact `PI_SESSION_ID` so the
-  head can call `recordReview(taskId, commit, ok, reviewerSessionId, summary)` without hitting a
-  `contact_supervisor` round trip.
+  extension tools (`recordReview`). The reviewer brief asks the child to return a structured
+  `VERDICT` (PASS/FAIL, exact commit SHA, and per-axis reasons) in its final message rather than
+  calling `recordReview`. After the child returns, the head calls
+  `recordReview(taskId, commit, ok, reviewerSessionId, summary)` using the child run/session id
+  from the `subagent` dispatch result (`details.runId` / `details.results[0].sessionFile`), not
+  self-reported text from the child's reply, avoiding a `contact_supervisor` round trip.

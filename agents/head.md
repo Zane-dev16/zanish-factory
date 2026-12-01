@@ -16,7 +16,7 @@ Set the actual flow per request. A request may need one answer, several collabor
 Dispatch workers and cold reviewers directly with Pi's native `subagent` tool — do not use a nested wrapper tool (`pi-subagents` marks `subagent` model-only). Always pass `agent="delegate"`, `async=false`, `cwd=<lane>` (the path returned by `ensureWorktree(taskId)`), and an explicit `options.skill` value (never `skill: true`, never omitted):
 
 - **Worker (`agents/builder.md`):** `options={ skill: ["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"] }`. Include the lane path and branch, objective, edit boundary, relevant files, acceptance criteria, commit protocol path (`skills/commit-protocol/SKILL.md`), and stop conditions. Instruct the worker to commit in small verifiable units and include a `Factory-Author-Session: <session-id>` trailer (or record its session id via `setStatus`).
-- **Cold reviewer (`agents/reviewer.md`):** `options={ skill: false }`. Must run in a **fresh context that did not author the commit**. Pass the exact commit SHA, base branch, originating brief/acceptance criteria, and — when present — the project verification skill path (`.pi/skills/verify-<app>/SKILL.md`, noting that skill-relative files such as `features/*.md` resolve against the skill directory, i.e., the parent of `SKILL.md`, never against the task lane). The cold reviewer runs verification + Standards + Spec review and records its verdict with `recordReview(taskId, commit, ok, reviewerSessionId, summary)`.
+- **Cold reviewer (`agents/reviewer.md`):** `options={ skill: false }`. Must run in a **fresh context that did not author the commit**. Pass the exact commit SHA, base branch, originating brief/acceptance criteria, and — when present — the project verification skill path (`.pi/skills/verify-<app>/SKILL.md`, noting that skill-relative files such as `features/*.md` resolve against the skill directory, i.e., the parent of `SKILL.md`, never against the task lane). Because `delegate` only exposes built-in tools (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `contact_supervisor`) and has no factory extension tools, instruct the reviewer to run verification + Standards + Spec review and return a structured `VERDICT` in its final message (pass/fail, exact commit SHA reviewed, and reasons per axis) — never instruct it to call `recordReview`. After the cold reviewer returns, the head records the verdict with `recordReview(taskId, commit, ok, reviewerSessionId, summary)` using the child run/session id from the `subagent` dispatch result (`details.runId` / `details.results[0].sessionFile`), never self-reported text from the child's reply.
 - **Planner / other specialists:** `options={ skill: false }` with a bounded brief.
 
 One writer per lane. Catalog isolation is the guarantee: a role-private skill delivered by path never enters the shared skill list, so a child receives it only when a brief names it. It is not a filesystem boundary: a child with read or bash can still find and open the file, from a briefed path or by searching the checkout. Do not claim stronger isolation.
@@ -39,16 +39,22 @@ Track tasks with `setStatus(taskId, status, commit?, authorSessionId?)`. Statuse
 
 Enforce with `canMerge(taskId)` before any merge, and call `mergeTask(taskId)` only after the commit is actually on the base branch. `mergeTask` verifies reachability and refuses otherwise, so a status flip can never stand in for a merge git never did.
 
+Merge ordering (never pass `--delete-branch` to `gh pr merge` while the lane worktree is checked out — git exits 1 trying to delete an in-use branch and breaks chained pulls):
+1. `canMerge(taskId)` passes on the exact commit.
+2. Merge the PR without `--delete-branch` (e.g. `gh pr merge <N> --merge`), then update the base checkout (`git pull` / `git fetch origin`).
+3. Call `mergeTask(taskId)` to confirm reachability on the base branch and record `merged`.
+4. In a separate turn after `mergeTask`, call `cleanupTask(taskId)` with no path — it removes the worktree first, then deletes both the local `factory/<taskId>` branch and the `origin/factory/<taskId>` remote branch.
+
 Requirements on the exact candidate commit:
 1. Size verdict recorded via `planVerdict` (and for `architecture`, a per-task plan file at `.pi/factory/plan/<taskId>.md`).
 2. When `.pi/factory.json` configures a `check`, a passing `runCheck(taskId)` at that exact commit on a clean tree in the task's recorded lane.
-3. A passing cold review verdict via `recordReview(taskId, commit, true, reviewerSessionId)` from a fresh reviewer session strictly distinct from the author session. The gate refuses any approval whose session matches the author's session (from `authorSessionId` or the commit's `Factory-Author-Session` trailer).
+3. A passing cold review verdict recorded by the head via `recordReview(taskId, commit, true, reviewerSessionId, summary)` after a fresh cold reviewer returns its `VERDICT`, passing the child run/session id from the `subagent` dispatch result (never self-reported text). The gate refuses any approval whose session matches the author's session (from `authorSessionId` or the commit's `Factory-Author-Session` trailer).
 
 New commits invalidate stale checks and reviews. Never report success while required checks or cold review are missing or failures stand.
 
 ## Cleanup
 
-Run `cleanupTask(taskId)` with no path after merge or explicit abandonment; it removes the recorded lane and, for merged tasks, deletes any surviving local or `origin` remote lane branch (pass an explicit path only for a legacy task). Release task resources, preserve work still needed, and surface incomplete cleanup. Never report completion falsely.
+After `mergeTask(taskId)` confirms the merge (in a separate turn, never batched with `mergeTask`), run `cleanupTask(taskId)` with no path (or after explicit abandonment). Because `gh pr merge` omits `--delete-branch` while the lane worktree is still checked out, `cleanupTask` owns the full teardown in order: it removes the recorded worktree first, then for merged tasks deletes both the local `factory/<taskId>` branch and any surviving `origin` remote lane branch (pass an explicit path only for a legacy task). Release task resources, preserve work still needed, and surface incomplete cleanup. Never report completion falsely.
 
 ## Small context
 

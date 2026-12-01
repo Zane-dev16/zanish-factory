@@ -460,6 +460,104 @@ test("cold review refuses a reviewer session matching the commit's Factory-Autho
   record(passGate.includes(`meets the merge gate at ${sha}`), "canMerge passes with cold reviewer distinct from commit trailer author", passGate);
 });
 
+test("delegate reviewer returns VERDICT without factory tools and head records it using dispatch runId", async () => {
+  const dir = gitLaneRepo();
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const head = harness(dir, { bashResult: realBash(dir), sessionId: "session-head-d1" });
+
+  await head.call("planVerdict", { taskId: "d1proof", size: "small", why: "delegate cold review proof" });
+  await head.call("ensureWorktree", { taskId: "d1proof" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "d1proof");
+  fs.writeFileSync(path.join(lane, "feature.txt"), "ok\n");
+  runGit(lane, ["add", "-A"]);
+  runGit(lane, ["commit", "-q", "-m", "feat: d1 proof\n\nFactory-Author-Session: worker-run-abc"]);
+  const sha = runGit(lane, ["rev-parse", "HEAD"]).trim();
+
+  await head.call("setStatus", { taskId: "d1proof", status: "reviewing", commit: sha });
+  await head.call("runCheck", { taskId: "d1proof" });
+
+  // Faithful delegate simulation: delegate only exposes built-in tools (no recordReview / runCheck / contact_supervisor needed).
+  const reviewerBrief = fs.readFileSync(path.join(PACKAGE_ROOT, "agents", "reviewer.md"), "utf-8");
+  const delegateTools = ["read", "grep", "find", "ls", "bash", "edit", "write", "contact_supervisor"];
+  record(
+    !delegateTools.includes("recordReview") &&
+      reviewerBrief.includes("VERDICT:") &&
+      !reviewerBrief.includes("with `recordReview("),
+    "reviewer brief instructs delegate to return VERDICT without factory tools",
+    reviewerBrief.slice(0, 200),
+  );
+
+  // Simulated pi-subagents single foreground dispatch result: child returns VERDICT text only;
+  // trusted identity comes from dispatch result details.runId, not self-reported text.
+  const dispatchResult = {
+    content: [
+      {
+        type: "text",
+        text: [
+          "VERDICT: PASS",
+          `COMMIT: ${sha}`,
+          "VERIFY: PASS — test -f README.md passed on clean tree",
+          "STANDARDS: PASS — clean",
+          "SPEC: PASS — matches brief",
+          "REASONS: All three axes pass on exact commit.",
+          "SELF-REPORTED-ID: forged-untrusted-text",
+        ].join("\n"),
+      },
+    ],
+    details: {
+      mode: "single",
+      runId: "subagent-run-cold-9f2a",
+      results: [{ agent: "delegate", exitCode: 0, sessionFile: "/tmp/sessions/cold-9f2a.jsonl" }],
+    },
+  };
+
+  // Parse VERDICT from reviewer message and trust dispatchResult.details.runId as reviewerSessionId.
+  const text = dispatchResult.content[0].text;
+  const verdictPass = /^VERDICT:\s*PASS\b/m.test(text);
+  const reviewedCommit = /^COMMIT:\s*([0-9a-f]{7,40})\b/m.exec(text)?.[1];
+  const dispatchChildId = dispatchResult.details.runId;
+  record(
+    verdictPass && reviewedCommit === sha && dispatchChildId === "subagent-run-cold-9f2a",
+    "head extracts VERDICT, commit SHA, and trusted child id from dispatch result",
+    JSON.stringify({ verdictPass, reviewedCommit, dispatchChildId }),
+  );
+
+  // Self-approval from head (omitting reviewerSessionId) or passing worker's trailer id still refuses.
+  const refusedWorker = await head.call("recordReview", {
+    taskId: "d1proof",
+    commit: sha,
+    ok: true,
+    reviewerSessionId: "worker-run-abc",
+  });
+  record(
+    refusedWorker.startsWith("Refused:") && refusedWorker.includes("matches the author session"),
+    "head recording reviewerSessionId matching author trailer is refused",
+    refusedWorker,
+  );
+
+  // Head records the cold review using the trusted dispatch runId (not self-reported text).
+  const recorded = await head.call("recordReview", {
+    taskId: "d1proof",
+    commit: reviewedCommit,
+    ok: verdictPass,
+    reviewerSessionId: dispatchChildId,
+    summary: "Verify PASS, Standards PASS, Spec PASS",
+  });
+  record(
+    recorded.includes(`at ${sha}: ok=true (reviewer session ${dispatchChildId})`),
+    "head records cold review using trusted dispatch runId",
+    recorded,
+  );
+
+  const gate = await head.call("canMerge", { taskId: "d1proof" });
+  record(
+    gate.includes(`Task "d1proof" meets the merge gate at ${sha}`) && gate.includes(dispatchChildId),
+    "canMerge passes after head records delegate verdict with dispatch runId",
+    gate,
+  );
+});
+
 test("a size verdict cannot shrink once build work starts", async () => {
   const dir = workspace();
   const { call } = harness(dir);
@@ -1717,7 +1815,9 @@ test("cleanupTask deletes a surviving remote lane branch after merge and preserv
   withCheck(dir, "test -f README.md");
   const { call } = harness(dir, { bashResult: realBash(dir) });
 
-  // 1. Merged task whose remote branch survived an external merge (no --delete-branch).
+  // 1. Merged task whose remote branch survived a no---delete-branch merge:
+  // First prove the exact failure mode we avoid: trying to delete the local branch while the
+  // lane worktree is checked out exits non-zero (just like `gh pr merge --delete-branch`).
   await call("ensureWorktree", { taskId: "remote-merged" });
   const lane = path.join(dir, ".pi", "factory", "worktrees", "remote-merged");
   fs.writeFileSync(path.join(lane, "greet.txt"), "hello\n");
@@ -1731,22 +1831,36 @@ test("cleanupTask deletes a surviving remote lane branch after merge and preserv
   await call("runCheck", { taskId: "remote-merged" });
   await call("recordReview", { taskId: "remote-merged", commit: tip, ok: true, reviewerSessionId: "reviewer-rm1" });
 
-  // Simulate an external merge (e.g. human merges PR on GitHub or `gh pr merge` without --delete-branch).
+  // Simulate `gh pr merge <N> --merge` WITHOUT `--delete-branch`, followed by `git pull` on base:
+  // the lane worktree is still checked out, so merging on remote + pulling base succeeds cleanly,
+  // whereas deleting the checked-out local branch beforehand fails with exit != 0.
   runGit(root, ["clone", "-q", bare, merger]);
   runGit(merger, ["config", "user.name", "Human Reviewer"]);
   runGit(merger, ["config", "user.email", "human@example.com"]);
   runGit(merger, ["merge", "--no-ff", "-q", "origin/factory/remote-merged", "-m", "Merge PR #1"]);
   runGit(merger, ["push", "-q", "origin", "main"]);
-  runGit(dir, ["fetch", "-q", "origin"]);
+  const prematureDelete = spawnSync("git", ["-C", dir, "branch", "-D", "factory/remote-merged"], { encoding: "utf-8" });
+  record(
+    prematureDelete.status !== 0 && /used by worktree/i.test(prematureDelete.stderr || ""),
+    "deleting lane branch while worktree is checked out fails (why --delete-branch must be omitted)",
+    `exit=${prematureDelete.status} stderr=${(prematureDelete.stderr || "").trim()}`,
+  );
+  const pullAfterMerge = spawnSync("git", ["-C", dir, "pull", "--ff-only", "-q", "origin", "main"], { encoding: "utf-8" });
+  record(
+    pullAfterMerge.status === 0,
+    "merge without --delete-branch chains cleanly into git pull on base",
+    `exit=${pullAfterMerge.status} stderr=${(pullAfterMerge.stderr || "").trim()}`,
+  );
 
   const merged = await call("mergeTask", { taskId: "remote-merged" });
-  record(merged.includes('Task "remote-merged" meets the merge gate'), "mergeTask confirms external merge on origin/main", merged);
+  record(merged.includes('Task "remote-merged" meets the merge gate'), "mergeTask confirms merge on main after pull", merged);
 
   const cleaned = await call("cleanupTask", { taskId: "remote-merged" });
   record(
-    cleaned.includes("Deleted remote branch origin/factory/remote-merged.") &&
+    cleaned.includes("Deleted branch factory/remote-merged") &&
+      cleaned.includes("Deleted remote branch origin/factory/remote-merged.") &&
       cleaned.includes('Task "remote-merged" merged. Resources released.'),
-    "cleanup reports deleting the surviving remote branch",
+    "cleanup removes worktree then deletes both local and remote lane branches",
     cleaned,
   );
   record(!fs.existsSync(lane), "cleanup removes the merged worktree directory", String(fs.existsSync(lane)));
