@@ -2629,10 +2629,47 @@ export default function factory(pi: ExtensionAPI): void {
 }
 
 /**
- * Ensure `.pi/` is ignored in the target git repository's `.gitignore`, so factory state
- * (config, durable sqlite ledger, plans, worktrees, verification skills, evidence) cannot be
- * accidentally committed via `git add -A`. Never modifies `.gitignore` when `.pi` or `.pi/`
- * is already ignored there.
+ * The rule that already ignores `.pi/`, across the tracked `.gitignore`, the shared
+ * `.git/info/exclude`, and any global excludes file; `check-ignore` works before `.pi/` exists.
+ * Returns the matching source (absolute when possible) or null when no rule matches.
+ * @param {string} toplevel @returns {string | null}
+ */
+function ignoredByRule(toplevel: string): string | null {
+  let out: string;
+  try {
+    out = execFileSync("git", ["-C", toplevel, "check-ignore", "-v", "--", ".pi/"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    return null; // exit 1 (not ignored) or a git error: no matching rule to report
+  }
+  const rule = (out.split(/\r?\n/)[0] ?? "").split("\t")[0] ?? "";
+  const m = /^(.*?):(\d+):(.*)$/.exec(rule);
+  if (!m) return null;
+  const source = path.isAbsolute(m[1]) ? m[1] : path.resolve(toplevel, m[1]);
+  return `${source}:${m[2]}:${m[3]}`;
+}
+
+/**
+ * The shared gitdir's exclude file, before or inside a linked worktree. Older git versions
+ * return a path relative to scopeDir, so relative output is resolved there.
+ * @param {string} scopeDir @returns {string}
+ */
+function gitExcludePath(scopeDir: string): string {
+  const out = execFileSync("git", ["-C", scopeDir, "rev-parse", "--git-path", "info/exclude"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  return path.isAbsolute(out) ? out : path.resolve(scopeDir, out);
+}
+
+/**
+ * Ensure `.pi/` is ignored for the target git repository via `.git/info/exclude` (shared with
+ * linked worktrees), so factory state (config, durable sqlite ledger, plans, worktrees,
+ * verification skills, evidence) cannot be accidentally committed via `git add -A` while the
+ * tracked `.gitignore` and the working tree stay clean. When git already ignores `.pi/` through
+ * any rule (tracked `.gitignore`, exclude file, global excludes), nothing is written.
  * @param {string} scopeDir @returns {GitignoreOutcome}
  */
 function ensurePiGitignored(scopeDir: string): GitignoreOutcome {
@@ -2645,20 +2682,32 @@ function ensurePiGitignored(scopeDir: string): GitignoreOutcome {
   } catch {
     return { status: "skipped", reason: "not a git repo" };
   }
-  const gitignorePath = path.join(toplevel, ".gitignore");
+  const existingRule = ignoredByRule(toplevel);
+  if (existingRule) return { status: "present", reason: existingRule };
+  let excludePath: string;
+  try {
+    excludePath = gitExcludePath(scopeDir);
+  } catch (e: any) {
+    return { status: "skipped", reason: `cannot resolve .git/info/exclude (${e?.message ?? "git error"})` };
+  }
   let existing = "";
   try {
-    existing = fs.readFileSync(gitignorePath, "utf8");
+    existing = fs.readFileSync(excludePath, "utf8");
   } catch (e: any) {
-    if (e?.code !== "ENOENT") return { status: "skipped", reason: `unreadable .gitignore (${e?.message ?? "error"})` };
+    if (e?.code !== "ENOENT") return { status: "skipped", reason: `unreadable .git/info/exclude (${e?.message ?? "error"})` };
   }
   const lines = existing.split(/\r?\n/).map((line) => line.trim());
   if (lines.some((line) => line === ".pi" || line === ".pi/" || line === "/.pi" || line === "/.pi/")) {
-    return { status: "present", reason: gitignorePath };
+    return { status: "present", reason: excludePath };
   }
   const sep = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-  fs.writeFileSync(gitignorePath, `${existing}${sep}.pi/\n`);
-  return { status: "added", reason: gitignorePath };
+  try {
+    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+    fs.writeFileSync(excludePath, `${existing}${sep}.pi/\n`);
+  } catch (e: any) {
+    return { status: "skipped", reason: `cannot write ${excludePath} (${e?.message ?? "error"})` };
+  }
+  return { status: "added", reason: excludePath };
 }
 
 /**

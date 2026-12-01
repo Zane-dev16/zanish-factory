@@ -5034,38 +5034,122 @@ test("model-only subagent tool falls through to direct-launch handoff and latche
   );
 });
 
-test("setup-factory ensures .pi/ is gitignored so factory state and evidence cannot be committed", async () => {
+// D2: `.pi/` is ignored through `.git/info/exclude`, never the tracked `.gitignore`, so setup
+// leaves the working tree clean and every linked worktree shares the ignore rule.
+function excludePathFor(repo) {
+  return path.resolve(repo, runGit(repo, ["rev-parse", "--git-path", "info/exclude"]).trim());
+}
+
+function checkIgnored(repo, rel = ".pi/") {
+  const res = spawnSync("git", ["-C", repo, "check-ignore", "-q", rel], { encoding: "utf8", env: cleanEnv() });
+  return res.status === 0;
+}
+
+test("setup-factory ignores .pi/ via .git/info/exclude and leaves the tracked tree clean", async () => {
   const repo = tempGitRepo();
+  fs.writeFileSync(path.join(repo, ".gitignore"), "node_modules/\n");
   fs.writeFileSync(path.join(repo, "app.js"), "export const x = 1;\n");
-  runGit(repo, ["add", "app.js"]);
-  runGit(repo, ["commit", "-q", "-m", "init"]);
+  runGit(repo, ["add", ".gitignore", "app.js"]);
+  runGit(repo, ["commit", "-q", "-m", "chore(app): seed"]);
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  const gitignorePath = path.join(repo, ".gitignore");
+  const gitignoreBefore = fs.readFileSync(gitignorePath, "utf8");
+  const excludePath = excludePathFor(repo);
+  const excludeBefore = fs.readFileSync(excludePath, "utf8");
 
   const logs = await withLogs(async () => {
     const { run } = harness(repo);
     await run("setup-factory");
   });
-  const gitignorePath = path.join(repo, ".gitignore");
-  record(fs.existsSync(gitignorePath), "fresh setup creates .gitignore when absent");
-  const content = fs.readFileSync(gitignorePath, "utf8");
-  record(content.split(/\r?\n/).includes(".pi/"), ".gitignore contains .pi/", content);
-  record(logs.join("\n").includes("Gitignore: added .pi/"), "setup reports adding .pi/ to .gitignore", logs.join("\n"));
 
-  // Create fake durable state and evidence under .pi/ and verify git status ignores all of it.
+  record(fs.readFileSync(gitignorePath, "utf8") === gitignoreBefore, "the tracked .gitignore is untouched", fs.readFileSync(gitignorePath, "utf8"));
+  const excludeAfter = fs.readFileSync(excludePath, "utf8");
+  record(excludeAfter.split(/\r?\n/).includes(".pi/"), ".git/info/exclude gains .pi/", excludeAfter);
+  record(excludeAfter.startsWith(excludeBefore), "the exclude file is appended to, not rewritten", excludeAfter);
+  record(
+    logs.join("\n").includes(`Gitignore: added .pi/ to ${excludePath}`),
+    "setup names the exclude file it wrote",
+    logs.join("\n"),
+  );
+
+  // Fake durable state and evidence under .pi/ must be ignored and must not dirty the tree.
   fs.mkdirSync(path.join(repo, ".pi", "factory", "durable"), { recursive: true });
   fs.writeFileSync(path.join(repo, ".pi", "factory", "durable", "factory.sqlite"), "db");
   fs.mkdirSync(path.join(repo, ".pi", "skills", "verify-app", "evidence"), { recursive: true });
   fs.writeFileSync(path.join(repo, ".pi", "skills", "verify-app", "evidence", "run.log"), "ok\n");
   const status = runGit(repo, ["status", "--porcelain"]);
-  record(!status.includes(".pi"), "git status ignores .pi/ state and evidence", status);
+  record(status === "", "git status is entirely clean after setup and .pi/ state", status);
+  record(checkIgnored(repo), "git check-ignore reports .pi/ ignored", "exit nonzero");
 
-  // Second setup (update) keeps .gitignore unchanged and does not duplicate .pi/.
+  // Second setup (update) is idempotent: no duplicate rule and still a clean tree.
   const updLogs = await withLogs(async () => {
     const { run } = harness(repo);
     await run("setup-factory");
   });
-  const after = fs.readFileSync(gitignorePath, "utf8");
-  record(after === content, "second setup does not duplicate .pi/ in .gitignore", after);
+  record(fs.readFileSync(excludePath, "utf8") === excludeAfter, "second setup does not duplicate .pi/", fs.readFileSync(excludePath, "utf8"));
   record(updLogs.join("\n").includes("Gitignore: .pi/ already ignored"), "update reports .pi/ already ignored", updLogs.join("\n"));
+  record(runGit(repo, ["status", "--porcelain"]) === "", "the update leaves the tree clean", runGit(repo, ["status", "--porcelain"]));
+});
+
+test("setup-factory creates no .gitignore when the repo has none", async () => {
+  const repo = tempGitRepo();
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  const logs = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+  record(!fs.existsSync(path.join(repo, ".gitignore")), "no .gitignore is created", "created");
+  record(fs.readFileSync(excludePathFor(repo), "utf8").split(/\r?\n/).includes(".pi/"), ".git/info/exclude gains .pi/", "missing");
+  record(logs.join("\n").includes("Gitignore: added .pi/"), "setup reports adding .pi/", logs.join("\n"));
+  record(runGit(repo, ["status", "--porcelain"]) === "", "the tree is clean", runGit(repo, ["status", "--porcelain"]));
+  record(checkIgnored(repo), "git check-ignore reports .pi/ ignored", "exit nonzero");
+});
+
+test("setup-factory leaves a pre-existing tracked .gitignore rule and the exclude file untouched", async () => {
+  const repo = tempGitRepo();
+  fs.writeFileSync(path.join(repo, ".gitignore"), "node_modules/\n.pi/\n");
+  runGit(repo, ["add", ".gitignore"]);
+  runGit(repo, ["commit", "-q", "-m", "chore(app): ignore .pi"]);
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  const gitignorePath = path.join(repo, ".gitignore");
+  const gitignoreBefore = fs.readFileSync(gitignorePath, "utf8");
+  const excludePath = excludePathFor(repo);
+  const excludeBefore = fs.readFileSync(excludePath, "utf8");
+
+  const logs = await withLogs(async () => {
+    const { run } = harness(repo);
+    await run("setup-factory");
+  });
+
+  record(fs.readFileSync(gitignorePath, "utf8") === gitignoreBefore, "the tracked .gitignore is untouched", fs.readFileSync(gitignorePath, "utf8"));
+  record(fs.readFileSync(excludePath, "utf8") === excludeBefore, ".git/info/exclude is untouched", fs.readFileSync(excludePath, "utf8"));
+  const text = logs.join("\n");
+  record(text.includes("Gitignore: .pi/ already ignored"), "setup reports .pi/ already ignored", text);
+  record(text.includes(`${gitignorePath}:2:`), "the reported rule names the tracked .gitignore", text);
+  record(runGit(repo, ["status", "--porcelain"]) === "", "the tree is clean", runGit(repo, ["status", "--porcelain"]));
+});
+
+test("setup-factory in a linked worktree writes the shared gitdir exclude and stays clean", async () => {
+  const repo = tempGitRepo();
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  const wt = path.join(workspace(), "lane");
+  runGit(repo, ["worktree", "add", "-q", "-b", "lane-branch", wt]);
+  const sharedExclude = path.resolve(repo, ".git", "info", "exclude");
+  const before = fs.readFileSync(sharedExclude, "utf8");
+
+  const logs = await withLogs(async () => {
+    const { run } = harness(wt);
+    await run("setup-factory");
+  });
+
+  const after = fs.readFileSync(sharedExclude, "utf8");
+  record(after.startsWith(before) && after.split(/\r?\n/).includes(".pi/"), "the shared gitdir exclude gains .pi/", after);
+  record(logs.join("\n").includes(`Gitignore: added .pi/ to ${sharedExclude}`), "setup names the shared exclude path", logs.join("\n"));
+  record(runGit(wt, ["status", "--porcelain"]) === "", "the worktree stays clean", runGit(wt, ["status", "--porcelain"]));
+  record(runGit(repo, ["status", "--porcelain"]) === "", "the main checkout stays clean", runGit(repo, ["status", "--porcelain"]));
 });
 
 test("fresh repo bootstraps its own commitScopes so the first commit can use its own scope", async () => {
