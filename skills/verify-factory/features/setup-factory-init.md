@@ -64,7 +64,7 @@ Preconditions:
   info/exclude`, so linked worktrees share the gitdir's exclude file), never by editing the
   tracked `.gitignore`. When git already ignores `.pi/` through any rule — tracked `.gitignore`,
   `.git/info/exclude`, or a global excludes file — setup reports `Gitignore: .pi/ already
-  ignored in <source>` and writes nothing. The tracked tree stays clean (`git status
+  ignored in <source> (unchanged)` and writes nothing. The tracked tree stays clean (`git status
   --porcelain` empty).
 - Running `/setup-factory` twice does NOT refuse: it updates the existing factory in place
   (repairing hooks, `.git/info/exclude` ignore entry, identity, `commitScopes`, and check

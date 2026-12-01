@@ -3835,6 +3835,7 @@ async function withGitEnv(overrides, fn) {
   try {
     return await fn();
   } finally {
+    // Every override goes back, XDG_CONFIG_HOME included: nothing a test set outlives it.
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -3852,6 +3853,17 @@ function emptyGlobalIdentityFile(dir) {
   const file = path.join(dir, "empty.gitconfig");
   fs.writeFileSync(file, "");
   return file;
+}
+
+// Git env for tests that must not see the host's config: an empty global config file, no system
+// config, and an empty XDG_CONFIG_HOME, so a developer's global `core.excludesFile` — or the
+// default `~/.config/git/ignore`, where `.pi/` may well be ignored — cannot decide the outcome.
+// Used with withGitEnv, whose finally block restores every key here.
+function isolatedGitEnv() {
+  const dir = workspace();
+  const xdg = path.join(dir, "xdg");
+  fs.mkdirSync(xdg, { recursive: true });
+  return { GIT_CONFIG_GLOBAL: emptyGlobalIdentityFile(dir), GIT_CONFIG_NOSYSTEM: "1", XDG_CONFIG_HOME: xdg };
 }
 
 function unsetLocalIdentity(repo) {
@@ -5035,7 +5047,8 @@ test("model-only subagent tool falls through to direct-launch handoff and latche
 });
 
 // D2: `.pi/` is ignored through `.git/info/exclude`, never the tracked `.gitignore`, so setup
-// leaves the working tree clean and every linked worktree shares the ignore rule.
+// leaves the working tree clean and every linked worktree shares the ignore rule. Each case runs
+// under isolatedGitEnv so a host global excludes file cannot pre-ignore `.pi/` and mask the write.
 function excludePathFor(repo) {
   return path.resolve(repo, runGit(repo, ["rev-parse", "--git-path", "info/exclude"]).trim());
 }
@@ -5045,7 +5058,7 @@ function checkIgnored(repo, rel = ".pi/") {
   return res.status === 0;
 }
 
-test("setup-factory ignores .pi/ via .git/info/exclude and leaves the tracked tree clean", async () => {
+test("setup-factory ignores .pi/ via .git/info/exclude and leaves the tracked tree clean", async () => withGitEnv(isolatedGitEnv(), async () => {
   const repo = tempGitRepo();
   fs.writeFileSync(path.join(repo, ".gitignore"), "node_modules/\n");
   fs.writeFileSync(path.join(repo, "app.js"), "export const x = 1;\n");
@@ -5089,9 +5102,9 @@ test("setup-factory ignores .pi/ via .git/info/exclude and leaves the tracked tr
   record(fs.readFileSync(excludePath, "utf8") === excludeAfter, "second setup does not duplicate .pi/", fs.readFileSync(excludePath, "utf8"));
   record(updLogs.join("\n").includes("Gitignore: .pi/ already ignored"), "update reports .pi/ already ignored", updLogs.join("\n"));
   record(runGit(repo, ["status", "--porcelain"]) === "", "the update leaves the tree clean", runGit(repo, ["status", "--porcelain"]));
-});
+}));
 
-test("setup-factory creates no .gitignore when the repo has none", async () => {
+test("setup-factory creates no .gitignore when the repo has none", async () => withGitEnv(isolatedGitEnv(), async () => {
   const repo = tempGitRepo();
   fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
   const logs = await withLogs(async () => {
@@ -5103,9 +5116,9 @@ test("setup-factory creates no .gitignore when the repo has none", async () => {
   record(logs.join("\n").includes("Gitignore: added .pi/"), "setup reports adding .pi/", logs.join("\n"));
   record(runGit(repo, ["status", "--porcelain"]) === "", "the tree is clean", runGit(repo, ["status", "--porcelain"]));
   record(checkIgnored(repo), "git check-ignore reports .pi/ ignored", "exit nonzero");
-});
+}));
 
-test("setup-factory leaves a pre-existing tracked .gitignore rule and the exclude file untouched", async () => {
+test("setup-factory leaves a pre-existing tracked .gitignore rule and the exclude file untouched", async () => withGitEnv(isolatedGitEnv(), async () => {
   const repo = tempGitRepo();
   fs.writeFileSync(path.join(repo, ".gitignore"), "node_modules/\n.pi/\n");
   runGit(repo, ["add", ".gitignore"]);
@@ -5127,9 +5140,9 @@ test("setup-factory leaves a pre-existing tracked .gitignore rule and the exclud
   record(text.includes("Gitignore: .pi/ already ignored"), "setup reports .pi/ already ignored", text);
   record(text.includes(`${gitignorePath}:2:`), "the reported rule names the tracked .gitignore", text);
   record(runGit(repo, ["status", "--porcelain"]) === "", "the tree is clean", runGit(repo, ["status", "--porcelain"]));
-});
+}));
 
-test("setup-factory in a linked worktree writes the shared gitdir exclude and stays clean", async () => {
+test("setup-factory in a linked worktree writes the shared gitdir exclude and stays clean", async () => withGitEnv(isolatedGitEnv(), async () => {
   const repo = tempGitRepo();
   fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
   runGit(repo, ["add", "seed.txt"]);
@@ -5150,7 +5163,7 @@ test("setup-factory in a linked worktree writes the shared gitdir exclude and st
   record(logs.join("\n").includes(`Gitignore: added .pi/ to ${sharedExclude}`), "setup names the shared exclude path", logs.join("\n"));
   record(runGit(wt, ["status", "--porcelain"]) === "", "the worktree stays clean", runGit(wt, ["status", "--porcelain"]));
   record(runGit(repo, ["status", "--porcelain"]) === "", "the main checkout stays clean", runGit(repo, ["status", "--porcelain"]));
-});
+}));
 
 test("fresh repo bootstraps its own commitScopes so the first commit can use its own scope", async () => {
   const repo = tempGitRepo();

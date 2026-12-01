@@ -2889,9 +2889,9 @@ async function updateFactory(
   const recordedComplete = recordedName !== "" && recordedEmail !== "";
   const gitName = gitEffectiveConfigValue(scopeDir, "user.name");
   const gitEmail = gitEffectiveConfigValue(scopeDir, "user.email");
-  const localComplete = gitName !== "" && gitEmail !== "";
+  const gitComplete = gitName !== "" && gitEmail !== "";
   if (recordedComplete) {
-    if (localComplete && (gitName !== recordedName || gitEmail !== recordedEmail)) {
+    if (gitComplete && (gitName !== recordedName || gitEmail !== recordedEmail)) {
       let replace = false;
       if (ctx.hasUI) {
         const yes = await ctx.ui.confirm(
@@ -2914,10 +2914,10 @@ async function updateFactory(
     } else {
       unchanged.push("identity");
       emit(ctx, `Identity: ${recordedName} <${recordedEmail}> (unchanged)`);
-      if (!localComplete)
+      if (!gitComplete)
         human.push("no git identity is set (local, global, or system); set it and re-run /setup-factory if the recorded identity should change.");
     }
-  } else if (localComplete) {
+  } else if (gitComplete) {
     config.identity = { name: gitName, email: gitEmail };
     changed.push("identity");
     emit(ctx, `Identity: ${gitName} <${gitEmail}>`);
