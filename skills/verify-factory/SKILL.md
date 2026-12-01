@@ -179,15 +179,16 @@ parallel-safe (`mkdtemp` per case).
   missing, stale, failing, or author-session `recordReview` verdicts on the exact commit.
 - **Cold reviewer dispatch:** pass `.pi/skills/verify-<app>/SKILL.md` (and its skill directory,
   the parent of `SKILL.md`, for skill-relative files like `features/*.md`) to the fresh cold
-  reviewer subagent (`options={ skill: false }`). The cold reviewer runs verification + Standards
-  + Spec and reports its verdict plus its `PI_SESSION_ID` (or records it directly when
-  `recordReview` is in its toolset). Note: `pi-subagents`'s `delegate` agent uses a built-in
-  tool allowlist (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `contact_supervisor`)
-  without extension tools, so in practice the head records the cold reviewer's verdict with
-  `recordReview(taskId, commit, ok, reviewerSessionId, summary)` using the distinct session ID
-  returned by the child. Always call `canMerge` in a separate turn after `recordReview` and
-  `cleanupTask` in a separate turn after `mergeTask` (same-turn parallel batching races against
-  the durable ledger write).
+  reviewer subagent (`options={ skill: false }`). Because `pi-subagents`'s `delegate` agent uses
+  a built-in tool allowlist (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`,
+  `contact_supervisor`) without factory extension tools, the reviewer brief instructs the child to
+  run verification + Standards + Spec and return a structured `VERDICT` (PASS/FAIL, exact commit
+  SHA, reasons) in its final message rather than calling `recordReview`. After the child returns,
+  the head calls `recordReview(taskId, commit, ok, reviewerSessionId, summary)` passing the child
+  run/session id from the `subagent` dispatch result (`details.runId` /
+  `details.results[0].sessionFile`), not self-reported text from the child's reply. Always call
+  `canMerge` in a separate turn after `recordReview` and `cleanupTask` in a separate turn after
+  `mergeTask` (same-turn parallel batching races against the durable ledger write).
 - **Live TUI:** `herdr pane split`, `herdr agent start --kind pi`, `herdr agent prompt`,
   `herdr agent wait`, `herdr agent read` (or `herdr pane read`).
 - **Known-good baseline:** archive `HEAD` into a temp enclosing repo with `.pi/factory.json`,

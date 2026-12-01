@@ -71,7 +71,9 @@ Preconditions:
   `lacks a cold review verdict` or skipping merged-task branch deletion.
 - `delegate` tool allowlist: `pi-subagents`'s `delegate` agent only gets built-in tools
   (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `contact_supervisor`), not factory
-  extension tools (`recordReview`). When dispatching a cold reviewer with `agent="delegate"`,
-  instruct it to return its Standards/Spec/Verification verdict and exact `PI_SESSION_ID` so the
-  head can call `recordReview(taskId, commit, ok, reviewerSessionId, summary)` without hitting a
-  `contact_supervisor` round trip.
+  extension tools (`recordReview`). The reviewer brief asks the child to return a structured
+  `VERDICT` (PASS/FAIL, exact commit SHA, and per-axis reasons) in its final message rather than
+  calling `recordReview`. After the child returns, the head calls
+  `recordReview(taskId, commit, ok, reviewerSessionId, summary)` using the child run/session id
+  from the `subagent` dispatch result (`details.runId` / `details.results[0].sessionFile`), not
+  self-reported text from the child's reply, avoiding a `contact_supervisor` round trip.
