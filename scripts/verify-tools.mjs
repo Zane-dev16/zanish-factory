@@ -238,6 +238,14 @@ function checkStub({ commit = "abcdef1", code = 0, dirty = false, summary = "stu
   };
 }
 
+// A two-axis cold-review payload. Approval requires both axes; a combined `ok` alone is refused.
+function axes({ standards = true, spec = true, standardsFindings = "standards clean at app.tsx:1", specFindings = "spec clean: matches the brief" } = {}) {
+  return {
+    standards: { ok: standards, findings: standardsFindings },
+    spec: { ok: spec, findings: specFindings },
+  };
+}
+
 function withCheck(dir, command = "npm test") {
   fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
   fs.writeFileSync(
@@ -379,7 +387,13 @@ test("cold review refuses approval from the author session and accepts a distinc
 
   // Even if a self-review somehow landed directly in the ledger, canMerge and mergeTask refuse it.
   await durableOf(mod).updateTask(dir, "cr1", (t) => {
-    t.review = { commit: "abcdef1", ok: true, reviewerSessionId: "session-author-1", at: new Date().toISOString() };
+    t.review = {
+      commit: "abcdef1",
+      ok: true,
+      reviewerSessionId: "session-author-1",
+      at: new Date().toISOString(),
+      ...axes(),
+    };
   });
   const forgedGate = await author.call("canMerge", { taskId: "cr1" });
   record(
@@ -398,6 +412,7 @@ test("cold review refuses approval from the author session and accepts a distinc
     taskId: "cr1",
     commit: "abcdef1",
     ok: false,
+    ...axes(),
     summary: "missing edge test",
   });
   record(rejected.includes("ok=false") && rejected.includes("session-reviewer-2"), "cold reviewer can record ok=false", rejected);
@@ -408,6 +423,7 @@ test("cold review refuses approval from the author session and accepts a distinc
     taskId: "cr1",
     commit: "abcdef1",
     ok: true,
+    ...axes(),
     summary: "Standards PASS, Spec PASS, Verify PASS",
   });
   record(approved.includes("ok=true") && approved.includes("session-reviewer-2"), "cold reviewer approves exact commit", approved);
@@ -416,6 +432,174 @@ test("cold review refuses approval from the author session and accepts a distinc
     passed.includes('Task "cr1" meets the merge gate at abcdef1') && passed.includes("session-reviewer-2"),
     "canMerge passes with a cold review from a distinct session",
     passed,
+  );
+});
+
+test("two-axis cold review gates approval and names the failing axis", async () => {
+  const dir = workspace();
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), JSON.stringify({ scopeDir: dir }));
+  const head = harness(dir, { sessionId: "head-two-axis", hasUI: true });
+  const reviewer = harness(dir, { sessionId: "reviewer-two-axis" });
+  await head.call("planVerdict", { taskId: "tx1", size: "small", why: "two-axis gate" });
+  await head.call("setStatus", { taskId: "tx1", status: "reviewing", commit: "abcdef1" });
+
+  // A single combined approval without axes is refused and records nothing.
+  const combined = await reviewer.call("recordReview", {
+    taskId: "tx1",
+    commit: "abcdef1",
+    ok: true,
+    reviewerSessionId: "reviewer-two-axis",
+    summary: "looks fine",
+  });
+  record(
+    combined.startsWith("Refused:") && combined.includes("single combined approval is not enough"),
+    "recordReview refuses a combined approval without per-axis verdicts",
+    combined,
+  );
+  record((await readTaskFile(dir, "tx1")).review === null, "the refused combined approval records nothing", "review stored");
+  const noReviewGate = await head.call("canMerge", { taskId: "tx1" });
+  record(noReviewGate.includes("lacks a cold review verdict"), "the gate still lacks a cold review after the refusal", noReviewGate);
+
+  // A bare rejection is still recordable, and it never approves.
+  const legacyReject = await reviewer.call("recordReview", {
+    taskId: "tx1",
+    commit: "abcdef1",
+    ok: false,
+    reviewerSessionId: "reviewer-two-axis",
+  });
+  record(legacyReject.includes("ok=false"), "a bare ok=false rejection is recorded", legacyReject);
+  const legacyGate = await head.call("canMerge", { taskId: "tx1" });
+  record(
+    legacyGate.includes("lacks separate Standards and Spec axis verdicts"),
+    "a bare rejection never approves",
+    legacyGate,
+  );
+
+  // Empty findings on an approving axis are refused.
+  const emptyFindings = await reviewer.call("recordReview", {
+    taskId: "tx1",
+    commit: "abcdef1",
+    ok: true,
+    reviewerSessionId: "reviewer-two-axis",
+    standards: { ok: true, findings: "   " },
+    spec: { ok: true, findings: "requirement 1 covered" },
+  });
+  record(
+    emptyFindings.startsWith("Refused:") && emptyFindings.includes("non-empty findings"),
+    "an approving axis with empty findings is refused",
+    emptyFindings,
+  );
+
+  // Both axes pass: approval is recorded with both sections separated.
+  const both = await reviewer.call("recordReview", {
+    taskId: "tx1",
+    commit: "abcdef1",
+    ok: true,
+    reviewerSessionId: "reviewer-two-axis",
+    standards: { ok: true, findings: "clean: app.ts:10 matches the named shape" },
+    spec: { ok: true, findings: "requirement 1 covered by app.test.ts:3" },
+  });
+  record(
+    both.includes("ok=true") && both.includes("### STANDARDS (PASS)") && both.includes("### SPEC (PASS)"),
+    "both passing axes record an approval with separate sections",
+    both,
+  );
+  const storedPass = await readTaskFile(dir, "tx1");
+  record(
+    storedPass.review?.ok === true &&
+      storedPass.review?.standards?.ok === true &&
+      storedPass.review?.spec?.ok === true &&
+      storedPass.review?.summary?.includes("### STANDARDS (PASS)") &&
+      storedPass.review?.summary?.includes("### SPEC (PASS)"),
+    "the ledger carries both axes and both sections",
+    JSON.stringify(storedPass.review),
+  );
+  const passGate = await head.call("canMerge", { taskId: "tx1" });
+  record(passGate.includes("meets the merge gate"), "both passing axes satisfy the merge gate", passGate);
+
+  // Standards fails while Spec passes: a caller's ok:true cannot turn it into an approval.
+  const standardsFail = await reviewer.call("recordReview", {
+    taskId: "tx1",
+    commit: "abcdef1",
+    ok: true,
+    reviewerSessionId: "reviewer-two-axis",
+    standards: { ok: false, findings: "app.ts:12 dead code" },
+    spec: { ok: true, findings: "requirement 1 covered" },
+  });
+  record(
+    standardsFail.includes("ok=false") && standardsFail.includes("Approval withheld: standards=FAIL spec=PASS"),
+    "standards FAIL with spec PASS stays a rejection even when the caller passes ok=true",
+    standardsFail,
+  );
+  const storedStandardsFail = await readTaskFile(dir, "tx1");
+  record(
+    storedStandardsFail.review?.ok === false &&
+      storedStandardsFail.review?.standards?.ok === false &&
+      storedStandardsFail.review?.spec?.ok === true,
+    "the per-axis rejection is stored with both axes separated",
+    JSON.stringify(storedStandardsFail.review),
+  );
+  const standardsFailGate = await head.call("canMerge", { taskId: "tx1" });
+  record(
+    standardsFailGate.includes("failed cold review on STANDARDS") &&
+      standardsFailGate.includes("STANDARDS: FAIL, SPEC: PASS"),
+    "canMerge refuses and names STANDARDS when only spec passed",
+    standardsFailGate,
+  );
+
+  // Spec fails while Standards passes: the standards pass must not approve either.
+  const specFail = await reviewer.call("recordReview", {
+    taskId: "tx1",
+    commit: "abcdef1",
+    ok: true,
+    reviewerSessionId: "reviewer-two-axis",
+    standards: { ok: true, findings: "clean: app.ts:10 matches the named shape" },
+    spec: { ok: false, findings: "requirement 2 missing: no edge-case test" },
+  });
+  record(
+    specFail.includes("ok=false") && specFail.includes("Approval withheld: standards=PASS spec=FAIL"),
+    "spec FAIL with standards PASS stays a rejection even when the caller passes ok=true",
+    specFail,
+  );
+  const specFailGate = await head.call("canMerge", { taskId: "tx1" });
+  record(
+    specFailGate.includes("failed cold review on SPEC") && specFailGate.includes("STANDARDS: PASS, SPEC: FAIL"),
+    "canMerge refuses and names SPEC when only standards passed",
+    specFailGate,
+  );
+
+  // Omitting ok derives approval from both axes, and /factory tasks shows each axis.
+  const derived = await reviewer.call("recordReview", {
+    taskId: "tx1",
+    commit: "abcdef1",
+    reviewerSessionId: "reviewer-two-axis",
+    standards: { ok: true, findings: "clean: app.ts:10 matches the named shape" },
+    spec: { ok: true, findings: "requirement 1 covered" },
+  });
+  record(derived.includes("ok=true"), "omitting ok derives approval from both passing axes", derived);
+  await head.run("factory", "tasks");
+  record(
+    head.notices.some((n) => n.includes("review ok@abcdef1 (standards=PASS, spec=PASS, reviewer-two-axis)")),
+    "/factory tasks shows both axis verdicts",
+    JSON.stringify(head.notices),
+  );
+
+  // Direct ledger forgery with a single combined ok is refused by the gate itself.
+  await durableOf(mod).updateTask(dir, "tx1", (t) => {
+    t.review = { commit: "abcdef1", ok: true, reviewerSessionId: "forged-reviewer", at: new Date().toISOString() };
+  });
+  const forgedGate = await head.call("canMerge", { taskId: "tx1" });
+  record(
+    forgedGate.includes("lacks separate Standards and Spec axis verdicts"),
+    "a forged combined-only ledger review never approves",
+    forgedGate,
+  );
+  await head.run("factory", "tasks");
+  record(
+    head.notices.some((n) => n.includes("review ok@abcdef1 (forged-reviewer)")),
+    "/factory tasks falls back cleanly for a legacy review without axes",
+    JSON.stringify(head.notices),
   );
 });
 
@@ -444,7 +628,13 @@ test("cold review refuses a reviewer session matching the commit's Factory-Autho
 
   await durableOf(mod).updateTask(dir, "tr1", (t) => {
     t.authorSessionId = null;
-    t.review = { commit: sha, ok: true, reviewerSessionId: "worker-sess-42", at: new Date().toISOString() };
+    t.review = {
+      commit: sha,
+      ok: true,
+      reviewerSessionId: "worker-sess-42",
+      at: new Date().toISOString(),
+      ...axes(),
+    };
   });
   const trailerGate = await call("canMerge", { taskId: "tr1" });
   record(
@@ -454,7 +644,7 @@ test("cold review refuses a reviewer session matching the commit's Factory-Autho
   );
 
   const coldReviewer = harness(dir, { bashResult: realBash(dir), sessionId: "cold-reviewer-99" });
-  const ok = await coldReviewer.call("recordReview", { taskId: "tr1", commit: sha, ok: true });
+  const ok = await coldReviewer.call("recordReview", { taskId: "tr1", commit: sha, ok: true, ...axes() });
   record(ok.includes("ok=true") && ok.includes("cold-reviewer-99"), "distinct cold reviewer passes trailer check", ok);
   const passGate = await call("canMerge", { taskId: "tr1" });
   record(passGate.includes(`meets the merge gate at ${sha}`), "canMerge passes with cold reviewer distinct from commit trailer author", passGate);
@@ -483,44 +673,74 @@ test("delegate reviewer returns VERDICT without factory tools and head records i
   record(
     !delegateTools.includes("recordReview") &&
       reviewerBrief.includes("VERDICT:") &&
+      reviewerBrief.includes("### STANDARDS") &&
+      reviewerBrief.includes("### SPEC") &&
+      reviewerBrief.includes("file:line") &&
       !reviewerBrief.includes("with `recordReview("),
-    "reviewer brief instructs delegate to return VERDICT without factory tools",
+    "reviewer brief instructs delegate to return a two-axis VERDICT without factory tools",
     reviewerBrief.slice(0, 200),
   );
+
+  // The reviewer's one fresh-context message carries both axes as separate sections and a
+  // per-axis VERDICT block. The head parses each axis and records both, never a single boolean.
+  const reviewMessage = ({ standards = "PASS", spec = "PASS", verify = "PASS" } = {}) =>
+    [
+      "### VERIFY",
+      `${verify} — test -f README.md passed on clean tree`,
+      "",
+      "### STANDARDS",
+      `${standards} — ${standards === "PASS" ? "clean: app.tsx:1 matches the existing shape" : "app.tsx:1 re-invents the named shape"}`,
+      "",
+      "### SPEC",
+      `${spec} — ${spec === "PASS" ? "clean: requirement 1 covered" : "requirement 2 missing: no edge-case test"}`,
+      "",
+      `VERDICT: ${verify === "PASS" && standards === "PASS" && spec === "PASS" ? "PASS" : "FAIL"}`,
+      `COMMIT: ${sha}`,
+      `VERIFY: ${verify}`,
+      `STANDARDS: ${standards}`,
+      `SPEC: ${spec}`,
+      "REASONS: simulated cold reviewer",
+      "SELF-REPORTED-ID: forged-untrusted-text",
+    ].join("\n");
+  const parseVerdict = (text) => ({
+    verdict: /^VERDICT:\s*(PASS|FAIL)\b/m.exec(text)?.[1],
+    commit: /^COMMIT:\s*([0-9a-f]{7,40})\b/m.exec(text)?.[1],
+    verify: /^VERIFY:\s*(PASS|FAIL)\b/m.exec(text)?.[1],
+    standards: /^STANDARDS:\s*(PASS|FAIL)\b/m.exec(text)?.[1],
+    spec: /^SPEC:\s*(PASS|FAIL)\b/m.exec(text)?.[1],
+  });
+  const axesFromVerdict = (parsed) => ({
+    standards: {
+      ok: parsed.standards === "PASS",
+      findings: parsed.standards === "PASS" ? "app.tsx:1 clean" : "app.tsx:1 re-invents the named shape",
+    },
+    spec: {
+      ok: parsed.spec === "PASS",
+      findings: parsed.spec === "PASS" ? "requirement 1 covered" : "requirement 2 missing",
+    },
+  });
 
   // Simulated pi-subagents single foreground dispatch result: child returns VERDICT text only;
   // trusted identity comes from dispatch result details.runId, not self-reported text.
   const dispatchResult = {
-    content: [
-      {
-        type: "text",
-        text: [
-          "VERDICT: PASS",
-          `COMMIT: ${sha}`,
-          "VERIFY: PASS — test -f README.md passed on clean tree",
-          "STANDARDS: PASS — clean",
-          "SPEC: PASS — matches brief",
-          "REASONS: All three axes pass on exact commit.",
-          "SELF-REPORTED-ID: forged-untrusted-text",
-        ].join("\n"),
-      },
-    ],
+    content: [{ type: "text", text: reviewMessage() }],
     details: {
       mode: "single",
       runId: "subagent-run-cold-9f2a",
       results: [{ agent: "delegate", exitCode: 0, sessionFile: "/tmp/sessions/cold-9f2a.jsonl" }],
     },
   };
-
-  // Parse VERDICT from reviewer message and trust dispatchResult.details.runId as reviewerSessionId.
-  const text = dispatchResult.content[0].text;
-  const verdictPass = /^VERDICT:\s*PASS\b/m.test(text);
-  const reviewedCommit = /^COMMIT:\s*([0-9a-f]{7,40})\b/m.exec(text)?.[1];
+  const parsed = parseVerdict(dispatchResult.content[0].text);
   const dispatchChildId = dispatchResult.details.runId;
   record(
-    verdictPass && reviewedCommit === sha && dispatchChildId === "subagent-run-cold-9f2a",
-    "head extracts VERDICT, commit SHA, and trusted child id from dispatch result",
-    JSON.stringify({ verdictPass, reviewedCommit, dispatchChildId }),
+    parsed.verdict === "PASS" &&
+      parsed.commit === sha &&
+      parsed.verify === "PASS" &&
+      parsed.standards === "PASS" &&
+      parsed.spec === "PASS" &&
+      dispatchChildId === "subagent-run-cold-9f2a",
+    "head extracts both axis verdicts, the commit SHA, and trusted child id from dispatch result",
+    JSON.stringify({ parsed, dispatchChildId }),
   );
 
   // Self-approval from head (omitting reviewerSessionId) or passing worker's trailer id still refuses.
@@ -536,25 +756,76 @@ test("delegate reviewer returns VERDICT without factory tools and head records i
     refusedWorker,
   );
 
-  // Head records the cold review using the trusted dispatch runId (not self-reported text).
+  // Both axes pass: approval carries both sections into the ledger.
   const recorded = await head.call("recordReview", {
     taskId: "d1proof",
-    commit: reviewedCommit,
-    ok: verdictPass,
+    commit: parsed.commit,
+    ok: parsed.standards === "PASS" && parsed.spec === "PASS",
     reviewerSessionId: dispatchChildId,
+    ...axesFromVerdict(parsed),
     summary: "Verify PASS, Standards PASS, Spec PASS",
   });
   record(
-    recorded.includes(`at ${sha}: ok=true (reviewer session ${dispatchChildId})`),
-    "head records cold review using trusted dispatch runId",
+    recorded.includes(`at ${sha}: ok=true (reviewer session ${dispatchChildId})`) &&
+      recorded.includes("### STANDARDS (PASS)") &&
+      recorded.includes("### SPEC (PASS)"),
+    "head records both passing axes with the trusted dispatch runId",
     recorded,
   );
 
   const gate = await head.call("canMerge", { taskId: "d1proof" });
   record(
     gate.includes(`Task "d1proof" meets the merge gate at ${sha}`) && gate.includes(dispatchChildId),
-    "canMerge passes after head records delegate verdict with dispatch runId",
+    "canMerge passes after head records both delegate axes with dispatch runId",
     gate,
+  );
+
+  // Standards fail while Spec passes: the pass on Spec must not approve.
+  const standardsFail = parseVerdict(reviewMessage({ standards: "FAIL" }));
+  const standardsFailRecorded = await head.call("recordReview", {
+    taskId: "d1proof",
+    commit: standardsFail.commit,
+    ok: standardsFail.standards === "PASS" && standardsFail.spec === "PASS",
+    reviewerSessionId: "subagent-run-cold-standards",
+    ...axesFromVerdict(standardsFail),
+  });
+  record(
+    standardsFailRecorded.includes("ok=false") &&
+      standardsFailRecorded.includes("### STANDARDS (FAIL)") &&
+      standardsFailRecorded.includes("### SPEC (PASS)"),
+    "standards FAIL while spec PASS records a rejection with both axes separated",
+    standardsFailRecorded,
+  );
+  const standardsFailGate = await head.call("canMerge", { taskId: "d1proof" });
+  record(
+    standardsFailGate.includes("failed cold review on STANDARDS") &&
+      standardsFailGate.includes("STANDARDS: FAIL, SPEC: PASS"),
+    "canMerge refuses and names STANDARDS when only the spec axis passed",
+    standardsFailGate,
+  );
+
+  // Spec fail while Standards passes: the pass on Standards must not approve.
+  const specFail = parseVerdict(reviewMessage({ spec: "FAIL" }));
+  const specFailRecorded = await head.call("recordReview", {
+    taskId: "d1proof",
+    commit: specFail.commit,
+    ok: specFail.standards === "PASS" && specFail.spec === "PASS",
+    reviewerSessionId: "subagent-run-cold-spec",
+    ...axesFromVerdict(specFail),
+  });
+  record(
+    specFailRecorded.includes("ok=false") &&
+      specFailRecorded.includes("### STANDARDS (PASS)") &&
+      specFailRecorded.includes("### SPEC (FAIL)"),
+    "spec FAIL while standards PASS records a rejection with both axes separated",
+    specFailRecorded,
+  );
+  const specFailGate = await head.call("canMerge", { taskId: "d1proof" });
+  record(
+    specFailGate.includes("failed cold review on SPEC") &&
+      specFailGate.includes("STANDARDS: PASS, SPEC: FAIL"),
+    "canMerge refuses and names SPEC when only the standards axis passed",
+    specFailGate,
   );
 });
 
@@ -632,7 +903,7 @@ test("architecture merges need a per-task plan and a cold review", async () => {
 
   await call("planVerdict", { taskId: "arch1", size: "architecture", why: "rewrite" });
   await call("setStatus", { taskId: "arch1", status: "reviewing", commit: "abcdef1" });
-  await call("recordReview", { taskId: "arch1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-arch" });
+  await call("recordReview", { taskId: "arch1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-arch", ...axes() });
 
   const noPlan = await call("mergeTask", { taskId: "arch1" });
   record(
@@ -721,7 +992,7 @@ test("no mutating tool writes a JSON task tree", async () => {
   await call("planVerdict", { taskId: "json0", size: "small", why: "durable only" });
   await call("setStatus", { taskId: "json0", status: "reviewing", commit: "abcdef1" });
   await call("runCheck", { taskId: "json0" });
-  await call("recordReview", { taskId: "json0", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-json0" });
+  await call("recordReview", { taskId: "json0", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-json0", ...axes() });
   await call("canMerge", { taskId: "json0" });
   await call("mergeTask", { taskId: "json0" });
   await call("cleanupTask", { taskId: "json0" });
@@ -767,7 +1038,7 @@ test("each factory task owns a durable task that settles with it", async () => {
 
   await call("setStatus", { taskId: "anch1", status: "reviewing", commit: "abcdef1" });
   await call("runCheck", { taskId: "anch1" });
-  await call("recordReview", { taskId: "anch1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-anch" });
+  await call("recordReview", { taskId: "anch1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-anch", ...axes() });
   await call("mergeTask", { taskId: "anch1" });
   const settled = await waitForAnchor(dir, "anch1", "terminal");
   record(settled.status === "terminal", "merging the factory task settles its anchor", JSON.stringify(settled.state));
@@ -799,7 +1070,7 @@ test("the store reopens in a second process with the same task, cold review and 
   await call("planVerdict", { taskId: "s2p", size: "small", why: "second process" });
   await call("setStatus", { taskId: "s2p", status: "reviewing", commit: "abcdef1" });
   await call("runCheck", { taskId: "s2p" });
-  await call("recordReview", { taskId: "s2p", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-s2p" });
+  await call("recordReview", { taskId: "s2p", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-s2p", ...axes() });
   await waitForAnchor(dir, "s2p", "sleeping");
 
   const res = spawnSync(process.execPath, [PROBE, "read", dir, "s2p"], { encoding: "utf8", env: cleanEnv() });
@@ -948,10 +1219,10 @@ test("merge gate needs passing check and cold review on the exact commit", async
   const noReview = await call("mergeTask", { taskId: "m1" });
   record(noReview.includes("lacks a cold review verdict at abcdef1"), "merge blocked without a cold review", noReview);
 
-  const stale = await call("recordReview", { taskId: "m1", commit: "1234567", ok: true, reviewerSessionId: "reviewer-m1" });
+  const stale = await call("recordReview", { taskId: "m1", commit: "1234567", ok: true, reviewerSessionId: "reviewer-m1", ...axes() });
   record(stale.includes("has no passing check at 1234567"), "recordReview refuses ok=true on an unchecked commit", stale);
 
-  const review = await call("recordReview", { taskId: "m1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-m1" });
+  const review = await call("recordReview", { taskId: "m1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-m1", ...axes() });
   record(review.includes("Recorded cold review"), "cold review recorded on exact commit", review);
 
   // New commit invalidates both check and review.
@@ -976,7 +1247,7 @@ test("a merge is refused when the commit never reached the base branch", async (
   });
   await call("planVerdict", { taskId: "base1", size: "small", why: "one file" });
   await call("setStatus", { taskId: "base1", status: "reviewing", commit: "abcdef1" });
-  await call("recordReview", { taskId: "base1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-base1" });
+  await call("recordReview", { taskId: "base1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-base1", ...axes() });
 
   const refused = await call("mergeTask", { taskId: "base1" });
   record(
@@ -1003,6 +1274,7 @@ test("a task created before the check was configured is refused for the check", 
     commit: "abcdef1",
     ok: true,
     reviewerSessionId: "reviewer-leg",
+    ...axes(),
   });
   record(
     refused.startsWith("Refused: ") && refused.includes("has no passing check at abcdef1"),
@@ -1022,7 +1294,7 @@ test("the merge gate itself re-reads the check, so an old review cannot bypass i
   await call("planVerdict", { taskId: "bk1", size: "small", why: "predates the check" });
   await call("setStatus", { taskId: "bk1", status: "reviewing", commit: "abcdef1" });
 
-  const review = await call("recordReview", { taskId: "bk1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-bk1" });
+  const review = await call("recordReview", { taskId: "bk1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-bk1", ...axes() });
   record(review.includes('Recorded cold review for "bk1"'), "a review without a configured check still lands", review);
 
   withCheck(dir);
@@ -1044,7 +1316,7 @@ test("the task listing names the missing check", async () => {
   await call("planVerdict", { taskId: "ls0", size: "small", why: "listing the closed one" });
   await call("setStatus", { taskId: "ls0", status: "reviewing", commit: "abcdef1" });
   await call("runCheck", { taskId: "ls0" });
-  await call("recordReview", { taskId: "ls0", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-ls0" });
+  await call("recordReview", { taskId: "ls0", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-ls0", ...axes() });
   await call("mergeTask", { taskId: "ls0" });
 
   const before = JSON.stringify(await readLedgerFile(dir));
@@ -1381,10 +1653,10 @@ test("factory tasks lists what each task still needs", async () => {
   fs.mkdirSync(emptyLane, { recursive: true });
   await call("planVerdict", { taskId: "arch1", size: "architecture", why: "listing" });
   await call("setStatus", { taskId: "arch1", status: "reviewing", commit: "abcdef1234" });
-  await call("recordReview", { taskId: "arch1", commit: "abcdef1234", ok: true, reviewerSessionId: "reviewer-arch1" });
+  await call("recordReview", { taskId: "arch1", commit: "abcdef1234", ok: true, reviewerSessionId: "reviewer-arch1", ...axes() });
   await call("planVerdict", { taskId: "done1", size: "small", why: "listing" });
   await call("setStatus", { taskId: "done1", status: "reviewing", commit: "fedcba9876" });
-  await call("recordReview", { taskId: "done1", commit: "fedcba9876", ok: true, reviewerSessionId: "reviewer-done1" });
+  await call("recordReview", { taskId: "done1", commit: "fedcba9876", ok: true, reviewerSessionId: "reviewer-done1", ...axes() });
 
   const before = JSON.stringify(await readLedgerFile(dir));
   await run("factory", "tasks");
@@ -1478,7 +1750,7 @@ test("cold review ok=true is refused until a configured check passes", async () 
   withCheck(dir);
   const { call } = harness(dir, { sessionId: "author-gv1", bashResult: checkStub() });
   await call("planVerdict", { taskId: "gv1", size: "small", why: "probe" });
-  const refused = await call("recordReview", { taskId: "gv1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv1" });
+  const refused = await call("recordReview", { taskId: "gv1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv1", ...axes() });
   record(
     refused.includes("no passing check at abcdef1") && refused.includes('runCheck("gv1")'),
     "cold review refused when a check is configured and nothing ran",
@@ -1494,7 +1766,7 @@ test("a check on another commit does not satisfy cold review for this one", asyn
   const { call } = harness(dir, { sessionId: "author-gv2", bashResult: checkStub({ commit: "1234567" }) });
   await call("planVerdict", { taskId: "gv2", size: "small", why: "probe" });
   await call("runCheck", { taskId: "gv2" });
-  const refused = await call("recordReview", { taskId: "gv2", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv2" });
+  const refused = await call("recordReview", { taskId: "gv2", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv2", ...axes() });
   record(refused.includes("no passing check at abcdef1"), "a passing run on another commit is not this commit", refused);
 });
 
@@ -1504,9 +1776,11 @@ test("a passing check at the commit allows the cold review verdict", async () =>
   const { call } = harness(dir, { sessionId: "author-gv3", bashResult: checkStub({ commit: "abcdef1" }) });
   await call("planVerdict", { taskId: "gv3", size: "small", why: "probe" });
   await call("runCheck", { taskId: "gv3" });
-  const ok = await call("recordReview", { taskId: "gv3", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv3" });
+  const ok = await call("recordReview", { taskId: "gv3", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv3", ...axes() });
   record(
-    ok === 'Recorded cold review for "gv3" at abcdef1: ok=true (reviewer session reviewer-gv3).',
+    ok.startsWith('Recorded cold review for "gv3" at abcdef1: ok=true (reviewer session reviewer-gv3).') &&
+      ok.includes("### STANDARDS (PASS)") &&
+      ok.includes("### SPEC (PASS)"),
     "a passing check at the same commit allows the cold review",
     ok,
   );
@@ -1517,7 +1791,7 @@ test("no configured check lets the cold review verdict satisfy the gate", async 
   const { call } = harness(dir, { sessionId: "author-gv4" });
   await call("planVerdict", { taskId: "gv4", size: "small", why: "probe" });
   await call("setStatus", { taskId: "gv4", status: "reviewing", commit: "abcdef1" });
-  const ok = await call("recordReview", { taskId: "gv4", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv4" });
+  const ok = await call("recordReview", { taskId: "gv4", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv4", ...axes() });
   record(
     ok.includes("Recorded cold review") && ok.includes("reviewer-gv4"),
     "an unchecked scope allows the cold review verdict",
@@ -1727,7 +2001,7 @@ test("the lane records its base and mergeTask verifies that base", async () => {
   const check = await call("runCheck", { taskId: "basegit" });
   record(check.includes("passed") && check.includes(`in ${lane} on`), "runCheck measures the lane branch tip", check);
   record(check.includes("tree clean"), "the lane is clean at the checked commit", check);
-  await call("recordReview", { taskId: "basegit", commit: laneTip, ok: true, reviewerSessionId: "reviewer-basegit" });
+  await call("recordReview", { taskId: "basegit", commit: laneTip, ok: true, reviewerSessionId: "reviewer-basegit", ...axes() });
 
   const gate = await call("canMerge", { taskId: "basegit" });
   record(
@@ -1829,7 +2103,7 @@ test("cleanupTask deletes a surviving remote lane branch after merge and preserv
   await call("planVerdict", { taskId: "remote-merged", size: "small", why: "remote cleanup proof" });
   await call("setStatus", { taskId: "remote-merged", status: "reviewing", commit: tip, authorSessionId: "author-rm1" });
   await call("runCheck", { taskId: "remote-merged" });
-  await call("recordReview", { taskId: "remote-merged", commit: tip, ok: true, reviewerSessionId: "reviewer-rm1" });
+  await call("recordReview", { taskId: "remote-merged", commit: tip, ok: true, reviewerSessionId: "reviewer-rm1", ...axes() });
 
   // Simulate `gh pr merge <N> --merge` WITHOUT `--delete-branch`, followed by `git pull` on base:
   // the lane worktree is still checked out, so merging on remote + pulling base succeeds cleanly,
@@ -1883,7 +2157,7 @@ test("cleanupTask deletes a surviving remote lane branch after merge and preserv
   await call("planVerdict", { taskId: "remote-gone", size: "small", why: "already deleted remote" });
   await call("setStatus", { taskId: "remote-gone", status: "reviewing", commit: tip2, authorSessionId: "author-rm2" });
   await call("runCheck", { taskId: "remote-gone" });
-  await call("recordReview", { taskId: "remote-gone", commit: tip2, ok: true, reviewerSessionId: "reviewer-rm2" });
+  await call("recordReview", { taskId: "remote-gone", commit: tip2, ok: true, reviewerSessionId: "reviewer-rm2", ...axes() });
   runGit(merger, ["fetch", "-q", "origin"]);
   runGit(merger, ["merge", "--no-ff", "-q", "origin/factory/remote-gone", "-m", "Merge PR #2"]);
   runGit(merger, ["push", "-q", "origin", "main"]);
@@ -2537,9 +2811,11 @@ test("short and full SHAs canonicalise to the same commit across setStatus, runC
   const afterCheck = await readTaskFile(dir, "sha1");
   record(afterCheck.check?.commit === fullSha, "runCheck stores canonical full SHA", afterCheck.check?.commit);
 
-  const revOut = await call("recordReview", { taskId: "sha1", commit: shortSha7, ok: true, reviewerSessionId: "reviewer-sha1" });
+  const revOut = await call("recordReview", { taskId: "sha1", commit: shortSha7, ok: true, reviewerSessionId: "reviewer-sha1", ...axes() });
   record(
-    revOut === `Recorded cold review for "sha1" at ${fullSha}: ok=true (reviewer session reviewer-sha1).`,
+    revOut.startsWith(`Recorded cold review for "sha1" at ${fullSha}: ok=true (reviewer session reviewer-sha1).`) &&
+      revOut.includes("### STANDARDS (PASS)") &&
+      revOut.includes("### SPEC (PASS)"),
     "recordReview accepts short SHA against runCheck's canonical SHA and prints canonical SHA",
     revOut,
   );
@@ -2563,9 +2839,11 @@ test("short and full SHAs canonicalise to the same commit across setStatus, runC
   await call("planVerdict", { taskId: "sha2", size: "small", why: "sha reverse canonicalisation" });
   await call("setStatus", { taskId: "sha2", status: "verifying", commit: fullSha2 });
   await call("runCheck", { taskId: "sha2" });
-  const rev2 = await call("recordReview", { taskId: "sha2", commit: shortSha2, ok: true, reviewerSessionId: "reviewer-sha2" });
+  const rev2 = await call("recordReview", { taskId: "sha2", commit: shortSha2, ok: true, reviewerSessionId: "reviewer-sha2", ...axes() });
   record(
-    rev2 === `Recorded cold review for "sha2" at ${fullSha2}: ok=true (reviewer session reviewer-sha2).`,
+    rev2.startsWith(`Recorded cold review for "sha2" at ${fullSha2}: ok=true (reviewer session reviewer-sha2).`) &&
+      rev2.includes("### STANDARDS (PASS)") &&
+      rev2.includes("### SPEC (PASS)"),
     "reverse direction: recordReview with short SHA canonicalises to full SHA",
     rev2,
   );
@@ -4202,6 +4480,7 @@ test("same-turn parallel recordReview and canMerge sees the committed cold revie
       commit: sha,
       ok: true,
       reviewerSessionId: "reviewer-race1",
+      ...axes(),
       summary: "Standards PASS, Spec PASS, Verify PASS",
     }),
     call("canMerge", { taskId: "race-rev" }),
@@ -4236,7 +4515,7 @@ test("same-turn parallel mergeTask and cleanupTask sees merged state and removes
   await call("planVerdict", { taskId: "race-mc", size: "small", why: "parallel merge/cleanup race" });
   await call("setStatus", { taskId: "race-mc", status: "reviewing", commit: sha });
   await call("runCheck", { taskId: "race-mc" });
-  await call("recordReview", { taskId: "race-mc", commit: sha, ok: true, reviewerSessionId: "reviewer-race2" });
+  await call("recordReview", { taskId: "race-mc", commit: sha, ok: true, reviewerSessionId: "reviewer-race2", ...axes() });
   // Land the commit on main before calling mergeTask + cleanupTask in parallel.
   runGit(dir, ["merge", "--ff-only", sha]);
 
@@ -4280,7 +4559,7 @@ test("same-turn parallel mergeTask and cleanupTask sees merged state and removes
   await h2.call("planVerdict", { taskId: "race-cm", size: "small", why: "reverse order merge/cleanup" });
   await h2.call("setStatus", { taskId: "race-cm", status: "reviewing", commit: sha2 });
   await h2.call("runCheck", { taskId: "race-cm" });
-  await h2.call("recordReview", { taskId: "race-cm", commit: sha2, ok: true, reviewerSessionId: "reviewer-race3" });
+  await h2.call("recordReview", { taskId: "race-cm", commit: sha2, ok: true, reviewerSessionId: "reviewer-race3", ...axes() });
   runGit(dir2, ["merge", "--ff-only", sha2]);
 
   const [cleanFirst, mergeSecond] = await Promise.all([
