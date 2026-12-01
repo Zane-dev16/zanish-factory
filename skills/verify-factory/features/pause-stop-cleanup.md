@@ -32,8 +32,8 @@ lanes.
 Preconditions:
 
 - Dispatched task with its own lane visible in `git worktree list` (`ensureWorktree(taskId)`).
-- Herdr pane open for live runs (`herdr pane split`, `herdr agent start --kind pi` with a unique
-  agent name). Requires `HERDR_ENV=1` and the `herdr` skill read first.
+- An interactive Pi session (plain terminal or a dedicated multiplexer pane such as `tmux`;
+  when running under optional `herdr` with `HERDR_ENV=1`, start a uniquely named pane).
 
 - **Pause.** Call `setStatus(taskId, "paused")`. Expect `Task "<id>" paused at event-N ...`;
   `git worktree list` still shows the lane, `/factory tasks` still reports `lane present`, and
@@ -54,7 +54,7 @@ Preconditions:
   branch so unmerged work is not destroyed.
 - **Mode off is not cleanup.** `/factory stop` prints nothing about the task and leaves the lane
   in place; only `cleanupTask` removes it.
-- **Proof.** Save before/after `git worktree list` and a herdr pane transcript under
+- **Proof.** Save before/after `git worktree list` and the terminal/session transcript under
   `.pi/factory/verify/<UTC-stamp>/pause-stop-cleanup/`.
 
 ## Gotchas

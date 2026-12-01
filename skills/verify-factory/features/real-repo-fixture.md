@@ -1,12 +1,20 @@
 # Real-repo fixture
 
-Optional live round trip against `Zane-dev16/factory-verify-fixture` (private). Clone it, run a
-factory task on it through the factory-owned lane, and merge only through `canMerge` into
-`mergeTask`.
+Optional live GitHub round trip against any scratch repository you own. Clone it, run a factory
+task on it through the factory-owned lane, open and merge a PR, and confirm cleanup.
+
+## Requirements for the fixture repo
+
+Supply any throwaway GitHub repository you own via `FIXTURE_REPO=<owner>/<repo>` (or
+`FACTORY_VERIFY_FIXTURE=<owner>/<repo>` for `doctor.sh`). The repo needs:
+
+- a `README.md` and at least one directory (so repo inspection sees real structure);
+- a default branch (`main` or `master`) you can open PRs against;
+- `gh` authenticated (`gh auth status`) with push and PR-merge rights on `$FIXTURE_REPO`.
 
 ## Sub-features
 
-- `fixture-clone` clones `git@github.com:Zane-dev16/factory-verify-fixture.git` to a temp dir.
+- `fixture-clone` clones `$FIXTURE_REPO` into a fresh temp dir.
 - `fixture-dispatch` runs `/setup-factory` in the clone, turns factory mode on with `/factory`,
   then sends a small request as a normal message.
 - `fixture-worktree` opens the task lane with `ensureWorktree(taskId)` at
@@ -25,16 +33,30 @@ factory task on it through the factory-owned lane, and merge only through `canMe
 
 Preconditions:
 
-- `gh` authed and repo visible: `gh repo view Zane-dev16/factory-verify-fixture --json visibility`.
-  Reachability needs network access to `api.github.com` and access to the private fixture repo;
-  `skills/verify-factory/scripts/doctor.sh` prints
-  `warn: fixture repo unreachable (offline or no auth); skipping live check` when unavailable,
-  and the live part is then `verified-unreachable`, not failing.
-- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including 568+ behavioral
-  assertions; 3 clean-clone skips on an unconfigured clone).
+- Export your scratch repo slug:
+  ```bash
+  export FIXTURE_REPO="<owner>/<repo>"
+  ```
+- `gh` installed, authenticated, and able to see the repo:
+  ```bash
+  gh auth status
+  gh repo view "$FIXTURE_REPO" --json nameWithOwner,visibility,defaultBranchRef
+  ```
+  `skills/verify-factory/scripts/doctor.sh "$FIXTURE_REPO"` (or with
+  `FACTORY_VERIFY_FIXTURE="$FIXTURE_REPO"`) checks this automatically and warns cleanly when
+  `gh` is absent, unauthenticated, or offline; in that case the live part is
+  `verified-unreachable`, not failing.
+- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed`.
 
-- **Clone.** Run `gh repo clone Zane-dev16/factory-verify-fixture` (SSH) into a temp dir, then
-  `/setup-factory` inside it.
+Steps:
+
+- **Clone.** Clone `$FIXTURE_REPO` into a temp dir and initialize the factory inside it:
+  ```bash
+  TMP_FIXTURE="$(mktemp -d /tmp/factory-fixture-XXXXXX)"
+  gh repo clone "$FIXTURE_REPO" "$TMP_FIXTURE/repo"
+  cd "$TMP_FIXTURE/repo"
+  ```
+  Then run `/setup-factory` inside `$TMP_FIXTURE/repo`.
 - **Dispatch.** Run `/factory` bare to turn mode on, then send the request as a normal message.
   `/factory <text>` only answers
   `Factory mode on. Send that as a normal message, not as a command argument.`
@@ -50,11 +72,13 @@ Preconditions:
   Confirm a single combined `ok: true` approval without axes, and an omitted `ok`, are both
   refused. Also confirm `canMerge` blocks paused, abandoned, merged, missing verdict, stale
   reviews, and blockers.
-- **Merge.** Perform the merge into the base branch (avoid `gh pr merge --delete-branch` while
-  the lane worktree is still checked out, because git refuses to delete a branch in use by a
-  worktree; let `cleanupTask` delete the local and remote branches instead), pull the base
-  branch, then call `mergeTask(taskId)`. It refuses while the commit is not on the base branch
-  and returns `meets the merge gate at <sha>` once it is.
+- **Merge.** Open a PR with `gh pr create --repo "$FIXTURE_REPO" ...` (or from the lane checkout),
+  then merge into the base branch without `--delete-branch` (e.g.
+  `gh pr merge <N> --repo "$FIXTURE_REPO" --merge`) — avoid `--delete-branch` while the lane
+  worktree is still checked out, because git refuses to delete a branch in use by a worktree; let
+  `cleanupTask` delete the local and remote branches instead. Pull the base branch, then call
+  `mergeTask(taskId)`. It refuses while the commit is not on the base branch and returns
+  `meets the merge gate at <sha>` once it is.
 - **Cleanup.** After `mergeTask` (same-turn `mergeTask` + `cleanupTask` is serialised per scope;
   reverse-order `cleanupTask` before `mergeTask` refuses cleanly without partial removal), call
   `cleanupTask(taskId)` with no path. Confirm `git worktree list` drops the lane, `git branch -a`
@@ -65,11 +89,11 @@ Preconditions:
   reviewer session, and record the head tool-call count between the last build commit and merge.
 - **Proof.** Save clone log, the repo's own test output, `git worktree list`, `/factory tasks`,
   `gh pr status`, `git ls-remote origin`, and gate output under
-  `.pi/factory/verify/<UTC-stamp>/real-repo-fixture/`.
+  `.pi/factory/verify/<UTC-stamp>/real-repo-fixture/`. Remove `$TMP_FIXTURE` after archiving proof.
 
 ## Gotchas
 
 - One writer per lane only; shared worktrees conflict.
-- Network or auth failure (or lack of access to the private fixture repo) skips the live part;
-  the static and behavioral gate still proves the engine logic.
+- Network, auth failure, or missing `gh` skips the live part; the static and behavioral gate still
+  proves the engine logic.
 - Never merge on a red `verify-factory.sh`.

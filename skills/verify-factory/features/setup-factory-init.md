@@ -74,9 +74,9 @@ Preconditions:
   `/setup-factory` refuses with
   `Prerequisite check failed: Missing prerequisite: the "subagent" tool is not installed...` and
   writes nothing.
-- A UI host asks `Use this flow?` with a `Core:` and `Optional:` body before writing. Headless
-  print mode skips it and prints `No UI here, taking the full proposal.`. Under herdr,
-  `agent prompt --wait` reports stalled until you confirm with
-  `herdr agent send-keys <name> enter`. Herdr requires `HERDR_ENV=1`.
+- A UI host asks `Use this flow?` with a `Core:` and `Optional:` body before writing — confirm
+  the interactive TTY prompt (Enter) to proceed. Headless print mode skips it and prints
+  `No UI here, taking the full proposal.`. (If automating an interactive TUI with an optional
+  multiplexer such as `tmux` or `herdr`, send Enter to confirm the prompt.)
 - `Factory created` without the `Flow:` list is incomplete output.
 - Config written outside cwd scope (wrong directory) invalidates the run.

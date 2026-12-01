@@ -1,8 +1,37 @@
 #!/usr/bin/env bash
 # Read-only preflight: extension present, runtime/hooks status, gate green, no stray worktrees.
 # Cwd-independent: resolves the factory package root from this script's location.
+# Usage: doctor.sh [--fixture <owner/repo> | <owner/repo>]
+# Optional env: FACTORY_VERIFY_FIXTURE=<owner/repo> (falls back to origin GitHub remote if unset).
 set -u
 fail=0
+FIXTURE_REPO="${FACTORY_VERIFY_FIXTURE:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --fixture)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "FAIL: --fixture requires an <owner>/<repo> argument" >&2
+        exit 2
+      fi
+      FIXTURE_REPO="$2"
+      shift 2
+      ;;
+    --fixture=*)
+      FIXTURE_REPO="${1#--fixture=}"
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--fixture <owner/repo> | <owner/repo>]"
+      echo "Env:   FACTORY_VERIFY_FIXTURE=<owner/repo>"
+      exit 0
+      ;;
+    *)
+      FIXTURE_REPO="$1"
+      shift
+      ;;
+  esac
+done
+
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG_ROOT="$(cd "$HERE/../../.." && pwd)"
 EXT="$PKG_ROOT/extensions/factory.ts"
@@ -56,15 +85,29 @@ else
 fi
 
 echo "--- fixture repo ---"
-if command -v gh >/dev/null 2>&1 && gh auth status 2>&1; then
-  echo "ok: gh authed"
-  if gh repo view Zane-dev16/factory-verify-fixture --json visibility 2>&1; then
-    echo "ok: fixture repo visible"
-  else
-    echo "warn: fixture repo unreachable (offline or no auth); skipping live check"
+FIXTURE_SOURCE="param/env"
+if [ -z "$FIXTURE_REPO" ] && git -C "$PKG_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  REMOTE_URL="$(git -C "$PKG_ROOT" remote get-url origin 2>/dev/null || true)"
+  if [ -n "$REMOTE_URL" ]; then
+    FIXTURE_REPO="$(printf '%s' "$REMOTE_URL" | sed -nE 's#^(https?://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+)$#\2#p')"
+    FIXTURE_REPO="${FIXTURE_REPO%.git}"
+    FIXTURE_SOURCE="git remote origin"
   fi
+fi
+
+if ! command -v gh >/dev/null 2>&1; then
+  echo "warn: gh CLI not installed; install GitHub CLI (gh) and run 'gh auth login' to check live fixture repos"
+elif [ -z "$FIXTURE_REPO" ]; then
+  echo "skip: no fixture repo configured (pass --fixture <owner/repo>, set FACTORY_VERIFY_FIXTURE, or configure a GitHub origin remote)"
+elif ! gh auth status >/dev/null 2>&1; then
+  echo "warn: gh is not authenticated (run 'gh auth login'); skipping live check for $FIXTURE_REPO"
 else
-  echo "warn: gh unavailable or not authed; skipping live fixture check"
+  echo "ok: gh authed"
+  if gh repo view "$FIXTURE_REPO" --json visibility >/dev/null 2>&1; then
+    echo "ok: repo $FIXTURE_REPO visible (from $FIXTURE_SOURCE)"
+  else
+    echo "warn: repo $FIXTURE_REPO unreachable (offline, missing, or no access); skipping live check"
+  fi
 fi
 
 exit "$fail"

@@ -5,7 +5,7 @@ and optional live fixture round trip. Start isolated (temp dir per instance for 
 `bash skills/verify-factory/scripts/doctor.sh`, then follow the relevant feature file.
 
 Isolation: separate temp dirs each hold their own `.pi/factory.json`. Shared cwd does not
-isolate. One writer per worktree. Unique herdr pane names.
+isolate. One writer per worktree. Use separate terminal/multiplexer panes per instance.
 
 Proof goes to `.pi/factory/verify/<UTC-stamp>/` (gitignored by `.pi/` and excluded from
 `runCheck` dirty detection) and survives cleanup.
@@ -28,5 +28,5 @@ Proof goes to `.pi/factory/verify/<UTC-stamp>/` (gitignored by `.pi/` and exclud
   native subagent dispatch, lanes, cold-review separation, `canMerge`, and `mergeTask`.
 - [Pause versus stop and cleanup](./pause-stop-cleanup.md) covers worktree removal and state
   release.
-- [Real-repo fixture](./real-repo-fixture.md) covers the optional live round trip on
-  `Zane-dev16/factory-verify-fixture`.
+- [Real-repo fixture](./real-repo-fixture.md) covers the optional live GitHub round trip on a
+  user-supplied scratch repo (`FACTORY_VERIFY_FIXTURE=<owner>/<repo>`).

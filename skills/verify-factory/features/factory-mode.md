@@ -29,8 +29,8 @@ pi -p --no-session "/factory tasks" 2>&1 | tail -n 1
 
 Factory messages go to stderr in print mode; keep stderr and take the tail line. Bare `/factory`
 in a configured workspace toggles mode; only use it in an unconfigured temp dir, where it prints
-`No factory found in this directory.` and writes nothing factory-owned. The host may create
-`.pi-lens-probe-home/` probe logs in the cwd.
+`No factory found in this directory.` and writes nothing factory-owned (other optional Pi
+extensions installed on your host may still write their own probe/log directories in the cwd).
 
 **How to drive the tool surface.** Use `scripts/verify-tools.mjs`; it calls the real handlers
 against dummy repos. Useful cases to grep:

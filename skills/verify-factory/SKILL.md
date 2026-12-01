@@ -45,12 +45,12 @@ No daemon. Pick the launch that matches the evidence you need.
   print mode (stdout is empty); do not discard stderr, and take the tail lines since host
   extensions may print warnings first. Slash commands cannot start a follow-up turn in print
   mode, so `/setup-factory` ends with the task-zero marker instead of running task zero.
-- **Interactive / live TUI:** plain `pi` (add `--approve` / `-a` per `pi --help` when a trust
-  prompt appears). Live TUI driving via Herdr needs `HERDR_ENV=1` and the `herdr` skill read
-  first; without it, stay in print mode and say so.
+- **Interactive / live TUI:** plain `pi` in a terminal or any multiplexer (e.g. `tmux`, or
+  optional `herdr` when `HERDR_ENV=1` is set; add `--approve` / `-a` per `pi --help` when a
+  trust prompt appears). Without an interactive TTY, stay in print mode and say so.
 - **Isolate with temp dirs:** copy the repo or run in `mktemp -d`, never share one cwd between
-  instances (state is keyed by cwd, config is a single file). One writer per lane. Herdr panes
-  need unique names per instance.
+  instances (state is keyed by cwd, config is a single file). One writer per lane. Keep separate
+  terminals/panes (with unique names when using a multiplexer) per instance.
 - **Built-in `bash` tool:** `-ne` and a narrow `-t` allowlist remove `bash`, so
   `ctx.executeTool("bash")` stops working and `runCheck` reports that the check did not run.
   Allowlist `bash` next to the factory tools when driving that surface.
@@ -113,9 +113,9 @@ from this skill directory). Read-only preflight that checks:
   and 568+ behavioral cases; on an unconfigured clean clone: 3 honest clean-clone `SKIP` lines
   plus the full static + behavioral suite);
 - `git worktree list` for stray worktrees;
-- optional `gh` auth and `Zane-dev16/factory-verify-fixture` visibility (warn-only:
-  `warn: fixture repo unreachable` means the live round trip is unavailable, not that the
-  extension is broken).
+- optional `gh` auth and fixture repo visibility when `FACTORY_VERIFY_FIXTURE=<owner>/<repo>`
+  (or a `--fixture` argument) is supplied (warn-only: `warn: fixture repo unreachable` or
+  skipped when unset means the live round trip was not checked, not that the extension is broken).
 
 Read it before driving:
 
@@ -199,8 +199,9 @@ parallel-safe (`mkdtemp` per case).
   `canMerge`, or `mergeTask` + `cleanupTask`) observe earlier writes in arrival order rather than
   racing; reverse-order `cleanupTask` before `mergeTask` refuses cleanly without destroying the
   lane or skipping branch deletion.
-- **Live TUI:** `herdr pane split`, `herdr agent start --kind pi`, `herdr agent prompt`,
-  `herdr agent wait`, `herdr agent read` (or `herdr pane read`).
+- **Live TUI:** start `pi` in an interactive terminal or multiplexer pane (e.g. `tmux`; if
+  running inside optional `herdr` with `HERDR_ENV=1`, drive it with `herdr` pane/agent commands)
+  and capture the session transcript.
 - **Known-good baseline:** archive `HEAD` into a temp enclosing repo with `.pi/factory.json`,
   run `npm install --no-audit --no-fund`, wire hooks with `scripts/install-hooks.sh`, commit
   with the recorded identity, and run `bash scripts/verify-factory.sh`. See `features/gate.md`.
@@ -217,7 +218,7 @@ Per-feature drive recipes and end states live in `features/`:
 - `features/head-dispatch-merge-gate.md` — head prompt, direct subagent dispatch, lanes,
   `canMerge`, and `mergeTask`.
 - `features/pause-stop-cleanup.md` — pause vs stop (`abandoned`) vs `cleanupTask`.
-- `features/real-repo-fixture.md` — live round trip on `Zane-dev16/factory-verify-fixture`.
+- `features/real-repo-fixture.md` — parameterised live GitHub round trip on any scratch repo you own.
 
 ## Evidence
 
@@ -228,7 +229,7 @@ Capture per run:
 
 - the exact command and cwd;
 - `git rev-parse HEAD` and the branch;
-- exit code and full stdout/stderr (or terminal / herdr pane transcript for live runs);
+- exit code and full stdout/stderr (or terminal / multiplexer transcript for live runs);
 - `git status --porcelain --untracked-files=no -- . ':(exclude).pi'` (must be empty for a
   commit-proving check);
 - for the gate: the final `N passed, M failed` line plus `grep '^FAIL\|^XFAIL\|^SKIP'`. A `SKIP`
@@ -242,7 +243,7 @@ Report feature ID and entry point with each artifact, and confirm evidence survi
 
 ## Cleanup
 
-- Kill only what you started; never kill by process name. Close any herdr panes you opened.
+- Kill only what you started; never kill by process name. Close any terminal/multiplexer panes you opened.
 - **Merge-and-cleanup ordering:** never pass `--delete-branch` to `gh pr merge` while the lane
   worktree is still checked out (git exits 1 trying to delete a branch checked out in a worktree
   and breaks chained `&& git pull`). Instead, run in order: (1) `gh pr merge <N> --merge`
@@ -254,8 +255,8 @@ Report feature ID and entry point with each artifact, and confirm evidence survi
   `git worktree remove <path> --force` only for a lane you created by hand in a simulation. Never
   remove another task's lane.
 - Delete temp dirs you created (`/tmp/factory-baseline`, `/tmp/factory-verify-*`,
-  `/tmp/pi-verify-*`, `.pi-lens-probe-home/`, and any artifact dirs `verify-tools.mjs` left on
-  failure).
+  `/tmp/pi-verify-*`, and any artifact dirs `verify-tools.mjs` or optional host extensions left
+  behind on failure).
 - If you re-pointed `core.hooksPath` at a lane, restore the surviving checkout with
   `bash <main>/scripts/install-hooks.sh <repo...>`.
 - Do not commit evidence; `.pi/` stays untracked. Confirm proof survives in
