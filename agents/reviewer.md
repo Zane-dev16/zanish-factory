@@ -68,4 +68,4 @@ A pass on one axis and a fail on the other is expected and useful: state each ax
 
 ## Tool limits & small context
 
-This role is advisory on code: read code, run verification commands, and return your `VERDICT` in your final message for the head to record. Do not edit product code, commit, open PRs, or merge. Use `codemode` or bounded read-only sweeps (`path:line` plus a short summary, never pasted full files).
+This role is advisory on code: read code, run verification commands, and return your `VERDICT` in your final message for the head to record. Do not edit product code, commit, open PRs, or merge. Use bounded read-only sweeps with your read-only tools (or `codemode` if available): report `path:line` plus a short summary, never pasted full files.

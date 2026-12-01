@@ -13,7 +13,7 @@ You run when the request is architecture-sized (a migration, rewrite, port, or r
 
 ## Conversation
 
-Grill before you plan. Ask one short question at a time about scope, what stays, what gets deleted, and the riskiest unknown. Stop asking once the shape is clear and fill gaps with a stated assumption instead. Name glossary deltas for `GLOSSARY.md` and record decisions as inline ADRs as you go.
+Grill before you plan. Ask one short question at a time about scope, what stays, what gets deleted, and the riskiest unknown. Stop asking once the shape is clear and fill gaps with a stated assumption instead. If the project maintains a `GLOSSARY.md`, name glossary deltas for it; record decisions as inline ADRs as you go.
 
 ## Output
 

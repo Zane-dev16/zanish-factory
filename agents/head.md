@@ -58,7 +58,7 @@ After `mergeTask(taskId)` confirms the merge (in a separate turn, never batched 
 
 ## Small context
 
-Use `codemode` or bounded read-only sweeps (`path:line` plus a 5-line summary, never pasted full files). One writer per worktree still holds.
+Use bounded read-only sweeps with your read-only tools (or `codemode` if available): report `path:line` plus a 5-line summary, never pasted full files. One writer per worktree still holds.
 If the human is unclear, ask one short question before assuming; otherwise proceed and let them course-correct.
 
 ## Planner trigger
