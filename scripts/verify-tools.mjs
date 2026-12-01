@@ -1680,18 +1680,18 @@ test("setup without a UI records the full flow", async () => {
 
   const config = readConfig(dir);
   record(
-    JSON.stringify(config.flow?.roles) === JSON.stringify(["builder", "reviewer", "planner", "docs-updater", "evaluator"]),
+    JSON.stringify(config.flow?.roles) === JSON.stringify(["builder", "reviewer", "planner", "docs-updater"]),
     "no-UI setup writes the full proposed flow",
     JSON.stringify(config.flow?.roles),
   );
   record(
-    JSON.stringify(config.flow?.optional) === JSON.stringify(["planner", "docs-updater", "evaluator"]),
+    JSON.stringify(config.flow?.optional) === JSON.stringify(["planner", "docs-updater"]),
     "the flow records the optional roles it opted into",
     JSON.stringify(config.flow?.optional),
   );
   record(
     config.scopeDir === dir &&
-      JSON.stringify(config.agents) === JSON.stringify(["head", "builder", "reviewer", "planner", "docs-updater", "evaluator"]),
+      JSON.stringify(config.agents) === JSON.stringify(["head", "builder", "reviewer", "planner", "docs-updater"]),
     "setup keeps scopeDir and agents",
     JSON.stringify({ scopeDir: config.scopeDir, agents: config.agents }),
   );
@@ -3063,14 +3063,34 @@ test("head section names the verification skill path and skill directory when pr
   record(section.includes(skillDir), "head section names the skill directory for skill-relative files", section.slice(0, 400));
 });
 
-test("every granted builder skill is referenced in the builder brief", () => {
-  const brief = fs.readFileSync(new URL("../agents/builder.md", import.meta.url), "utf8");
-  const builderSkills = ["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"];
+test("pi.skills lists only shipped skills and the cut catalog stays deleted", () => {
+  const pkg = readJson(new URL("../package.json", import.meta.url));
+  const skills = Array.isArray(pkg?.pi?.skills) ? pkg.pi.skills : [];
   record(
-    builderSkills.every((s) => brief.includes(`\`${s}\``)),
-    "the builder brief references each granted skill by name",
-    builderSkills.filter((s) => !brief.includes(`\`${s}\``)).join(", ") || "(all referenced)",
+    JSON.stringify(skills) === JSON.stringify(["./skills/create-verification", "./skills/addressing-blockers"]),
+    "pi.skills registers exactly the two shipped skills",
+    JSON.stringify(skills),
   );
+  record(skills.includes("./skills/create-verification"), "create-verification stays registered", JSON.stringify(skills));
+  const missing = skills.filter((rel) => !fs.existsSync(path.join(PACKAGE_ROOT, String(rel), "SKILL.md")));
+  record(missing.length === 0, "every pi.skills path exists on disk with a SKILL.md", missing.join(", ") || "(all present)");
+
+  const deleted = ["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants", "garden", "build-the-lever", "retro", "maintain-factory"];
+  const sources = [
+    ["package.json", JSON.stringify(skills)],
+    ["agents/builder.md", fs.readFileSync(new URL("../agents/builder.md", import.meta.url), "utf8")],
+    ["agents/head.md", fs.readFileSync(new URL("../agents/head.md", import.meta.url), "utf8")],
+    ["extensions/factory.ts", fs.readFileSync(new URL("../extensions/factory.ts", import.meta.url), "utf8")],
+  ];
+  const stale = [];
+  for (const name of deleted) {
+    for (const [file, text] of sources) {
+      if (text.includes(name)) stale.push(`${file}: ${name}`);
+    }
+  }
+  record(stale.length === 0, "no source names a deleted catalog skill", stale.join(", ") || "(none)");
+  const present = deleted.filter((name) => fs.existsSync(path.join(PACKAGE_ROOT, "skills", name)));
+  record(present.length === 0, "the deleted catalog skill directories are gone", present.join(", ") || "(all deleted)");
 });
 
 test("the commit protocol is not registered in pi.skills", () => {
@@ -3078,6 +3098,23 @@ test("the commit protocol is not registered in pi.skills", () => {
   const skills = Array.isArray(pkg?.pi?.skills) ? pkg.pi.skills : [];
   record(!skills.some((s) => String(s).includes("commit-protocol")), "pi.skills does not register the commit protocol", JSON.stringify(skills));
   record(skills.length >= 1, "pi.skills still registers the shared role skills", String(skills.length));
+});
+
+test("peerDependencies name only the three host-provided packages", () => {
+  const pkg = readJson(new URL("../package.json", import.meta.url));
+  const peers = Object.keys(pkg?.peerDependencies ?? {}).sort();
+  record(
+    JSON.stringify(peers) === JSON.stringify(["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "typebox"]),
+    "peerDependencies list the three host-provided packages",
+    JSON.stringify(peers),
+  );
+  record(!peers.includes("@earendil-works/pi-agent-core"), "pi-agent-core is not a peer dependency", JSON.stringify(peers));
+  record(!peers.includes("@earendil-works/pi-tui"), "pi-tui is not a peer dependency", JSON.stringify(peers));
+  record(
+    pkg?.dependencies?.["@earendil-works/pi-durable"] === "1.6.0",
+    "pi-durable stays the one declared runtime dependency",
+    JSON.stringify(pkg?.dependencies),
+  );
 });
 
 // Guard fixtures: real temp git repos checked by the real guard. Identity in these repos is
