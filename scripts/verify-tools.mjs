@@ -4960,6 +4960,72 @@ test("runCheck is portable when timeout/gtimeout are absent on PATH and names th
   }
 });
 
+test("/factory status opens the durable store and fails loudly when pi-durable is missing", async () => {
+  // 1. Healthy store: status opens the store and exits cleanly without setting non-zero exitCode.
+  const okDir = workspace();
+  const prevCode = process.exitCode;
+  process.exitCode = undefined;
+  try {
+    const okLogs = await withLogs(async () => {
+      const { run } = harness(okDir);
+      await run("factory", "status");
+    });
+    const okText = okLogs.join("\n");
+    record(
+      okText.includes(`Factory mode off for ${okDir}. Durable store: `) && (process.exitCode === undefined || process.exitCode === 0),
+      "/factory status succeeds and names the durable store when pi-durable is installed",
+      JSON.stringify({ okText, exitCode: process.exitCode }),
+    );
+    record(
+      fs.existsSync(path.join(okDir, ".pi", "factory", "durable", "factory.sqlite")),
+      "/factory status actually opens the durable SQLite store",
+      "factory.sqlite missing",
+    );
+  } finally {
+    process.exitCode = prevCode;
+  }
+
+  // 2. Missing pi-durable: status fails loudly with the install line and sets non-zero exitCode in print mode.
+  const brokenDir = workspace();
+  const withoutDurable = await freshModuleWithoutDurable();
+  const prevCode2 = process.exitCode;
+  process.exitCode = undefined;
+  let threw = null;
+  let logs = [];
+  let errs = [];
+  const origErr = console.error;
+  console.error = (...a) => errs.push(a.join(" "));
+  try {
+    const { run } = harness(brokenDir, { hasUI: false }, withoutDurable);
+    logs = await withLogs(async () => {
+      try {
+        await run("factory", "status");
+      } catch (err) {
+        threw = err;
+      }
+    });
+    const combined = `${logs.join("\n")}\n${errs.join("\n")}\n${threw ? threw.message : ""}`;
+    record(
+      combined.includes("Durable store unavailable") && combined.includes("npm install @earendil-works/pi-durable@1.6.0"),
+      "/factory status surfaces the install line when pi-durable cannot be loaded",
+      combined,
+    );
+    record(
+      !combined.includes(`Factory mode off for ${brokenDir}`),
+      "/factory status does not claim a healthy status when the durable store failed to open",
+      combined,
+    );
+    record(
+      Boolean(threw) || (typeof process.exitCode === "number" && process.exitCode !== 0),
+      "/factory status fails loudly (non-zero exitCode or thrown error) when pi-durable is missing",
+      JSON.stringify({ threw: threw?.message ?? null, exitCode: process.exitCode }),
+    );
+  } finally {
+    console.error = origErr;
+    process.exitCode = prevCode2;
+  }
+});
+
 // A fake git that owns a set of worktree lanes. Answers the LANE diagnosis the factory asks
 // for, answers the WT markers on add, registers lanes on add, and drops them on remove.
 // `branches` carries a branch with a tip but no lane, for the resume path; real worktree state

@@ -169,6 +169,12 @@ function emit(ctx: any, text: string): void {
   console.log(text);
 }
 
+function failCommand(ctx: any, message: string): void {
+  if (ctx?.hasUI) ctx.ui.notify(message, "error");
+  console.error(message);
+  if (!ctx?.hasUI) process.exitCode = 1;
+}
+
 function configPath(cwd: string): string {
   return path.join(cwd, CONFIG_REL);
 }
@@ -2382,6 +2388,16 @@ export default function factory(pi: ExtensionAPI): void {
     handler: async (args: any, ctx: any) => {
       const cmd = args.trim().toLowerCase();
       if (cmd === "status") {
+        // Prove the durable SQLite store actually opens: `/factory status` is the install check,
+        // so returning 0 while pi-durable is missing or broken would hide a broken install.
+        try {
+          await runInScope(ctx.cwd, () => readLedger(ctx.cwd));
+        } catch (error) {
+          const message = storeFailure(error);
+          if (message === null) throw error;
+          failCommand(ctx, message);
+          return;
+        }
         emit(ctx, `Factory mode ${modeOn ? "on" : "off"} for ${ctx.cwd}. Durable store: ${storePath(ctx.cwd)}.`);
         return;
       }
