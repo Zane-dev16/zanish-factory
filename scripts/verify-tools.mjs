@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Deterministic gate: calls the real tool handlers with a stub ctx. No model in the loop.
 import * as fs from "node:fs";
+import * as nodeModule from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -21,6 +22,51 @@ const DURABLE_PACKAGES = ["pi-durable", "pi-ai", "chord", "pi-schema", "pi-telem
  * `{ durable: false }` builds the same sandbox without pi-durable, to prove the tools fail
  * closed with the install line instead of writing JSON.
  */
+function findTypeboxDir() {
+  const piAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
+  const candidates = [
+    ...String(process.env.FACTORY_HOST_MODULES || "").split(":"),
+    path.join(PACKAGE_ROOT, "node_modules"),
+    path.join(piAgentDir, "npm", "node_modules"),
+    path.join(os.homedir(), ".pi", "agent", "npm", "node_modules"),
+  ];
+  const piBin = spawnSync("which", ["pi"], { encoding: "utf8" });
+  if (piBin.status === 0) {
+    const binPath = piBin.stdout.trim().split("\n")[0];
+    if (binPath && fs.existsSync(binPath)) {
+      let cur = path.dirname(fs.realpathSync(binPath));
+      while (cur !== path.dirname(cur)) {
+        candidates.push(path.join(cur, "node_modules"));
+        cur = path.dirname(cur);
+      }
+    }
+  }
+  for (const base of candidates) {
+    if (base && fs.existsSync(path.join(base, "typebox"))) return path.join(base, "typebox");
+  }
+  return null;
+}
+
+let typeboxHookInstalled = false;
+function ensureTypeboxResolveHook(typeboxDir) {
+  if (typeboxHookInstalled || !typeboxDir || typeof nodeModule.registerHooks !== "function") return;
+  const resolvedRoot = fs.realpathSync(typeboxDir);
+  const parentURL = pathToFileURL(path.join(resolvedRoot, "package.json")).href;
+  nodeModule.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "typebox" || specifier.startsWith("typebox/")) {
+        try {
+          return nextResolve(specifier, context);
+        } catch {
+          return nextResolve(specifier, { ...context, parentURL });
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+  typeboxHookInstalled = true;
+}
+
 function sandbox({ durable = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "factory-mod-"));
   fs.cpSync(new URL("../extensions/", import.meta.url), path.join(dir, "extensions"), { recursive: true });
@@ -33,17 +79,11 @@ function sandbox({ durable = true } = {}) {
   // The extension resolves the running package's install-hooks.sh and check-commits.sh from its
   // own location, so the sandbox carries the real scripts and setup exercises the real files.
   fs.cpSync(new URL("../scripts/", import.meta.url), path.join(dir, "scripts"), { recursive: true });
-  const piAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
-  const candidates = [
-    ...String(process.env.FACTORY_HOST_MODULES || "").split(":"),
-    path.join(PACKAGE_ROOT, "node_modules"),
-    path.join(piAgentDir, "npm", "node_modules"),
-    path.join(os.homedir(), ".pi", "agent", "npm", "node_modules"),
-  ].filter((p) => p && fs.existsSync(path.join(p, "typebox")));
-  if (!candidates.length) throw new Error("cannot find typebox in package or host module dirs (set FACTORY_HOST_MODULES or run npm install)");
+  const typeboxDir = findTypeboxDir();
+  if (!typeboxDir) throw new Error("cannot find typebox in package or host module dirs (set FACTORY_HOST_MODULES or run npm install)");
   const modules = path.join(dir, "node_modules");
   fs.mkdirSync(modules, { recursive: true });
-  fs.symlinkSync(path.join(candidates[0], "typebox"), path.join(modules, "typebox"), "dir");
+  fs.symlinkSync(typeboxDir, path.join(modules, "typebox"), "dir");
   if (durable) {
     fs.mkdirSync(path.join(modules, "@earendil-works"), { recursive: true });
     for (const name of DURABLE_PACKAGES) {
@@ -5130,7 +5170,7 @@ test("/factory status opens the durable store and fails loudly when pi-durable i
   }
 });
 
-test("head prompt and agents/head.md use top-level skill=false (not options={ skill: ... }) matching pi-subagents schema", async () => {
+test("head dispatch call uses top-level skill=false and is accepted by installed pi-subagents (or skips cleanly when absent)", async () => {
   const dir = workspace();
   fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".pi", "factory.json"), JSON.stringify({ scopeDir: dir }) + "\n");
@@ -5140,14 +5180,21 @@ test("head prompt and agents/head.md use top-level skill=false (not options={ sk
   const prompt = injected?.systemPrompt ?? "";
   record(
     !prompt.includes("options={ skill") && !prompt.includes("options.skill"),
-    "injected head prompt never tells the head to pass options={ skill: ... } or options.skill",
+    "injected head prompt never instructs options={ skill: ... } or options.skill",
     prompt.match(/options[.=][^\n]{0,60}/)?.[0] ?? "",
   );
   record(
     prompt.includes("skill=false") || prompt.includes("skill: false"),
-    "injected head prompt instructs top-level skill=false / skill: false",
+    "injected head prompt instructs top-level skill=false",
     prompt.slice(0, 400),
   );
+  record(
+    !prompt.includes("never wrapped in an options object") && !prompt.includes("never nested under `options`"),
+    "injected head prompt does not carry the false options prohibition",
+    prompt.match(/never (?:wrapped|nested)[^\n]{0,60}/)?.[0] ?? "",
+  );
+
+  // Docs agree: none of the shipped briefs/skills contradict the dispatch shape.
   const headMd = fs.readFileSync(path.join(PACKAGE_ROOT, "agents", "head.md"), "utf8");
   record(
     !headMd.includes("options={ skill") && !headMd.includes("options.skill"),
@@ -5155,22 +5202,131 @@ test("head prompt and agents/head.md use top-level skill=false (not options={ sk
     headMd.match(/options[.=][^\n]{0,60}/)?.[0] ?? "",
   );
   record(
-    headMd.includes("skill=false") || headMd.includes("skill: false"),
-    "agents/head.md instructs top-level skill=false / skill: false",
+    headMd.includes("skill=false"),
+    "agents/head.md documents top-level skill=false",
     headMd.slice(0, 400),
   );
-  // If pi-subagents is installed in the host agent dir, verify against its live SubagentParams schema.
-  const piAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
-  const schemaFile = path.join(piAgentDir, "npm", "node_modules", "pi-subagents", "src", "extension", "schemas.js");
-  if (fs.existsSync(schemaFile)) {
-    const { SubagentParams } = await import(pathToFileURL(schemaFile).href);
-    const props = Object.keys(SubagentParams?.properties ?? {});
+  record(
+    !headMd.includes("never nested under `options`") && !headMd.includes("never wrapped in an options object"),
+    "agents/head.md does not forbid pi-subagents options wrapper",
+    headMd.match(/never (?:wrapped|nested)[^\n]{0,60}/)?.[0] ?? "",
+  );
+  for (const rel of [
+    "skills/verify-factory/SKILL.md",
+    "skills/verify-factory/features/head-dispatch-merge-gate.md",
+  ]) {
+    const text = fs.readFileSync(path.join(PACKAGE_ROOT, rel), "utf8");
     record(
-      props.includes("skill") && !props.includes("options"),
-      "installed pi-subagents SubagentParams exposes top-level skill and has no options wrapper",
-      `skill=${props.includes("skill")}, options=${props.includes("options")}`,
+      !text.includes("options={ skill") && !text.includes("options.skill"),
+      `${rel} does not contradict the head dispatch shape with options.skill`,
+      text.match(/options[.=][^\n]{0,60}/)?.[0] ?? "",
     );
   }
+
+  // Behavioural compatibility probe against the installed pi-subagents plugin, when present
+  // and loadable. Asserts the head's documented dispatch call is accepted without error rather
+  // than pinning any internal schema layout; skips honestly when the plugin or its internals
+  // cannot be resolved in the current environment.
+  const piAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
+  const pluginDir = path.join(piAgentDir, "npm", "node_modules", "pi-subagents");
+  const schemaFile = path.join(pluginDir, "src", "extension", "schemas.js");
+  const optionsFile = path.join(pluginDir, "src", "extension", "subagent-options.js");
+  const publicExecFile = path.join(pluginDir, "src", "extension", "public-execution.js");
+  if (!fs.existsSync(pluginDir)) {
+    console.log(`SKIP: pi-subagents compatibility check: plugin not installed under ${piAgentDir}`);
+    return;
+  }
+  if (!fs.existsSync(schemaFile)) {
+    console.log(`SKIP: pi-subagents compatibility check: internal schema module not present at ${schemaFile}`);
+    return;
+  }
+  const typeboxDir = findTypeboxDir();
+  if (!typeboxDir) {
+    console.log("SKIP: pi-subagents compatibility check: typebox could not be resolved to validate the call");
+    return;
+  }
+  ensureTypeboxResolveHook(typeboxDir);
+  let SubagentParams;
+  let SubagentFlatParams;
+  let Value;
+  let flattenSubagentToolOptions = null;
+  let normalizePublicSubagentExecution = null;
+  try {
+    ({ SubagentParams, SubagentFlatParams } = await import(pathToFileURL(schemaFile).href));
+    ({ Value } = await import("typebox/value"));
+    if (fs.existsSync(optionsFile)) {
+      ({ flattenSubagentToolOptions } = await import(pathToFileURL(optionsFile).href));
+    }
+    if (fs.existsSync(publicExecFile)) {
+      ({ normalizePublicSubagentExecution } = await import(pathToFileURL(publicExecFile).href));
+    }
+  } catch (error) {
+    console.log(`SKIP: pi-subagents compatibility check: plugin internals unavailable (${error?.message ?? String(error)})`);
+    return;
+  }
+
+  const headCall = {
+    agent: "delegate",
+    task: "Run task in lane",
+    async: false,
+    cwd: path.join(dir, ".pi", "factory", "worktrees", "demo"),
+    skill: false,
+  };
+  let schemaAccepted = false;
+  let flattened = headCall;
+  let flattenError = null;
+  let flatAccepted = true;
+  let publicAccepted = true;
+  let publicError = null;
+  let effectiveSkill = headCall.skill;
+  try {
+    schemaAccepted = Boolean(SubagentParams && Value?.Check?.(SubagentParams, headCall));
+    if (typeof flattenSubagentToolOptions === "function") {
+      flattened = flattenSubagentToolOptions(headCall);
+    }
+    if (SubagentFlatParams) {
+      flatAccepted = Boolean(Value?.Check?.(SubagentFlatParams, flattened));
+    }
+    if (typeof normalizePublicSubagentExecution === "function") {
+      const normalized = normalizePublicSubagentExecution(flattened);
+      publicAccepted = normalized?.ok === true;
+      publicError = normalized?.error ?? null;
+      if (normalized?.params) effectiveSkill = normalized.params.skill;
+    } else {
+      effectiveSkill = flattened?.skill;
+    }
+  } catch (error) {
+    flattenError = error?.message ?? String(error);
+  }
+  record(
+    schemaAccepted && !flattenError && flatAccepted && publicAccepted && effectiveSkill === false,
+    "installed pi-subagents accepts the head's documented dispatch call with top-level skill=false",
+    JSON.stringify({ schemaAccepted, flattenError, flatAccepted, publicAccepted, publicError, effectiveSkill }),
+  );
+});
+
+test("gate exits 0 with an honest SKIP line when PI_CODING_AGENT_DIR is a minimal temp dir", async () => {
+  if (process.env.FACTORY_GATE_NESTED) return; // avoid recursive gate execution
+  const minimalAgentDir = workspace();
+  const gate = spawnSync("bash", [path.join(PACKAGE_ROOT, "scripts", "verify-factory.sh")], {
+    encoding: "utf8",
+    cwd: PACKAGE_ROOT,
+    env: {
+      ...cleanEnv(),
+      PI_CODING_AGENT_DIR: minimalAgentDir,
+      FACTORY_GATE_NESTED: "1",
+    },
+  });
+  record(
+    gate.status === 0,
+    "verify-factory.sh exits 0 with a minimal PI_CODING_AGENT_DIR",
+    `status=${gate.status}; tail=${gate.stdout.slice(-400)}`,
+  );
+  record(
+    gate.stdout.includes("SKIP: pi-subagents compatibility check:"),
+    "verify-factory.sh surfaces an honest SKIP line when pi-subagents is absent from PI_CODING_AGENT_DIR",
+    gate.stdout.slice(-600),
+  );
 });
 
 // A fake git that owns a set of worktree lanes. Answers the LANE diagnosis the factory asks

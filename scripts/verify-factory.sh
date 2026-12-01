@@ -308,11 +308,16 @@ else
 fi
 
 if command -v node >/dev/null 2>&1; then
-  if node "$ROOT/scripts/verify-tools.mjs" >/tmp/factory-tools-gate.log 2>&1; then
-    ok "behavioral tool gate ($(tail -n 1 /tmp/factory-tools-gate.log))"
+  TOOLS_LOG="$(mktemp "${TMPDIR:-/tmp}/factory-tools-gate.XXXXXX.log")"
+  if node "$ROOT/scripts/verify-tools.mjs" >"$TOOLS_LOG" 2>&1; then
+    grep -E '^SKIP:' "$TOOLS_LOG" || true
+    ok "behavioral tool gate ($(tail -n 1 "$TOOLS_LOG"))"
   else
-    no "behavioral tool gate ($(tail -n 1 /tmp/factory-tools-gate.log))"
+    grep -E '^SKIP:' "$TOOLS_LOG" || true
+    no "behavioral tool gate ($(tail -n 1 "$TOOLS_LOG"))"
   fi
+  cp "$TOOLS_LOG" /tmp/factory-tools-gate.log 2>/dev/null || true
+  rm -f "$TOOLS_LOG"
 else
   no "behavioral tool gate (node not found)"
 fi
