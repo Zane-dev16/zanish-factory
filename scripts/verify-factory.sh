@@ -4,9 +4,10 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 pass=0
 fail=0
+skipped=0
 ok() { pass=$((pass + 1)); echo "PASS: $1"; }
 no() { fail=$((fail + 1)); echo "FAIL: $1"; }
-skip() { echo "SKIP: $1"; }
+skip() { skipped=$((skipped + 1)); echo "SKIP: $1 (NOT A PASS — unmeasured)"; }
 has() { grep -qF "$2" "$1" 2>/dev/null; }
 
 EXT="$ROOT/extensions/factory.ts"
@@ -197,6 +198,44 @@ DOCTOR_SCRIPT="$ROOT/skills/verify-factory/scripts/doctor.sh"
 [ -f "$DOCTOR_SCRIPT" ] && ok "verification doctor script exists" || no "verification doctor script exists"
 ! has "$ROOT/package.json" 'verify-factory' && ok "verify-factory skill is not registered in pi.skills" || no "verify-factory skill is not registered in pi.skills"
 
+# Honest SKIP audit — every SKIP path below increments `$skipped` and prints `SKIP: ... (NOT A PASS — unmeasured)`
+# so skipped checks are never counted in `$pass` and are visibly distinct from passes in both per-line
+# output and the summary tail (`$pass passed, $fail failed, $skipped skipped`). What each SKIP can
+# and cannot hide:
+#   S1 (hook wiring check, clean clone):
+#      Condition: WORKSPACE_CONFIGURED=0 (no .pi/factory.json within 6 ancestors) AND core.hooksPath unset.
+#      CAN hide: an unhooked clone or a repo whose .pi/factory.json was deleted/moved >6 levels up.
+#      CANNOT hide: a misconfigured core.hooksPath once set (still fails), or commit-guard --hooks logic
+#      (covered in behavioral tool gate).
+#   S2 (pre-merge range check, clean clone):
+#      Condition: WORKSPACE_CONFIGURED=0.
+#      CAN hide: non-protocol commits on BASE..HEAD when .pi/factory.json is absent (e.g. clean CI clone).
+#      CANNOT hide: commit-guard --range logic (covered in behavioral tool gate).
+#   S3 (pre-merge range check, no base branch):
+#      Condition: WORKSPACE_CONFIGURED=1, valid git repo with HEAD commit, none of origin/HEAD,
+#      origin/main, origin/master, main, master resolves.
+#      CAN hide: non-protocol commits on repos using a non-standard default branch without origin/HEAD,
+#      or shallow clones without fetched base refs.
+#      CANNOT hide: hook wiring failures (checked separately) or repos with any of the 5 standard bases.
+#   S4 (pre-merge range check, unborn HEAD):
+#      Condition: WORKSPACE_CONFIGURED=1, valid git repo (`rev-parse --git-dir` succeeds), no HEAD commit.
+#      (Non-git / corrupt `.git` now FAILS instead of skipping.)
+#      CAN hide: nothing about commits (there are none); could hide a corrupt symbolic HEAD if commits
+#      were expected.
+#      CANNOT hide: hook wiring failures or any commit once HEAD exists.
+#   S5 (enclosing pre-merge range check, no base branch / unborn HEAD):
+#      Condition: nested inside an enclosing git repo whose base is unresolvable or whose HEAD is unborn.
+#      CAN hide: bypassed commits in the enclosing repo under the same conditions as S3/S4.
+#      CANNOT hide: enclosing hook wiring failures (checked separately before range).
+#   S6 (printed example check, clean clone):
+#      Condition: WORKSPACE_CONFIGURED=0.
+#      CAN hide: live checkout identity/.pi/factory.json mismatches when no config exists.
+#      CANNOT hide: --example regressions in general (covered in behavioral tool gate).
+#   S7 (behavioral tool gate SKIPs echoed from verify-tools.mjs, e.g. pi-subagents absent):
+#      Condition: optional host plugin absent or unresolvable in PI_CODING_AGENT_DIR.
+#      CAN hide: compatibility drift in an absent/uninstalled host plugin.
+#      CANNOT hide: factory's own prompt/doc/tool contract checks (all still run).
+#
 # Detect whether this checkout (or an ancestor within the commit guard's 6-level walk) is a
 # configured factory workspace (.pi/factory.json). A clean standalone clone has no .pi/factory.json
 # and no core.hooksPath yet, so workspace-specific hook/identity checks skip honestly there while
@@ -250,6 +289,8 @@ if command -v node >/dev/null 2>&1; then
   fi
   if [ "$WORKSPACE_CONFIGURED" -eq 0 ]; then
     skip "pre-merge range check: clean clone with no .pi/factory.json (run /setup-factory to record workspace identity)"
+  elif ! git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+    no "pre-merge range check: $ROOT is not a valid git repository"
   elif git -C "$ROOT" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null 2>&1; then
     if [ -z "$BASE" ]; then
       skip "pre-merge range check: no base branch (origin/HEAD, origin/main, origin/master, main, master) to measure"
@@ -259,7 +300,7 @@ if command -v node >/dev/null 2>&1; then
       no "pre-merge range check ($(tail -n 1 /tmp/factory-range.log))"
     fi
   else
-    ok "pre-merge range check skipped: repository has no commits"
+    skip "pre-merge range check: repository has no commits (unborn HEAD)"
   fi
   # If this package is nested inside an enclosing git repository, range-check and hook-check
   # that enclosing repo too so a --no-verify bypass there cannot reach its base branch.
@@ -281,7 +322,9 @@ if command -v node >/dev/null 2>&1; then
       elif git -C "$ENCLOSING" rev-parse --verify --quiet "master^{commit}" >/dev/null 2>&1; then EBASE="master";
       else EBASE=""; fi
     fi
-    if git -C "$ENCLOSING" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null 2>&1; then
+    if ! git -C "$ENCLOSING" rev-parse --git-dir >/dev/null 2>&1; then
+      no "enclosing pre-merge range check: $ENCLOSING is not a valid git repository"
+    elif git -C "$ENCLOSING" rev-parse --verify --quiet "HEAD^{commit}" >/dev/null 2>&1; then
       if [ -z "$EBASE" ]; then
         skip "enclosing pre-merge range check: no base branch (origin/HEAD, origin/main, origin/master, main, master) to measure"
       elif node "$GUARD" --range "$EBASE..HEAD" "$ENCLOSING" >/tmp/factory-enclosing-range.log 2>&1; then
@@ -290,7 +333,7 @@ if command -v node >/dev/null 2>&1; then
         no "enclosing pre-merge range check ($(head -n 1 /tmp/factory-enclosing-range.log))"
       fi
     else
-      ok "enclosing pre-merge range check skipped: repository has no commits"
+      skip "enclosing pre-merge range check: repository has no commits (unborn HEAD)"
     fi
   fi
   if [ "$WORKSPACE_CONFIGURED" -eq 0 ]; then
@@ -310,10 +353,14 @@ fi
 if command -v node >/dev/null 2>&1; then
   TOOLS_LOG="$(mktemp "${TMPDIR:-/tmp}/factory-tools-gate.XXXXXX.log")"
   if node "$ROOT/scripts/verify-tools.mjs" >"$TOOLS_LOG" 2>&1; then
+    TOOL_SKIPS="$(grep -cE '^SKIP:' "$TOOLS_LOG" || true)"
     grep -E '^SKIP:' "$TOOLS_LOG" || true
+    skipped=$((skipped + TOOL_SKIPS))
     ok "behavioral tool gate ($(tail -n 1 "$TOOLS_LOG"))"
   else
+    TOOL_SKIPS="$(grep -cE '^SKIP:' "$TOOLS_LOG" || true)"
     grep -E '^SKIP:' "$TOOLS_LOG" || true
+    skipped=$((skipped + TOOL_SKIPS))
     no "behavioral tool gate ($(tail -n 1 "$TOOLS_LOG"))"
   fi
   cp "$TOOLS_LOG" /tmp/factory-tools-gate.log 2>/dev/null || true
@@ -323,5 +370,9 @@ else
 fi
 
 echo "---"
-echo "$pass passed, $fail failed"
+if [ "$skipped" -gt 0 ]; then
+  echo "$pass passed, $fail failed, $skipped skipped (NOT A FULL PASS)"
+else
+  echo "$pass passed, $fail failed"
+fi
 [ "$fail" -eq 0 ]
