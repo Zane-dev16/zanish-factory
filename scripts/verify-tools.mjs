@@ -5130,6 +5130,49 @@ test("/factory status opens the durable store and fails loudly when pi-durable i
   }
 });
 
+test("head prompt and agents/head.md use top-level skill=false (not options={ skill: ... }) matching pi-subagents schema", async () => {
+  const dir = workspace();
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), JSON.stringify({ scopeDir: dir }) + "\n");
+  const { run, emit } = harness(dir);
+  await withLogs(() => run("factory", "on"));
+  const injected = await emit("before_agent_start", { systemPrompt: "BASE" });
+  const prompt = injected?.systemPrompt ?? "";
+  record(
+    !prompt.includes("options={ skill") && !prompt.includes("options.skill"),
+    "injected head prompt never tells the head to pass options={ skill: ... } or options.skill",
+    prompt.match(/options[.=][^\n]{0,60}/)?.[0] ?? "",
+  );
+  record(
+    prompt.includes("skill=false") || prompt.includes("skill: false"),
+    "injected head prompt instructs top-level skill=false / skill: false",
+    prompt.slice(0, 400),
+  );
+  const headMd = fs.readFileSync(path.join(PACKAGE_ROOT, "agents", "head.md"), "utf8");
+  record(
+    !headMd.includes("options={ skill") && !headMd.includes("options.skill"),
+    "agents/head.md never instructs options={ skill: ... } or options.skill",
+    headMd.match(/options[.=][^\n]{0,60}/)?.[0] ?? "",
+  );
+  record(
+    headMd.includes("skill=false") || headMd.includes("skill: false"),
+    "agents/head.md instructs top-level skill=false / skill: false",
+    headMd.slice(0, 400),
+  );
+  // If pi-subagents is installed in the host agent dir, verify against its live SubagentParams schema.
+  const piAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
+  const schemaFile = path.join(piAgentDir, "npm", "node_modules", "pi-subagents", "src", "extension", "schemas.js");
+  if (fs.existsSync(schemaFile)) {
+    const { SubagentParams } = await import(pathToFileURL(schemaFile).href);
+    const props = Object.keys(SubagentParams?.properties ?? {});
+    record(
+      props.includes("skill") && !props.includes("options"),
+      "installed pi-subagents SubagentParams exposes top-level skill and has no options wrapper",
+      `skill=${props.includes("skill")}, options=${props.includes("options")}`,
+    );
+  }
+});
+
 // A fake git that owns a set of worktree lanes. Answers the LANE diagnosis the factory asks
 // for, answers the WT markers on add, registers lanes on add, and drops them on remove.
 // `branches` carries a branch with a tip but no lane, for the resume path; real worktree state
