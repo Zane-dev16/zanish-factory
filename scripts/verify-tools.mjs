@@ -3626,20 +3626,87 @@ test("update records the effective identity when the factory has none", async ()
   });
 });
 
-test("a git repo with neither local nor global identity omits the field", async () => {
+test("a git repo with neither local nor global identity refuses setup by default, and allows explicit --allow-missing-identity override", async () => {
   const repo = tempGitRepo();
   fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
   unsetLocalIdentity(repo);
   const emptyGlobal = emptyGlobalIdentityFile(repo);
-  const logs = await withGitEnv({ GIT_CONFIG_GLOBAL: emptyGlobal, GIT_CONFIG_NOSYSTEM: "1" }, () =>
-    withLogs(async () => {
-      const { run } = harness(repo);
-      await run("setup-factory");
-    }),
-  );
-  const config = readConfig(repo);
-  record(!("identity" in config), "identity is omitted when neither local nor global config has one", JSON.stringify(Object.keys(config)));
-  record(logs.join("\n").includes('git config user.name "..."'), "the repair line is printed", logs.join("\n"));
+
+  // Path 1 (default): refuse non-zero, install no hooksPath, write no factory.json, name the fix.
+  const prevCode = process.exitCode;
+  process.exitCode = undefined;
+  let errs = [];
+  const origErr = console.error;
+  console.error = (...a) => errs.push(a.join(" "));
+  let logs = [];
+  try {
+    logs = await withGitEnv({ GIT_CONFIG_GLOBAL: emptyGlobal, GIT_CONFIG_NOSYSTEM: "1" }, () =>
+      withLogs(async () => {
+        const { run } = harness(repo);
+        await run("setup-factory");
+      }),
+    );
+    const combined = `${logs.join("\n")}\n${errs.join("\n")}`;
+    record(
+      typeof process.exitCode === "number" && process.exitCode !== 0,
+      "setup exits non-zero when git identity is missing in a git repo",
+      `exitCode=${process.exitCode}`,
+    );
+    record(
+      !fs.existsSync(path.join(repo, ".pi", "factory.json")),
+      "setup does not write .pi/factory.json when git identity is missing",
+      "factory.json exists",
+    );
+    const hooksPath = spawnSync("git", ["-C", repo, "config", "--local", "--get", "core.hooksPath"], { encoding: "utf8" }).stdout.trim();
+    record(
+      hooksPath === "",
+      "setup does not install core.hooksPath when git identity is missing",
+      `core.hooksPath=${hooksPath}`,
+    );
+    record(
+      combined.includes("git config user.name") && combined.includes("git config user.email"),
+      "setup names the git config user.name / user.email fix",
+      combined,
+    );
+    record(
+      combined.includes("--allow-missing-identity"),
+      "setup names the --allow-missing-identity override flag",
+      combined,
+    );
+  } finally {
+    console.error = origErr;
+    process.exitCode = prevCode;
+  }
+
+  // Path 2 (explicit override): succeeds, writes config without identity, exits 0.
+  const prevCode2 = process.exitCode;
+  process.exitCode = undefined;
+  try {
+    const overrideLogs = await withGitEnv({ GIT_CONFIG_GLOBAL: emptyGlobal, GIT_CONFIG_NOSYSTEM: "1" }, () =>
+      withLogs(async () => {
+        const { run } = harness(repo);
+        await run("setup-factory", "--allow-missing-identity");
+      }),
+    );
+    const config = readConfig(repo);
+    record(
+      process.exitCode === undefined || process.exitCode === 0,
+      "setup with --allow-missing-identity exits cleanly",
+      `exitCode=${process.exitCode}`,
+    );
+    record(
+      !("identity" in config),
+      "identity is omitted when --allow-missing-identity is passed without git config identity",
+      JSON.stringify(Object.keys(config)),
+    );
+    record(
+      overrideLogs.join("\n").includes('git config user.name "..."'),
+      "the repair line is still printed under --allow-missing-identity",
+      overrideLogs.join("\n"),
+    );
+  } finally {
+    process.exitCode = prevCode2;
+  }
 });
 
 // Setup-update fixtures: real temp repos with a pre-existing factory config. The extension
@@ -3850,7 +3917,7 @@ test("update does not replace a recorded identity without a yes", async () => {
   record(yesLogs.join("\n").includes("replaced the recorded value after confirmation"), "the replacement is reported", yesLogs.join("\n"));
 });
 
-test("update with neither recorded nor git identity writes nothing and prints the repair line", async () => {
+test("update with neither recorded nor git identity refuses installing hooks unless --allow-missing-identity is passed", async () => {
   const repo = tempGitRepo();
   runGit(repo, ["config", "--unset", "user.name"]);
   runGit(repo, ["config", "--unset", "user.email"]);
@@ -3861,18 +3928,55 @@ test("update with neither recorded nor git identity writes nothing and prints th
   const bytes = fs.readFileSync(cfg, "utf8");
   const emptyGlobal = emptyGlobalIdentityFile(repo);
   await withGitEnv({ GIT_CONFIG_GLOBAL: emptyGlobal, GIT_CONFIG_NOSYSTEM: "1" }, async () => {
-    const logs = await withLogs(async () => {
-      const { run } = harness(repo);
-      await run("setup-factory");
-    });
-    const config = readConfig(repo);
-    record(!("identity" in config), "no identity key is invented", JSON.stringify(Object.keys(config)));
-    record(
-      logs.join("\n").includes('git config user.name "..."'),
-      "the existing repair line is printed",
-      logs.join("\n"),
-    );
-    record(fs.readFileSync(cfg, "utf8") === bytes, "no identity write means no config write", "config changed");
+    // Default update refuses to install hooks when no identity exists.
+    const prevCode = process.exitCode;
+    process.exitCode = undefined;
+    let errs = [];
+    const origErr = console.error;
+    console.error = (...a) => errs.push(a.join(" "));
+    try {
+      const logs = await withLogs(async () => {
+        const { run } = harness(repo);
+        await run("setup-factory");
+      });
+      const combined = `${logs.join("\n")}\n${errs.join("\n")}`;
+      record(
+        typeof process.exitCode === "number" && process.exitCode !== 0,
+        "update exits non-zero when neither recorded nor git identity exists and hooks would be installed",
+        `exitCode=${process.exitCode}`,
+      );
+      const hooksPath = spawnSync("git", ["-C", repo, "config", "--local", "--get", "core.hooksPath"], { encoding: "utf8" }).stdout.trim();
+      record(hooksPath === "", "update does not install core.hooksPath without an identity", `core.hooksPath=${hooksPath}`);
+      record(
+        combined.includes('git config user.name "..."') && combined.includes("--allow-missing-identity"),
+        "update prints the repair line and override flag",
+        combined,
+      );
+      record(fs.readFileSync(cfg, "utf8") === bytes, "no identity write means no config write", "config changed");
+    } finally {
+      console.error = origErr;
+      process.exitCode = prevCode;
+    }
+
+    // With explicit override, update proceeds without inventing an identity.
+    const prevCode2 = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      const logs = await withLogs(async () => {
+        const { run } = harness(repo);
+        await run("setup-factory", "--allow-missing-identity");
+      });
+      const config = readConfig(repo);
+      record(!("identity" in config), "no identity key is invented under --allow-missing-identity", JSON.stringify(Object.keys(config)));
+      record(
+        logs.join("\n").includes('git config user.name "..."'),
+        "the existing repair line is printed under --allow-missing-identity",
+        logs.join("\n"),
+      );
+      record(process.exitCode === undefined || process.exitCode === 0, "override update exits cleanly", `exitCode=${process.exitCode}`);
+    } finally {
+      process.exitCode = prevCode2;
+    }
   });
 });
 

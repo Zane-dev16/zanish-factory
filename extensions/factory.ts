@@ -2473,14 +2473,16 @@ export default function factory(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("setup-factory", {
-    description: "Create or update the factory in this directory",
-    handler: async (_args: any, ctx: any) => {
+    description: "Create or update the factory in this directory (pass --allow-missing-identity to install hooks without git identity)",
+    handler: async (args: any, ctx: any) => {
       const subagentAvailable = detectSubagentTool(pi);
+      const tokens = typeof args === "string" ? args.trim().split(/\s+/).filter(Boolean) : [];
+      const allowMissingIdentity = tokens.includes("--allow-missing-identity");
       if (factoryExists(ctx.cwd)) {
-        await updateFactory(ctx, { subagentAvailable });
+        await updateFactory(ctx, { subagentAvailable, allowMissingIdentity });
         return;
       }
-      await createFactory(ctx, { setMode, sendMessage: pi.sendMessage, subagentAvailable });
+      await createFactory(ctx, { setMode, sendMessage: pi.sendMessage, subagentAvailable, allowMissingIdentity });
     },
   });
 }
@@ -2578,17 +2580,30 @@ function ensurePiGitignored(scopeDir: string): GitignoreOutcome {
  */
 async function createFactory(
   ctx: any,
-  deps: { setMode: (on: boolean, ctx: any) => void; sendMessage: (msg: any, opts: any) => void; subagentAvailable?: boolean | null },
+  deps: {
+    setMode: (on: boolean, ctx: any) => void;
+    sendMessage: (msg: any, opts: any) => void;
+    subagentAvailable?: boolean | null;
+    allowMissingIdentity?: boolean;
+  },
 ): Promise<void> {
   if (deps.subagentAvailable === false) {
     emit(ctx, `Prerequisite check failed: ${subagentMissingMessage()}`);
     emit(ctx, "Setup did not write .pi/factory.json. Install pi-subagents first, restart Pi, then re-run /setup-factory.");
     return;
   }
-  const facts = inspectRepo(ctx.cwd);
+  const scopeDir = ctx.cwd;
+  const identity = recordedIdentity(scopeDir);
+  if (!identity && isGitRepo(scopeDir) && !deps.allowMissingIdentity) {
+    failCommand(
+      ctx,
+      'Setup refused: no git identity is configured (user.name / user.email), and installing hooks without a recorded identity makes the next commit fail. Run git config user.name "..." and git config user.email "..." (local or global), then re-run /setup-factory (or pass --allow-missing-identity to proceed anyway).',
+    );
+    return;
+  }
+  const facts = inspectRepo(scopeDir);
   const proposal = proposeFlow(facts);
   emit(ctx, flowText(facts, proposal));
-  const identity = recordedIdentity(ctx.cwd);
   if (identity) {
     emit(ctx, `Identity: ${identity.name} <${identity.email}>`);
   } else {
@@ -2616,7 +2631,6 @@ async function createFactory(
     emit(ctx, "No UI here, taking the full proposal.");
   }
 
-  const scopeDir = ctx.cwd;
   const hooks = wireHooks(scopeDir);
   if (hooks.status === "unchanged") emit(ctx, `Hooks: core.hooksPath ${hooks.reason} (unchanged)`);
   else if (hooks.status === "installed") emit(ctx, `Hooks: installed core.hooksPath ${hooks.reason}`);
@@ -2714,7 +2728,7 @@ async function createFactory(
  */
 async function updateFactory(
   ctx: any,
-  deps: { subagentAvailable?: boolean | null } = {},
+  deps: { subagentAvailable?: boolean | null; allowMissingIdentity?: boolean } = {},
 ): Promise<void> {
   const scopeDir = ctx.cwd;
   const configP = configPath(scopeDir);
@@ -2779,6 +2793,13 @@ async function updateFactory(
     changed.push("identity");
     emit(ctx, `Identity: ${gitName} <${gitEmail}>`);
   } else {
+    if (isGitRepo(scopeDir) && gitConfigValue(scopeDir, "core.hooksPath") !== factoryHooksDir() && !deps.allowMissingIdentity) {
+      failCommand(
+        ctx,
+        'Setup refused: no identity is recorded and git config has none (user.name / user.email), and installing hooks without a recorded identity makes the next commit fail. Run git config user.name "..." and git config user.email "..." (local or global), then re-run /setup-factory (or pass --allow-missing-identity to proceed anyway).',
+      );
+      return;
+    }
     unchanged.push("identity");
     emit(
       ctx,
