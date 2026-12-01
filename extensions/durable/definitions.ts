@@ -10,15 +10,27 @@ import type { ConversationDocToken, SignalToken, Task } from "@earendil-works/pi
 export type TaskStatus = "running" | "verifying" | "reviewing" | "merged" | "abandoned" | "paused";
 export type TaskSize = "small" | "architecture";
 /**
+ * One axis of a cold review: whether it passed and the findings/evidence that justify it.
+ * Standards findings cite `file:line`; Spec findings cite the requirement they judged.
+ */
+export type ReviewAxis = {
+  ok: boolean;
+  findings: string;
+};
+/**
  * Cold review verdict on an exact commit. `reviewerSessionId` names the fresh reviewer context
  * that issued it; the merge gate refuses any verdict whose session matches the task's author
- * session (`authorSessionId`) or has no distinct reviewer session identity.
+ * session (`authorSessionId`) or has no distinct reviewer session identity. `standards` and
+ * `spec` carry independent per-axis judgements: both must pass for approval, and a verdict
+ * without them never approves.
  */
 export type LedgerReview = {
   commit: string;
   ok: boolean;
   reviewerSessionId: string;
   at: string;
+  standards?: ReviewAxis;
+  spec?: ReviewAxis;
   summary?: string;
 };
 export type LedgerCheck = {

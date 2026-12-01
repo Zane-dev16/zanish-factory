@@ -109,8 +109,8 @@ from this skill directory). Read-only preflight that checks:
 
 - `node` version, current `HEAD` and branch, and `extensions/factory.ts` present;
 - `core.hooksPath` and `node scripts/commit-guard.mjs --hooks` status;
-- `bash scripts/verify-factory.sh` result (on a wired configured workspace: 155+ static checks
-  and 540+ behavioral cases; on an unconfigured clean clone: 3 honest clean-clone `SKIP` lines
+- `bash scripts/verify-factory.sh` result (on a wired configured workspace: 171+ static checks
+  and 568+ behavioral cases; on an unconfigured clean clone: 3 honest clean-clone `SKIP` lines
   plus the full static + behavioral suite);
 - `git worktree list` for stray worktrees;
 - optional `gh` auth and `Zane-dev16/factory-verify-fixture` visibility (warn-only:
@@ -176,21 +176,29 @@ parallel-safe (`mkdtemp` per case).
   ...`, `lane missing at ...`, or `lane removed at ...`).
 - **Merge gate:** `canMerge` blocks paused/abandoned/merged, missing size verdict, missing
   per-task plan on `architecture`, missing/stale/failing `runCheck`, unresolved blocker, and
-  missing, stale, failing, or author-session `recordReview` verdicts on the exact commit.
+  missing, stale, axis-less, failing-axis, or author-session `recordReview` verdicts on the exact
+  commit. A review approves only when separate `standards` and `spec` axes both pass; one axis
+  passing never covers the other.
 - **Cold reviewer dispatch:** pass `.pi/skills/verify-<app>/SKILL.md` (and its skill directory,
   the parent of `SKILL.md`, for skill-relative files like `features/*.md`) to the fresh cold
   reviewer subagent (`options={ skill: false }`). Because `pi-subagents`'s `delegate` agent uses
   a built-in tool allowlist (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`,
   `contact_supervisor`) without factory extension tools, the reviewer brief instructs the child to
-  run verification + Standards + Spec and return a structured `VERDICT` (PASS/FAIL, exact commit
-  SHA, reasons) in its final message rather than calling `recordReview`. After the child returns,
-  the head calls `recordReview(taskId, commit, ok, reviewerSessionId, summary)` passing the child
-  run/session id from the `subagent` dispatch result (`details.runId` /
-  `details.results[0].sessionFile`, or `missionId` as printed in tool text), not self-reported text
-  from the child's reply. Durable store operations are serialised per scope (`runInScope`), so
-  same-turn parallel batches (`recordReview` + `canMerge`, or `mergeTask` + `cleanupTask`) observe
-  earlier writes in arrival order rather than racing; reverse-order `cleanupTask` before `mergeTask`
-  refuses cleanly without destroying the lane or skipping branch deletion.
+  return one final message with separate `### STANDARDS` (findings citing `file:line`), `### SPEC`
+  (findings citing the requirement), and `### VERIFY` sections plus a per-axis `VERDICT` block
+  (PASS/FAIL, exact commit SHA) rather than calling `recordReview`. After the child returns, the
+  head calls `recordReview(taskId, commit, ok: verdict === "PASS" && standards.ok && spec.ok,
+  reviewerSessionId, { ok, findings } standards, { ok, findings } spec, summary)` passing the
+  child run/session id from the `subagent` dispatch result (`details.runId` / `details.results[0].sessionFile`, or
+  `missionId` as printed in tool text), not self-reported text from the child's reply. Approval
+  requires both axes; a single combined "looks fine" is refused, and a pass on one axis with a
+  fail on the other is recorded as a rejection naming the failed axis. The overall `VERDICT`
+  must be `PASS` (Verify included), so `VERIFY: FAIL` with both axes passing is recorded with
+  `ok: false` and still blocks the gate. Durable store operations
+  are serialised per scope (`runInScope`), so same-turn parallel batches (`recordReview` +
+  `canMerge`, or `mergeTask` + `cleanupTask`) observe earlier writes in arrival order rather than
+  racing; reverse-order `cleanupTask` before `mergeTask` refuses cleanly without destroying the
+  lane or skipping branch deletion.
 - **Live TUI:** `herdr pane split`, `herdr agent start --kind pi`, `herdr agent prompt`,
   `herdr agent wait`, `herdr agent read` (or `herdr pane read`).
 - **Known-good baseline:** archive `HEAD` into a temp enclosing repo with `.pi/factory.json`,

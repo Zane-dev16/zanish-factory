@@ -3,8 +3,10 @@
 **What it is.** `scripts/verify-tools.mjs` is the deterministic dummy-repo E2E used by factory
 tasks. It copies `extensions/factory.ts`, `agents/`, `skills/commit-protocol`, and `scripts/`
 into a temp sandbox, imports the extension with a stub Pi API, and calls the real tool handlers
-with a stub `ctx`. No model, no network. 540+ assertions cover the merge gate, short/full SHA
-canonicalization, cold-review session separation, per-scope durable store serialisation
+with a stub `ctx`. No model, no network. 568+ assertions cover the merge gate, short/full SHA
+canonicalization, two-axis cold review (both pass, standards-fail/spec-pass, spec-fail/standards-
+pass, combined-only refusal, empty-findings refusal, ledger forgery, and per-axis `/factory tasks`
+output), cold-review session separation, per-scope durable store serialisation
 (same-turn parallel `recordReview`+`canMerge` and `mergeTask`+`cleanupTask`, plus reverse-order
 clean refusal), plans, lanes, checks, mode injection, setup/update, remote branch cleanup, and
 the commit guard against real temp git repos.
@@ -38,7 +40,7 @@ Knobs:
 
 Failing runs print every artifact path and leave the sandboxes in place.
 
-**What end state proves it works.** Last line `N passed, 0 failed` (540+ assertions) and exit 0,
+**What end state proves it works.** Last line `N passed, 0 failed` (568+ assertions) and exit 0,
 with the artifact dirs removed (or listed because `KEEP_ARTIFACTS=1` was set).
 
 On a self-hosted package checkout the harness excludes `.pi` from its temp copies, so a

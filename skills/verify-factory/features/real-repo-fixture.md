@@ -30,7 +30,7 @@ Preconditions:
   `skills/verify-factory/scripts/doctor.sh` prints
   `warn: fixture repo unreachable (offline or no auth); skipping live check` when unavailable,
   and the live part is then `verified-unreachable`, not failing.
-- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including 540+ behavioral
+- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including 568+ behavioral
   assertions; 3 clean-clone skips on an unconfigured clone).
 
 - **Clone.** Run `gh repo clone Zane-dev16/factory-verify-fixture` (SSH) into a temp dir, then
@@ -45,8 +45,10 @@ Preconditions:
 - **Gate.** Call `canMerge(taskId)`. Refusals carry a `Next: ...` repair call. Confirm two-way
   cold-review enforcement: `recordReview` and `canMerge`/`mergeTask` refuse when the reviewer
   session matches the author session (`authorSessionId` or `Factory-Author-Session` commit
-  trailer), and allow once a distinct fresh reviewer session records `ok: true` at the exact
-  commit. Also confirm `canMerge` blocks paused, abandoned, merged, missing verdict, stale
+  trailer), and allow only once a distinct fresh reviewer session records `ok: true` at the exact
+  commit WITH both passing `standards` and `spec` axes (each carrying findings/evidence).
+  Confirm a single combined `ok: true` approval without axes, and an omitted `ok`, are both
+  refused. Also confirm `canMerge` blocks paused, abandoned, merged, missing verdict, stale
   reviews, and blockers.
 - **Merge.** Perform the merge into the base branch (avoid `gh pr merge --delete-branch` while
   the lane worktree is still checked out, because git refuses to delete a branch in use by a

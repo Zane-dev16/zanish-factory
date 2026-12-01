@@ -6,7 +6,7 @@ bash script that checks every invariant and exits 0 only when nothing failed. It
 - static contract checks: required files (including this verification skill), registered
   commands/tools, role briefs, skill wiring, merge-gate logic, hook and protocol files;
 - commit-guard checks: hook wiring, `base..HEAD` range, and the printed example message;
-- the behavioral tool gate: `scripts/verify-tools.mjs` (see `tool-harness.md`, 540+ assertions).
+- the behavioral tool gate: `scripts/verify-tools.mjs` (see `tool-harness.md`, 568+ assertions).
 
 There is no `npm test` and no `node --test` suite. This script is the suite.
 
