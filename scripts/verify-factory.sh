@@ -19,7 +19,7 @@ for f in agents/head.md agents/builder.md agents/reviewer.md skills/addressing-b
 done
 [ ! -f "$ROOT/agents/verifier.md" ] && ok "agents/verifier.md folded into agents/reviewer.md" || no "agents/verifier.md folded into agents/reviewer.md"
 
-# Dead catalog skills deleted in Wave 2 Cut 1 must stay deleted.
+# Removed catalog skills must stay absent.
 for f in skills/reuse-first skills/model-the-domain skills/diagnose-fix skills/prototype-variants skills/garden skills/build-the-lever skills/retro skills/maintain-factory; do
   [ ! -e "$ROOT/$f" ] && ok "$f is deleted" || no "$f is deleted"
 done
@@ -261,9 +261,9 @@ if command -v node >/dev/null 2>&1; then
   else
     ok "pre-merge range check skipped: repository has no commits"
   fi
-  # The factory's base branch is the enclosing repo (where gitlink bumps and docs commits
-  # land), not the package repo. Range-check it too so a --no-verify bypass there cannot
-  # reach the base branch. Skip silently for a standalone clone (same toplevel or none).
+  # If this package is nested inside an enclosing git repository, range-check and hook-check
+  # that enclosing repo too so a --no-verify bypass there cannot reach its base branch.
+  # Skip silently for a standalone clone (same toplevel or none).
   ENCLOSING="$(git -C "$ROOT/.." rev-parse --show-toplevel 2>/dev/null || echo "")"
   if [ -n "$ENCLOSING" ] && [ "$ENCLOSING" != "$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || echo "")" ]; then
     if node "$GUARD" --hooks "$ENCLOSING" >/tmp/factory-enclosing-hooks.log 2>&1; then
