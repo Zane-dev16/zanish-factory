@@ -24,7 +24,7 @@ pi -p --no-session "/factory status" 2>&1 | tail -n 1
 
 pi -p --no-session "/factory tasks" 2>&1 | tail -n 1
 # No factory tasks yet. Durable store: ...   or one line per task:
-# <id>: <status>, <size>, <commit>, dispatched: ..., missing: <approvals>, lane present/missing ...
+# <id>: <status>, <size>, <commit>, review <ok|fail|none>@<sha> (<reviewerSessionId>), missing: <requirements>|closed, lane present/missing/removed ...
 ```
 
 Factory messages go to stderr in print mode; keep stderr and take the tail line. Bare `/factory`

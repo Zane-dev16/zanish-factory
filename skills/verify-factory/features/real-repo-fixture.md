@@ -30,8 +30,8 @@ Preconditions:
   `skills/verify-factory/scripts/doctor.sh` prints
   `warn: fixture repo unreachable (offline or no auth); skipping live check` when unavailable,
   and the live part is then `verified-unreachable`, not failing.
-- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including 629+ behavioral
-  cases; 3 clean-clone skips on an unconfigured clone).
+- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including 520+ behavioral
+  assertions; 3 clean-clone skips on an unconfigured clone).
 
 - **Clone.** Run `gh repo clone Zane-dev16/factory-verify-fixture` (SSH) into a temp dir, then
   `/setup-factory` inside it.
@@ -41,14 +41,20 @@ Preconditions:
 - **Lane.** Call `ensureWorktree(taskId)`. Expect
   `Lane created for "<id>" at <clone>/.pi/factory/worktrees/<id> from <base> on branch factory/<id>`.
   `git worktree list` and `/factory tasks` both confirm it (`/factory tasks` rows include
-  `dispatched: ...`).
-- **Gate.** Call `canMerge(taskId)`. Refusals carry `(dispatched: <roles|none>)` and a
-  `Next: ...` repair call. Confirm it blocks paused, abandoned, merged, missing verdict, stale
-  approvals, and blockers.
-- **Merge.** Perform the merge into the base branch, then call `mergeTask(taskId)`. It refuses
-  while the commit is not on the base branch and returns `meets the merge gate at <sha>` once it
-  is.
-- **Cleanup.** Call `cleanupTask(taskId)` with no path. Confirm `git worktree list` drops the
+  `review ...` and `lane present at ...`).
+- **Gate.** Call `canMerge(taskId)`. Refusals carry a `Next: ...` repair call. Confirm two-way
+  cold-review enforcement: `recordReview` and `canMerge`/`mergeTask` refuse when the reviewer
+  session matches the author session (`authorSessionId` or `Factory-Author-Session` commit
+  trailer), and allow once a distinct fresh reviewer session records `ok: true` at the exact
+  commit. Also confirm `canMerge` blocks paused, abandoned, merged, missing verdict, stale
+  reviews, and blockers.
+- **Merge.** Perform the merge into the base branch (avoid `gh pr merge --delete-branch` while
+  the lane worktree is still checked out, because git refuses to delete a branch in use by a
+  worktree; let `cleanupTask` delete the local and remote branches instead), pull the base
+  branch, then call `mergeTask(taskId)`. It refuses while the commit is not on the base branch
+  and returns `meets the merge gate at <sha>` once it is.
+- **Cleanup.** In a separate turn after `mergeTask` finishes (never batched in parallel with
+  `mergeTask`), call `cleanupTask(taskId)` with no path. Confirm `git worktree list` drops the
   lane, `git branch -a` drops `factory/<id>` and `remotes/origin/factory/<id>`, and
   `git ls-remote origin` no longer lists `refs/heads/factory/<id>`.
 - **Proof.** Save clone log, the repo's own test output, `git worktree list`, `/factory tasks`,

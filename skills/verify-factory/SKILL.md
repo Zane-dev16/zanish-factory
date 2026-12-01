@@ -109,8 +109,8 @@ from this skill directory). Read-only preflight that checks:
 
 - `node` version, current `HEAD` and branch, and `extensions/factory.ts` present;
 - `core.hooksPath` and `node scripts/commit-guard.mjs --hooks` status;
-- `bash scripts/verify-factory.sh` result (on a wired configured workspace: 162+ static checks
-  and 629+ behavioral cases; on an unconfigured clean clone: 3 honest clean-clone `SKIP` lines
+- `bash scripts/verify-factory.sh` result (on a wired configured workspace: 150+ static checks
+  and 520+ behavioral cases; on an unconfigured clean clone: 3 honest clean-clone `SKIP` lines
   plus the full static + behavioral suite);
 - `git worktree list` for stray worktrees;
 - optional `gh` auth and `Zane-dev16/factory-verify-fixture` visibility (warn-only:
@@ -180,7 +180,14 @@ parallel-safe (`mkdtemp` per case).
 - **Cold reviewer dispatch:** pass `.pi/skills/verify-<app>/SKILL.md` (and its skill directory,
   the parent of `SKILL.md`, for skill-relative files like `features/*.md`) to the fresh cold
   reviewer subagent (`options={ skill: false }`). The cold reviewer runs verification + Standards
-  + Spec and records its verdict with `recordReview`.
+  + Spec and reports its verdict plus its `PI_SESSION_ID` (or records it directly when
+  `recordReview` is in its toolset). Note: `pi-subagents`'s `delegate` agent uses a built-in
+  tool allowlist (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `contact_supervisor`)
+  without extension tools, so in practice the head records the cold reviewer's verdict with
+  `recordReview(taskId, commit, ok, reviewerSessionId, summary)` using the distinct session ID
+  returned by the child. Always call `canMerge` in a separate turn after `recordReview` and
+  `cleanupTask` in a separate turn after `mergeTask` (same-turn parallel batching races against
+  the durable ledger write).
 - **Live TUI:** `herdr pane split`, `herdr agent start --kind pi`, `herdr agent prompt`,
   `herdr agent wait`, `herdr agent read` (or `herdr pane read`).
 - **Known-good baseline:** archive `HEAD` into a temp enclosing repo with `.pi/factory.json`,

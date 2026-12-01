@@ -33,7 +33,7 @@ Preconditions:
   (`Commit scopes: recorded the observed set ...` or bootstrapped starter set),
   `Factory created. Scope: <dir>. Flow: <roles>.`, either
   `Check recorded: <cmd>. ...` or
-  `No check found (no scripts/prove.sh, no package.json test script), so the verifier gate stays on the dispatch latch.`,
+  `No check found (no scripts/prove.sh, no package.json test script), so the merge gate rests on the cold review verdict.`,
   and `Task zero underway. The head generates the verification skill at <dir>/.pi/skills/verify-*/SKILL.md before anything else.`
 - **Confirm write.** Read `.pi/factory.json`. It contains `scopeDir`, `createdAt`, `agents`
   starting with `head`, `flow` with `roles`/`optional`/`agreedAt`, `identity` (`name`/`email`

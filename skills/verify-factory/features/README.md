@@ -24,8 +24,8 @@ Proof goes to `.pi/factory/verify/<UTC-stamp>/` (gitignored by `.pi/` and exclud
   write, and update-in-place behavior.
 - [Factory fallback](./factory-fallback.md) covers the no-config two-line pointer vs
   `/factory status`.
-- [Head dispatch and merge gate](./head-dispatch-merge-gate.md) covers launch, model-only
-  subagent handoff, lanes, `canMerge`, and `mergeTask`.
+- [Head dispatch and merge gate](./head-dispatch-merge-gate.md) covers head prompt, direct
+  native subagent dispatch, lanes, cold-review separation, `canMerge`, and `mergeTask`.
 - [Pause versus stop and cleanup](./pause-stop-cleanup.md) covers worktree removal and state
   release.
 - [Real-repo fixture](./real-repo-fixture.md) covers the optional live round trip on

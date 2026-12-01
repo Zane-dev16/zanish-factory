@@ -36,7 +36,7 @@ Preconditions:
 
 - Configured factory (`.pi/factory.json` present).
 - Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including the behavioral
-  tool gate of 629+ passing cases; 3 clean-clone skips on an unconfigured clone).
+  tool gate of 520+ passing assertions; 3 clean-clone skips on an unconfigured clone).
 
 - **Dispatch.** Send the request as a normal message. The head prompt contains scope dir, config
   JSON, agreed roles, direct native `subagent` dispatch (`agent="delegate"`, `async=false`,
@@ -66,4 +66,12 @@ Preconditions:
   short SHA on `setStatus`/`recordReview` matches `runCheck`'s full SHA without stale-review
   loops.
 - Same-turn batching race: do not batch `canMerge` in the same parallel tool-call turn as
-  `recordReview`; `canMerge` can execute before the review commit lands.
+  `recordReview`, and do not batch `cleanupTask` in the same parallel tool-call turn as
+  `mergeTask` — the read runs before the durable ledger write commits, causing false
+  `lacks a cold review verdict` or skipping merged-task branch deletion.
+- `delegate` tool allowlist: `pi-subagents`'s `delegate` agent only gets built-in tools
+  (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `contact_supervisor`), not factory
+  extension tools (`recordReview`). When dispatching a cold reviewer with `agent="delegate"`,
+  instruct it to return its Standards/Spec/Verification verdict and exact `PI_SESSION_ID` so the
+  head can call `recordReview(taskId, commit, ok, reviewerSessionId, summary)` without hitting a
+  `contact_supervisor` round trip.
