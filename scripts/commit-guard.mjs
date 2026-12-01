@@ -11,8 +11,9 @@
 // that one recorded value, never a hardcoded name or email, never environment overrides. A
 // missing config or identity fails closed with a repair line. If identity env vars are set, the
 // guard rejects instead of honoring them. The scope set comes from the same config's
-// commitScopes (per workspace), falling back to the default set when absent or invalid. The
-// message expectations follow the standard-commit skill
+// commitScopes (per workspace), using the default set only when commitScopes is omitted; an
+// unreadable config or malformed commitScopes fails closed rather than guessing a fallback set.
+// The message expectations follow the standard-commit skill
 // (~/.agents/skills/standard-commit/SKILL.md); this file encodes only the checks.
 
 import { execFileSync } from "node:child_process";
@@ -49,14 +50,16 @@ function configValue(repo, key) {
 }
 
 const IDENTITY_REPAIR = `add {"identity":{"name":"...","email":"..."}} to .pi/factory.json, or run /setup-factory in a new workspace`;
+const SCOPES_REPAIR = `fix or remove "commitScopes" in .pi/factory.json (must be a non-empty array of [a-z-]+ strings), or run /setup-factory`;
 
 /**
  * Resolve the allowed scope set for the repo: the nearest .pi/factory.json's top-level
- * commitScopes when it is a non-empty array of strings matching the scope grammar [a-z-]+, else
- * the default set. Absent or invalid commitScopes never fails the guard; an unreadable config
- * falls back to the default set too. The same bounded ancestor walk as recordedIdentity, so
- * both read the same config file. The label names where the set came from for rejections.
- * @param {string} repo @returns {{ scopes: string[], label: string }}
+ * commitScopes when present and valid (non-empty array of [a-z-]+ strings), or the default set
+ * strictly when commitScopes is omitted (or no config exists in the walk). An unreadable config
+ * or a declared but invalid commitScopes value fails closed with an error naming the config
+ * path and repair action, rather than falling back to the default set or walking past a broken
+ * config. The same bounded ancestor walk as recordedIdentity, so both read the same config file.
+ * @param {string} repo @returns {{ scopes: string[], label: string } | { error: string }}
  */
 function resolveScopes(repo) {
   const start = path.resolve(repo);
@@ -66,17 +69,25 @@ function resolveScopes(repo) {
     let config = null;
     try {
       config = JSON.parse(fs.readFileSync(candidate, "utf8"));
-    } catch {
-      config = null;
+    } catch (e) {
+      if (e.code !== "ENOENT") {
+        return { error: `unreadable factory config at ${candidate}: ${e.message}; fix the JSON in ${candidate}, ${IDENTITY_REPAIR}` };
+      }
     }
     if (config !== null) {
-      const raw = config?.commitScopes;
+      if (typeof config !== "object" || Array.isArray(config)) {
+        return { error: `unreadable factory config at ${candidate}: expected a JSON object; fix the JSON in ${candidate}, ${IDENTITY_REPAIR}` };
+      }
+      if (!Object.prototype.hasOwnProperty.call(config, "commitScopes") || config.commitScopes === undefined) {
+        return { scopes: [...DEFAULT_SCOPES], label: "the default set" };
+      }
+      const raw = config.commitScopes;
       const valid =
         Array.isArray(raw) &&
         raw.length > 0 &&
         raw.every((s) => typeof s === "string" && SCOPE_GRAMMAR.test(s));
       if (valid) return { scopes: [...raw], label: `the workspace set declared in ${candidate}` };
-      return { scopes: [...DEFAULT_SCOPES], label: "the default set" };
+      return { error: `invalid commitScopes in ${candidate}; ${SCOPES_REPAIR}` };
     }
     const parent = path.dirname(dir);
     if (parent === dir) break;
@@ -208,7 +219,14 @@ function checkMessageFile(file) {
   } catch {
     reject("not inside a git repository", [...DEFAULT_SCOPES]);
   }
-  const scopes = resolveScopes(repo);
+  let scopes;
+  try {
+    const resolved = resolveScopes(repo);
+    if ("error" in resolved) reject(resolved.error);
+    scopes = resolved;
+  } catch (e) {
+    reject(e.message);
+  }
   let identity;
   try {
     identity = checkedIdentity(repo);
@@ -235,9 +253,10 @@ function checkRange(range, repo) {
   try {
     identity = checkedIdentity(repo);
   } catch (e) {
-    reject(e.message, [...DEFAULT_SCOPES]);
+    reject(e.message);
   }
   const scopes = resolveScopes(repo);
+  if ("error" in scopes) reject(scopes.error);
   let shas;
   try {
     shas = git(repo, ["rev-list", "--reverse", range]).split(/\r?\n/).filter(Boolean);

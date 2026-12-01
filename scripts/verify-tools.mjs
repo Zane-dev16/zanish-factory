@@ -3362,28 +3362,72 @@ test("a custom commitScopes set opens its scopes and keeps others closed", async
   record(examplePass.status === 0, "the printed example itself passes in the custom-scope workspace", examplePass.stdout);
 });
 
-test("absent or invalid commitScopes keeps the default set", async () => {
+test("absent commitScopes keeps the default set, while invalid or unreadable config fails closed", async () => {
   const repo = tempGitRepo();
   fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): default scope\n");
   const absent = runGuard(["--message-file", path.join(repo, "MSG")], repo);
   record(absent.status === 0, "absent commitScopes keeps the default factory scope valid", absent.stdout);
+  fs.writeFileSync(path.join(repo, "MSG"), "feat(ui): outside default\n");
+  const absentClosed = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+  record(
+    absentClosed.status !== 0 && absentClosed.stdout.includes("outside the default set: factory, docs, agents, skills"),
+    "absent commitScopes keeps non-default scopes closed with the default-set message",
+    absentClosed.stdout,
+  );
+
+  // Declared but malformed commitScopes must fail closed — never silently fall back to DEFAULT_SCOPES.
+  const cfg = path.join(repo, ".pi", "factory.json");
+  const seeded = readJson(cfg);
   const invalid = [[], ["Factory"], [123], "factory", ["", "docs"], ["docs!"], ["docs", 7]];
   for (const bad of invalid) {
-    const cfg = path.join(repo, ".pi", "factory.json");
-    const seeded = readJson(cfg);
     fs.writeFileSync(cfg, `${JSON.stringify({ ...seeded, commitScopes: bad }, null, 2)}\n`);
-    fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): still default\n");
+    fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): would pass under default fallback\n");
     const res = runGuard(["--message-file", path.join(repo, "MSG")], repo);
-    record(res.status === 0, `invalid commitScopes ${JSON.stringify(bad)} keeps the default set`, res.stdout);
-    fs.writeFileSync(path.join(repo, "MSG"), "feat(ui): still closed\n");
-    const closed = runGuard(["--message-file", path.join(repo, "MSG")], repo);
-    record(closed.status !== 0, `the default set stays closed under ${JSON.stringify(bad)}`, `status ${closed.status}`);
     record(
-      closed.stdout.includes("outside the default set: factory, docs, agents, skills"),
-      "the rejection names the default set",
-      closed.stdout,
+      res.status !== 0,
+      `invalid commitScopes ${JSON.stringify(bad)} fails closed instead of falling back to default`,
+      res.stdout,
+    );
+    record(
+      res.stdout.includes(`invalid commitScopes in ${cfg}`) && !res.stdout.includes("Valid example:"),
+      `invalid commitScopes ${JSON.stringify(bad)} names config path and never guesses a fallback scope`,
+      res.stdout,
     );
   }
+
+  // Range mode also fails closed on invalid commitScopes.
+  fs.writeFileSync(cfg, `${JSON.stringify({ ...seeded, commitScopes: ["api", "bad_scope"] }, null, 2)}\n`);
+  const badRange = runGuard(["--range", "HEAD..HEAD", repo], repo);
+  record(
+    badRange.status !== 0 && badRange.stdout.includes(`invalid commitScopes in ${cfg}`),
+    "range mode fails closed on invalid commitScopes naming the config path",
+    badRange.stdout,
+  );
+
+  // Unreadable nearer .pi/factory.json must fail closed and never walk up to an ancestor config's scopes.
+  const parent = workspace();
+  fs.mkdirSync(path.join(parent, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(parent, ".pi", "factory.json"),
+    `${JSON.stringify({ identity: seeded.identity, commitScopes: ["ancestor"] }, null, 2)}\n`,
+  );
+  const child = path.join(parent, "child");
+  fs.mkdirSync(path.join(child, ".pi"), { recursive: true });
+  runGit(child, ["init", "-q", "-b", "main"]);
+  runGit(child, ["config", "user.name", seeded.identity.name]);
+  runGit(child, ["config", "user.email", seeded.identity.email]);
+  const childCfg = path.join(child, ".pi", "factory.json");
+  fs.writeFileSync(childCfg, "{broken json\n");
+  fs.writeFileSync(path.join(child, "MSG"), "feat(ancestor): tries ancestor scope\n");
+  const unreadableNearer = runGuard(["--message-file", path.join(child, "MSG")], child);
+  record(
+    unreadableNearer.status !== 0 &&
+      unreadableNearer.stdout.includes(`unreadable factory config at ${childCfg}`) &&
+      !unreadableNearer.stdout.includes("feat(ancestor):") &&
+      !unreadableNearer.stdout.includes("Valid example:"),
+    "unreadable nearer .pi/factory.json fails closed without falling back to ancestor or default scopes",
+    unreadableNearer.stdout,
+  );
 });
 
 test("the guard example keeps working with no repo at all", () => {
