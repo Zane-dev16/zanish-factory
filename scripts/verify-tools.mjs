@@ -4662,34 +4662,56 @@ test("check-commits.sh fails an undeclared scope in a custom-scope workspace", a
 
 test("check-commits.sh skips with no base and claims no clean range", async () => {
   const repo = tempGitRepo();
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
   fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
   runGit(repo, ["add", "seed.txt"]);
   runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
   runGit(repo, ["checkout", "-q", "-b", "work"]);
   runGit(repo, ["branch", "-D", "main"]);
   const res = spawnSync("bash", [CHECK_COMMITS, repo], { encoding: "utf8", env: cleanEnv() });
-  record(res.status === 0, "check-commits.sh exits 0 when no base resolves", `status ${res.status}`);
+  record(res.status === 0, "check-commits.sh exits 0 when hooks pass and no base resolves", `status ${res.status}`);
   record(
     res.stdout.includes("SKIP: no base branch (origin/HEAD, origin/main, origin/master, main, master) to measure"),
     "the no-base SKIP line is exact",
     res.stdout,
   );
-  record(!res.stdout.includes("range clean"), "a skipped range never claims a clean range", res.stdout);
+  record(!res.stdout.includes("range clean") && !res.stdout.includes("PASS: check-commits"), "a skipped range never claims a pass", res.stdout);
+});
+
+test("check-commits.sh fails broken hooks even when no base or HEAD commit exists, and fails non-git paths", async () => {
+  const repo = tempGitRepo();
+  fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
+  runGit(repo, ["add", "seed.txt"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  runGit(repo, ["checkout", "-q", "-b", "work"]);
+  runGit(repo, ["branch", "-D", "main"]);
+  // core.hooksPath is unset -> must FAIL instead of hiding behind the no-base SKIP.
+  const noHooks = spawnSync("bash", [CHECK_COMMITS, repo], { encoding: "utf8", env: cleanEnv() });
+  record(noHooks.status !== 0, "check-commits.sh fails broken hooks even when no base resolves", `status ${noHooks.status}; ${noHooks.stdout}`);
+
+  const nonGit = workspace();
+  const badRepo = spawnSync("bash", [CHECK_COMMITS, nonGit], { encoding: "utf8", env: cleanEnv() });
+  record(
+    badRepo.status !== 0 && badRepo.stdout.includes("FAIL:") && badRepo.stdout.includes("not a git repo"),
+    "check-commits.sh fails instead of skipping on a non-git path",
+    `status ${badRepo.status}; ${badRepo.stdout}`,
+  );
 });
 
 test("check-commits.sh skips with no HEAD commit", async () => {
   const repo = tempGitRepo();
+  runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
   fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
   runGit(repo, ["add", "seed.txt"]);
   runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
   runGit(repo, ["checkout", "-q", "--orphan", "work"]);
   const res = spawnSync("bash", [CHECK_COMMITS, repo], { encoding: "utf8", env: cleanEnv() });
-  record(res.status === 0, "check-commits.sh exits 0 when HEAD has no commit", `status ${res.status}`);
+  record(res.status === 0, "check-commits.sh exits 0 when hooks pass and HEAD has no commit", `status ${res.status}`);
   record(res.stdout.includes("SKIP: no HEAD commit to measure"), "the unborn-HEAD SKIP line is printed", res.stdout);
-  record(!res.stdout.includes("range clean"), "an unborn HEAD never claims a clean range", res.stdout);
+  record(!res.stdout.includes("range clean") && !res.stdout.includes("PASS: check-commits"), "an unborn HEAD never claims a pass", res.stdout);
 });
 
-test("check-commits.sh defaults the repo argument to the cwd", async () => {
+test("check-commits.sh defaults the repo argument to the cwd and distinguishes empty range from measured pass", async () => {
   const repo = tempGitRepo();
   runGit(repo, ["config", "core.hooksPath", TRACKED_HOOKS]);
   fs.writeFileSync(path.join(repo, "seed.txt"), "s\n");
@@ -4698,6 +4720,11 @@ test("check-commits.sh defaults the repo argument to the cwd", async () => {
   const res = spawnSync("bash", [CHECK_COMMITS], { encoding: "utf8", cwd: repo, env: cleanEnv() });
   record(res.status === 0, "check-commits.sh works with no repo argument", `status ${res.status}`);
   record(res.stdout.includes("range clean: no commits in range"), "the cwd-default run measures the repo", res.stdout);
+  record(
+    res.stdout.includes("SKIP: range") && res.stdout.includes("0 commits to check") && !res.stdout.includes("PASS: check-commits"),
+    "an empty 0-commit range prints SKIP instead of PASS",
+    res.stdout,
+  );
 });
 
 test("missing pi-subagents prerequisite is caught at setup", async () => {
@@ -5470,6 +5497,282 @@ test("gate exits 0 with an honest SKIP line when PI_CODING_AGENT_DIR is a minima
     gate.stdout.includes("SKIP: pi-subagents compatibility check:"),
     "verify-factory.sh surfaces an honest SKIP line when pi-subagents is absent from PI_CODING_AGENT_DIR",
     gate.stdout.slice(-600),
+  );
+});
+
+test("cleanupTask refuses to claim Resources released when remote deletion, ls-remote check, or local branch deletion fails", async () => {
+  // 1. Remote branch deletion rejected by origin pre-receive hook:
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "factory-cleanup-honest-"));
+  dirs.push(root);
+  const bare = path.join(root, "origin.git");
+  const dir = path.join(root, "repo");
+  const merger = path.join(root, "merger");
+  fs.mkdirSync(bare);
+  runGit(bare, ["init", "--bare", "-q", "-b", "main"]);
+  runGit(root, ["clone", "-q", bare, dir]);
+  runGit(dir, ["config", "user.name", "Test Dev"]);
+  runGit(dir, ["config", "user.email", "dev@example.com"]);
+  fs.writeFileSync(path.join(dir, "README.md"), "# repo\n");
+  runGit(dir, ["add", "-A"]);
+  runGit(dir, ["commit", "-q", "-m", "init"]);
+  runGit(dir, ["push", "-q", "-u", "origin", "main"]);
+  runGit(dir, ["remote", "set-head", "origin", "main"]);
+  fakeVerify(dir);
+  withCheck(dir, "test -f README.md");
+  const { call, tools, ctx } = harness(dir, { bashResult: realBash(dir) });
+  const callRaw = async (name, params) => tools.get(name).execute("id", params, null, null, ctx);
+
+  await call("ensureWorktree", { taskId: "rem-reject" });
+  const lane1 = path.join(dir, ".pi", "factory", "worktrees", "rem-reject");
+  fs.writeFileSync(path.join(lane1, "a.txt"), "a\n");
+  runGit(lane1, ["add", "-A"]);
+  runGit(lane1, ["commit", "-q", "-m", "feat: a"]);
+  const tip1 = runGit(lane1, ["rev-parse", "HEAD"]).trim();
+  runGit(lane1, ["push", "-q", "-u", "origin", "factory/rem-reject"]);
+  await call("planVerdict", { taskId: "rem-reject", size: "small", why: "remote reject" });
+  await call("setStatus", { taskId: "rem-reject", status: "reviewing", commit: tip1, authorSessionId: "a1" });
+  await call("runCheck", { taskId: "rem-reject" });
+  await call("recordReview", { taskId: "rem-reject", commit: tip1, ok: true, reviewerSessionId: "r1", ...axes() });
+
+  runGit(root, ["clone", "-q", bare, merger]);
+  runGit(merger, ["config", "user.name", "Human"]);
+  runGit(merger, ["config", "user.email", "h@example.com"]);
+  runGit(merger, ["merge", "--no-ff", "-q", "origin/factory/rem-reject", "-m", "Merge"]);
+  runGit(merger, ["push", "-q", "origin", "main"]);
+  runGit(dir, ["pull", "--ff-only", "-q", "origin", "main"]);
+  await call("mergeTask", { taskId: "rem-reject" });
+
+  // Plant a pre-receive hook rejecting branch deletion on bare origin.
+  fs.writeFileSync(
+    path.join(bare, "hooks", "pre-receive"),
+    "#!/usr/bin/env bash\necho 'branch protection: cannot delete' >&2\nexit 1\n",
+    { mode: 0o755 },
+  );
+  const res1 = await callRaw("cleanupTask", { taskId: "rem-reject" });
+  const text1 = res1.content.map((c) => c.text).join(" ");
+  const task1 = await readTaskFile(dir, "rem-reject");
+  record(
+    text1.includes("Cleanup incomplete") &&
+      text1.includes("Resources were not released.") &&
+      !text1.includes("Resources released.") &&
+      text1.includes("remoteBranch=failed"),
+    "cleanupTask reports incomplete and refuses Resources released when remote branch delete fails",
+    text1,
+  );
+  record(
+    res1.details?.incomplete === true &&
+      res1.details?.released === false &&
+      res1.details?.resources?.localBranch?.status === "deleted" &&
+      res1.details?.resources?.remoteBranch?.status === "failed",
+    "cleanupTask details report per-resource status and incomplete=true on remote delete failure",
+    JSON.stringify(res1.details),
+  );
+  record(task1.lane?.state === "dead", "failed remote delete records lane.state as dead, not removed", JSON.stringify(task1.lane));
+  fs.unlinkSync(path.join(bare, "hooks", "pre-receive"));
+
+  // 2. Ambiguous / unreachable ls-remote (broken origin URL): must fail, not succeed.
+  await call("ensureWorktree", { taskId: "rem-ambig" });
+  const lane2 = path.join(dir, ".pi", "factory", "worktrees", "rem-ambig");
+  fs.writeFileSync(path.join(lane2, "b.txt"), "b\n");
+  runGit(lane2, ["add", "-A"]);
+  runGit(lane2, ["commit", "-q", "-m", "feat: b"]);
+  const tip2 = runGit(lane2, ["rev-parse", "HEAD"]).trim();
+  runGit(lane2, ["push", "-q", "-u", "origin", "factory/rem-ambig"]);
+  await call("planVerdict", { taskId: "rem-ambig", size: "small", why: "remote ambig" });
+  await call("setStatus", { taskId: "rem-ambig", status: "reviewing", commit: tip2, authorSessionId: "a2" });
+  await call("runCheck", { taskId: "rem-ambig" });
+  await call("recordReview", { taskId: "rem-ambig", commit: tip2, ok: true, reviewerSessionId: "r2", ...axes() });
+  runGit(merger, ["fetch", "-q", "origin"]);
+  runGit(merger, ["merge", "--no-ff", "-q", "origin/factory/rem-ambig", "-m", "Merge 2"]);
+  runGit(merger, ["push", "-q", "origin", "main"]);
+  runGit(dir, ["pull", "--ff-only", "-q", "origin", "main"]);
+  await call("mergeTask", { taskId: "rem-ambig" });
+  runGit(dir, ["remote", "set-url", "origin", path.join(root, "does-not-exist.git")]);
+  const res2 = await callRaw("cleanupTask", { taskId: "rem-ambig" });
+  const text2 = res2.content.map((c) => c.text).join(" ");
+  record(
+    text2.includes("Cleanup incomplete") &&
+      text2.includes("Resources were not released.") &&
+      !text2.includes("Resources released.") &&
+      res2.details?.resources?.remoteBranch?.status === "failed",
+    "cleanupTask treats an unreachable/ambiguous ls-remote as failure, not success",
+    text2,
+  );
+  runGit(dir, ["remote", "set-url", "origin", bare]);
+
+  // 3. Local branch deletion fails (simulated branch lock leaving refs/heads/factory/loc-fail intact).
+  await call("ensureWorktree", { taskId: "loc-fail" });
+  const lane3 = path.join(dir, ".pi", "factory", "worktrees", "loc-fail");
+  fs.writeFileSync(path.join(lane3, "c.txt"), "c\n");
+  runGit(lane3, ["add", "-A"]);
+  runGit(lane3, ["commit", "-q", "-m", "feat: c"]);
+  const tip3 = runGit(lane3, ["rev-parse", "HEAD"]).trim();
+  runGit(lane3, ["push", "-q", "-u", "origin", "factory/loc-fail"]);
+  await call("planVerdict", { taskId: "loc-fail", size: "small", why: "local fail" });
+  await call("setStatus", { taskId: "loc-fail", status: "reviewing", commit: tip3, authorSessionId: "a3" });
+  await call("runCheck", { taskId: "loc-fail" });
+  await call("recordReview", { taskId: "loc-fail", commit: tip3, ok: true, reviewerSessionId: "r3", ...axes() });
+  runGit(merger, ["fetch", "-q", "origin"]);
+  runGit(merger, ["merge", "--no-ff", "-q", "origin/factory/loc-fail", "-m", "Merge 3"]);
+  runGit(merger, ["push", "-q", "origin", "main"]);
+  runGit(dir, ["pull", "--ff-only", "-q", "origin", "main"]);
+  const merged3 = await call("mergeTask", { taskId: "loc-fail" });
+  record(merged3.includes("meets the merge gate"), "loc-fail mergeTask confirms merge before local delete test", merged3);
+  // Simulate branch -D failing (leaving refs/heads/factory/loc-fail intact) via a wrapper over realBash.
+  const realExec = realBash(dir);
+  const { tools: tools3, ctx: ctx3 } = harness(dir, {
+    bashResult: (cmd) => {
+      if (String(cmd ?? "").includes("branch -D 'factory/loc-fail'")) {
+        return "CLEAN_LOCAL:present:1:1\nerror: simulated branch lock";
+      }
+      return realExec(cmd);
+    },
+  });
+  const res3 = await tools3.get("cleanupTask").execute("id", { taskId: "loc-fail" }, null, null, ctx3);
+  const text3 = res3.content.map((c) => c.text).join(" ");
+  record(
+    text3.includes("Cleanup incomplete") &&
+      text3.includes("localBranch=failed") &&
+      !text3.includes("Resources released.") &&
+      res3.details?.resources?.localBranch?.status === "failed",
+    "cleanupTask reports localBranch=failed and refuses Resources released when local branch survives",
+    text3,
+  );
+});
+
+test("verify-factory.sh reports unborn-HEAD range check as SKIP, never PASS", async () => {
+  if (process.env.FACTORY_GATE_NESTED) return;
+  const outer = workspace();
+  const pkg = path.join(outer, "pkg");
+  fs.mkdirSync(pkg, { recursive: true });
+  for (const rel of ["scripts", "extensions", "agents", "skills", "package.json", "node_modules"]) {
+    fs.cpSync(path.join(PACKAGE_ROOT, rel), path.join(pkg, rel), { recursive: true, verbatimSymlinks: true });
+  }
+  runGit(pkg, ["init", "-q", "-b", "main"]);
+  runGit(pkg, ["config", "user.name", "Test Dev"]);
+  runGit(pkg, ["config", "user.email", "dev@example.com"]);
+  runGit(pkg, ["config", "core.hooksPath", path.join(pkg, "scripts", "hooks")]);
+  seedIdentity(pkg);
+  // Unborn HEAD: no commits yet.
+  const gate = spawnSync("bash", [path.join(pkg, "scripts", "verify-factory.sh")], {
+    encoding: "utf8",
+    cwd: pkg,
+    env: { ...cleanEnv(), FACTORY_GATE_NESTED: "1" },
+  });
+  record(gate.status === 0, "verify-factory.sh exits 0 on unborn HEAD with valid hooks", `status=${gate.status}`);
+  record(
+    gate.stdout.includes("SKIP: pre-merge range check: repository has no commits (unborn HEAD)") &&
+      gate.stdout.includes("NOT A PASS"),
+    "unborn-HEAD range check prints loud SKIP (NOT A PASS)",
+    gate.stdout.slice(-800),
+  );
+  record(
+    !gate.stdout.includes("PASS: pre-merge range check skipped"),
+    "unborn-HEAD range check never prints PASS",
+    gate.stdout.slice(-800),
+  );
+  record(
+    gate.stdout.includes("skipped (NOT A FULL PASS)"),
+    "verify-factory.sh summary tail reports skipped count",
+    gate.stdout.slice(-400),
+  );
+});
+
+test("doctor.sh reports PASS, SKIP, and FAIL honestly (hook failure, verify SKIPs, explicit --fixture)", async () => {
+  if (process.env.FACTORY_GATE_NESTED) return;
+  const root = workspace();
+  const pkg = path.join(root, "pkg");
+  fs.mkdirSync(pkg, { recursive: true });
+  for (const rel of ["scripts", "extensions", "agents", "skills", "package.json"]) {
+    fs.cpSync(path.join(PACKAGE_ROOT, rel), path.join(pkg, rel), { recursive: true, verbatimSymlinks: true });
+  }
+  runGit(pkg, ["init", "-q", "-b", "main"]);
+  runGit(pkg, ["config", "user.name", "Test Dev"]);
+  runGit(pkg, ["config", "user.email", "dev@example.com"]);
+  runGit(pkg, ["config", "core.hooksPath", path.join(pkg, "scripts", "hooks")]);
+  runGit(pkg, ["remote", "add", "origin", "https://github.com/example/demo.git"]);
+  seedIdentity(pkg);
+  fs.writeFileSync(path.join(pkg, "seed.txt"), "seed\n");
+  runGit(pkg, ["add", "seed.txt"]);
+  runGit(pkg, ["commit", "-q", "-m", "feat(factory): seed"]);
+
+  const fakeBin = path.join(root, "bin");
+  fs.mkdirSync(fakeBin, { recursive: true });
+  const fakeGh = path.join(fakeBin, "gh");
+  fs.writeFileSync(
+    fakeGh,
+    [
+      "#!/usr/bin/env bash",
+      'if [ "$1" = "auth" ]; then exit 0; fi',
+      'if [ "$1" = "repo" ] && [ "$2" = "view" ] && [ "$3" = "example/demo" ]; then echo \'{"visibility":"PUBLIC"}\'; exit 0; fi',
+      "exit 1",
+    ].join("\n") + "\n",
+    { mode: 0o755 },
+  );
+  const envWithGh = { ...cleanEnv(), PATH: `${fakeBin}:${process.env.PATH}` };
+  const doctor = path.join(pkg, "skills", "verify-factory", "scripts", "doctor.sh");
+  const verify = path.join(pkg, "scripts", "verify-factory.sh");
+
+  // 1. PASS state: hooks ok, verify passes with 0 SKIPs, fixture reachable.
+  fs.writeFileSync(verify, "#!/usr/bin/env bash\necho 'PASS: all good'\necho '1 passed, 0 failed'\nexit 0\n", { mode: 0o755 });
+  const passRun = spawnSync("bash", [doctor, "--fixture", "example/demo"], { encoding: "utf8", env: envWithGh });
+  record(
+    passRun.status === 0 &&
+      passRun.stdout.includes("ok: verify script passed") &&
+      passRun.stdout.includes("ok: repo example/demo visible") &&
+      passRun.stdout.includes("STATUS: PASS"),
+    "doctor.sh reports STATUS: PASS when hooks, verify (no SKIPs), and explicit --fixture succeed",
+    `exit=${passRun.status}\n${passRun.stdout}`,
+  );
+
+  // 2. SKIP state: verify exits 0 but emits SKIP lines -> must report SKIP, never "ok: verify script passed".
+  fs.writeFileSync(
+    verify,
+    "#!/usr/bin/env bash\necho 'SKIP: pre-merge range check: clean clone (NOT A PASS — unmeasured)'\necho '1 passed, 0 failed, 1 skipped (NOT A FULL PASS)'\nexit 0\n",
+    { mode: 0o755 },
+  );
+  const skipRun = spawnSync("bash", [doctor, "--fixture", "example/demo"], { encoding: "utf8", env: envWithGh });
+  record(
+    skipRun.status === 0 &&
+      !skipRun.stdout.includes("ok: verify script passed") &&
+      skipRun.stdout.includes("SKIP: verify script exited 0 with 1 skipped check(s)") &&
+      skipRun.stdout.includes("STATUS: SKIP"),
+    "doctor.sh reports STATUS: SKIP (not ok: verify script passed) when verify script has SKIPs",
+    `exit=${skipRun.status}\n${skipRun.stdout}`,
+  );
+
+  // 3. FAIL state (a): explicit --fixture is unreachable -> must FAIL (exit 1).
+  fs.writeFileSync(verify, "#!/usr/bin/env bash\necho '1 passed, 0 failed'\nexit 0\n", { mode: 0o755 });
+  const badFixture = spawnSync("bash", [doctor, "--fixture", "missing/repo"], { encoding: "utf8", env: envWithGh });
+  record(
+    badFixture.status === 1 &&
+      badFixture.stdout.includes("FAIL: explicit fixture repo missing/repo unreachable") &&
+      badFixture.stdout.includes("STATUS: FAIL"),
+    "doctor.sh exits 1 with STATUS: FAIL when explicit --fixture is unreachable",
+    `exit=${badFixture.status}\n${badFixture.stdout}`,
+  );
+
+  // 4. FAIL state (b): broken core.hooksPath -> must FAIL (exit 1) even if verify exits 0.
+  runGit(pkg, ["config", "core.hooksPath", "/nonexistent/hooks"]);
+  const badHooks = spawnSync("bash", [doctor, "--fixture", "example/demo"], { encoding: "utf8", env: envWithGh });
+  record(
+    badHooks.status === 1 &&
+      badHooks.stdout.includes("FAIL: hook wiring check exited") &&
+      badHooks.stdout.includes("STATUS: FAIL"),
+    "doctor.sh exits 1 with STATUS: FAIL when core.hooksPath check fails (not swallowed)",
+    `exit=${badHooks.status}\n${badHooks.stdout}`,
+  );
+
+  // 5. FAIL state (c): verify script exits non-zero -> must FAIL (exit 1).
+  runGit(pkg, ["config", "core.hooksPath", path.join(pkg, "scripts", "hooks")]);
+  fs.writeFileSync(verify, "#!/usr/bin/env bash\necho 'FAIL: broken invariant'\nexit 1\n", { mode: 0o755 });
+  const badVerify = spawnSync("bash", [doctor, "--fixture", "example/demo"], { encoding: "utf8", env: envWithGh });
+  record(
+    badVerify.status === 1 &&
+      badVerify.stdout.includes("FAIL: verify script exited 1") &&
+      badVerify.stdout.includes("STATUS: FAIL"),
+    "doctor.sh exits 1 with STATUS: FAIL when verify script exits non-zero",
+    `exit=${badVerify.status}\n${badVerify.stdout}`,
   );
 });
 
