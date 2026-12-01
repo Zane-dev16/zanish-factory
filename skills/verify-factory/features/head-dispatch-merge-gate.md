@@ -22,8 +22,11 @@ mechanics) and merges only through the `canMerge` gate into `mergeTask`.
 - `merge-pr` is head-owned git and gh. `gh pr create` opens the PR and the head performs the
   merge without `--delete-branch` (the lane worktree is still checked out, so `--delete-branch`
   makes git exit 1 and breaks chained `&& git pull`), updates the base branch, then calls
-  `mergeTask` to confirm reachability. In a separate turn after `mergeTask`, `cleanupTask`
-  removes the worktree first and then deletes both the local and `origin` remote lane branches.
+  `mergeTask` to confirm reachability. `cleanupTask` then removes the worktree first and deletes
+  both the local and `origin` remote lane branches. Durable store work is serialised per scope
+  (`runInScope`), so same-turn `recordReview` + `canMerge` or `mergeTask` + `cleanupTask` observe
+  earlier mutations in arrival order (and reverse-order `cleanupTask` before `mergeTask` refuses
+  cleanly without removing anything).
   `mergeTask` refuses unless the approved commit is already an ancestor of the base branch, and
   `setStatus` refuses to record merged, so a status flip cannot stand in for a merge.
 
@@ -39,7 +42,7 @@ Preconditions:
 
 - Configured factory (`.pi/factory.json` present).
 - Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including the behavioral
-  tool gate of 520+ passing assertions; 3 clean-clone skips on an unconfigured clone).
+  tool gate of 540+ passing assertions; 3 clean-clone skips on an unconfigured clone).
 
 - **Dispatch.** Send the request as a normal message. The head prompt contains scope dir, config
   JSON, agreed roles, direct native `subagent` dispatch (`agent="delegate"`, `async=false`,
@@ -68,10 +71,12 @@ Preconditions:
   canonicalize short commit SHAs to full 40-char SHAs via `git rev-parse`, so passing a 7-char
   short SHA on `setStatus`/`recordReview` matches `runCheck`'s full SHA without stale-review
   loops.
-- Same-turn batching race: do not batch `canMerge` in the same parallel tool-call turn as
-  `recordReview`, and do not batch `cleanupTask` in the same parallel tool-call turn as
-  `mergeTask` — the read runs before the durable ledger write commits, causing false
-  `lacks a cold review verdict` or skipping merged-task branch deletion.
+- Same-turn batching serialisation: durable store work is serialised per scope (`runInScope`), so
+  same-turn parallel `recordReview` + `canMerge` sees the committed cold review and same-turn
+  parallel `mergeTask` + `cleanupTask` sees `merged` and deletes local + remote lane branches. If
+  `cleanupTask` is emitted *before* `mergeTask` while the task is unmerged and the commit already
+  meets the gate on base, `cleanupTask` refuses cleanly (`Refused: task ... is still ...`) leaving
+  worktree and branch intact until `cleanupTask` runs after `mergeTask`.
 - `delegate` tool allowlist: `pi-subagents`'s `delegate` agent only gets built-in tools
   (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `contact_supervisor`), not factory
   extension tools (`recordReview`). The reviewer brief asks the child to return a structured
@@ -79,4 +84,8 @@ Preconditions:
   calling `recordReview`. After the child returns, the head calls
   `recordReview(taskId, commit, ok, reviewerSessionId, summary)` using the child run/session id
   from the `subagent` dispatch result (`details.runId` / `details.results[0].sessionFile`), not
-  self-reported text from the child's reply, avoiding a `contact_supervisor` round trip.
+  self-reported text from the child's reply, avoiding a `contact_supervisor` round trip (0
+  supervisor calls expected). Note: `pi-subagents` returns `Mission: <missionId> (completed)` in
+  tool text while `details.runId` and `details.results[0].sessionFile` live in tool `details`;
+  verify the recorded `reviewerSessionId` comes from dispatch metadata and never equals the
+  builder's `authorSessionId`.

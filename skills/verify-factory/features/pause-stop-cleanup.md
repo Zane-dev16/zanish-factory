@@ -39,11 +39,13 @@ Preconditions:
   `git worktree list` still shows the lane, `/factory tasks` still reports `lane present`, and
   `canMerge` refuses as paused.
 - **Resume.** Call `setStatus(taskId, "running")`. The lane is untouched throughout.
-- **Cleanup.** In a separate turn after `mergeTask` (the head merges PRs without
-  `--delete-branch` while the lane worktree is checked out so `git` never fails deleting an
-  in-use branch), call `cleanupTask(taskId)` with no path. Expect
-  `git -C <scope> worktree remove --force <lane>` to run first, `git worktree list` to drop the
-  lane, and the output to say
+- **Cleanup.** After `mergeTask` (the head merges PRs without `--delete-branch` while the lane
+  worktree is checked out so `git` never fails deleting an in-use branch), call
+  `cleanupTask(taskId)` with no path. Same-turn `mergeTask` + `cleanupTask` is serialised per
+  scope so `cleanupTask` observes `merged`; calling `cleanupTask` before `mergeTask` on a
+  gate-ready commit already on base refuses cleanly (`Refused: ...`) without removing anything.
+  Expect `git -C <scope> worktree remove --force <lane>` to run first, `git worktree list` to drop
+  the lane, and the output to say
   `resources released; it is still <status>. Abandonment is explicit: setStatus(taskId, "abandoned")`.
   A merged task instead reports `Deleted branch factory/<id> ... Deleted remote branch
   origin/factory/<id>. Task "<id>" merged. Resources released.` (and `git ls-remote origin` no

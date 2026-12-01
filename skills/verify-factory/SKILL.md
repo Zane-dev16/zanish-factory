@@ -109,8 +109,8 @@ from this skill directory). Read-only preflight that checks:
 
 - `node` version, current `HEAD` and branch, and `extensions/factory.ts` present;
 - `core.hooksPath` and `node scripts/commit-guard.mjs --hooks` status;
-- `bash scripts/verify-factory.sh` result (on a wired configured workspace: 150+ static checks
-  and 520+ behavioral cases; on an unconfigured clean clone: 3 honest clean-clone `SKIP` lines
+- `bash scripts/verify-factory.sh` result (on a wired configured workspace: 155+ static checks
+  and 540+ behavioral cases; on an unconfigured clean clone: 3 honest clean-clone `SKIP` lines
   plus the full static + behavioral suite);
 - `git worktree list` for stray worktrees;
 - optional `gh` auth and `Zane-dev16/factory-verify-fixture` visibility (warn-only:
@@ -186,9 +186,11 @@ parallel-safe (`mkdtemp` per case).
   SHA, reasons) in its final message rather than calling `recordReview`. After the child returns,
   the head calls `recordReview(taskId, commit, ok, reviewerSessionId, summary)` passing the child
   run/session id from the `subagent` dispatch result (`details.runId` /
-  `details.results[0].sessionFile`), not self-reported text from the child's reply. Always call
-  `canMerge` in a separate turn after `recordReview` and `cleanupTask` in a separate turn after
-  `mergeTask` (same-turn parallel batching races against the durable ledger write).
+  `details.results[0].sessionFile`, or `missionId` as printed in tool text), not self-reported text
+  from the child's reply. Durable store operations are serialised per scope (`runInScope`), so
+  same-turn parallel batches (`recordReview` + `canMerge`, or `mergeTask` + `cleanupTask`) observe
+  earlier writes in arrival order rather than racing; reverse-order `cleanupTask` before `mergeTask`
+  refuses cleanly without destroying the lane or skipping branch deletion.
 - **Live TUI:** `herdr pane split`, `herdr agent start --kind pi`, `herdr agent prompt`,
   `herdr agent wait`, `herdr agent read` (or `herdr pane read`).
 - **Known-good baseline:** archive `HEAD` into a temp enclosing repo with `.pi/factory.json`,
@@ -237,8 +239,10 @@ Report feature ID and entry point with each artifact, and confirm evidence survi
   worktree is still checked out (git exits 1 trying to delete a branch checked out in a worktree
   and breaks chained `&& git pull`). Instead, run in order: (1) `gh pr merge <N> --merge`
   without `--delete-branch` + `git pull` / `git fetch origin`, (2) `mergeTask(taskId)`,
-  (3) in a separate turn, `cleanupTask(taskId)` with no path — it removes the worktree first,
-  then deletes both the local `factory/<taskId>` branch and the `origin` remote lane branch. Use
+  (3) `cleanupTask(taskId)` with no path — it removes the worktree first, then deletes both the
+  local `factory/<taskId>` branch and the `origin` remote lane branch (durable store serialisation
+  keeps `mergeTask` → `cleanupTask` safe even if batched in one turn, while `cleanupTask` before
+  `mergeTask` refuses cleanly without deleting anything). Use
   `git worktree remove <path> --force` only for a lane you created by hand in a simulation. Never
   remove another task's lane.
 - Delete temp dirs you created (`/tmp/factory-baseline`, `/tmp/factory-verify-*`,

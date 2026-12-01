@@ -30,7 +30,7 @@ Preconditions:
   `skills/verify-factory/scripts/doctor.sh` prints
   `warn: fixture repo unreachable (offline or no auth); skipping live check` when unavailable,
   and the live part is then `verified-unreachable`, not failing.
-- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including 520+ behavioral
+- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including 540+ behavioral
   assertions; 3 clean-clone skips on an unconfigured clone).
 
 - **Clone.** Run `gh repo clone Zane-dev16/factory-verify-fixture` (SSH) into a temp dir, then
@@ -53,10 +53,14 @@ Preconditions:
   worktree; let `cleanupTask` delete the local and remote branches instead), pull the base
   branch, then call `mergeTask(taskId)`. It refuses while the commit is not on the base branch
   and returns `meets the merge gate at <sha>` once it is.
-- **Cleanup.** In a separate turn after `mergeTask` finishes (never batched in parallel with
-  `mergeTask`), call `cleanupTask(taskId)` with no path. Confirm `git worktree list` drops the
-  lane, `git branch -a` drops `factory/<id>` and `remotes/origin/factory/<id>`, and
-  `git ls-remote origin` no longer lists `refs/heads/factory/<id>`.
+- **Cleanup.** After `mergeTask` (same-turn `mergeTask` + `cleanupTask` is serialised per scope;
+  reverse-order `cleanupTask` before `mergeTask` refuses cleanly without partial removal), call
+  `cleanupTask(taskId)` with no path. Confirm `git worktree list` drops the lane, `git branch -a`
+  drops `factory/<id>` and `remotes/origin/factory/<id>`, and `git ls-remote origin` no longer
+  lists `refs/heads/factory/<id>`.
+- **Zero-supervisor-trip & tool-count check.** Inspect the captured head and reviewer JSONL traces
+  to verify 0 `contact_supervisor` / supervisor calls and 0 phantom factory tool calls in the
+  reviewer session, and record the head tool-call count between the last build commit and merge.
 - **Proof.** Save clone log, the repo's own test output, `git worktree list`, `/factory tasks`,
   `gh pr status`, `git ls-remote origin`, and gate output under
   `.pi/factory/verify/<UTC-stamp>/real-repo-fixture/`.
