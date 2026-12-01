@@ -3063,6 +3063,45 @@ test("head section names the verification skill path and skill directory when pr
   record(section.includes(skillDir), "head section names the skill directory for skill-relative files", section.slice(0, 400));
 });
 
+test("head section resolves optional standard-commit skill honestly when present or absent", async () => {
+  const dir = workspace();
+  fakeVerify(dir);
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), JSON.stringify({ scopeDir: dir, mode: "on" }));
+  const prevEnv = process.env.FACTORY_STANDARD_COMMIT_SKILL;
+  const presentFile = path.join(dir, "custom-standard-commit.md");
+  fs.writeFileSync(presentFile, "# custom standard-commit\n");
+  const missingFile = path.join(dir, "does-not-exist", "SKILL.md");
+  try {
+    process.env.FACTORY_STANDARD_COMMIT_SKILL = presentFile;
+    const { run, emit } = harness(dir);
+    await run("factory");
+    const withSkill = { systemPromptOptions: { sections: {} } };
+    await emit("before_agent_start", withSkill);
+    const presentSection = String(withSkill.systemPromptOptions.sections.factory ?? "");
+    record(
+      presentSection.includes(`(also documented in ${presentFile})`),
+      "head section names the resolved standard-commit skill path when the file exists",
+      presentSection.slice(0, 400),
+    );
+
+    process.env.FACTORY_STANDARD_COMMIT_SKILL = missingFile;
+    const withoutSkill = { systemPromptOptions: { sections: {} } };
+    await emit("before_agent_start", withoutSkill);
+    const absentSection = String(withoutSkill.systemPromptOptions.sections.factory ?? "");
+    record(
+      !absentSection.includes(missingFile) &&
+        absentSection.includes("optional standard-commit skill not installed") &&
+        absentSection.includes("FACTORY_STANDARD_COMMIT_SKILL"),
+      "head section degrades honestly when the standard-commit skill file is absent",
+      absentSection.slice(0, 400),
+    );
+  } finally {
+    if (prevEnv === undefined) delete process.env.FACTORY_STANDARD_COMMIT_SKILL;
+    else process.env.FACTORY_STANDARD_COMMIT_SKILL = prevEnv;
+  }
+});
+
 test("pi.skills lists only shipped skills and the cut catalog stays deleted", () => {
   const pkg = readJson(new URL("../package.json", import.meta.url));
   const skills = Array.isArray(pkg?.pi?.skills) ? pkg.pi.skills : [];

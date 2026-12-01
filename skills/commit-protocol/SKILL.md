@@ -12,8 +12,10 @@ role-private — only builder and head receive it.
 
 Identity and message expectations follow Conventional Commits (`type(scope): summary`,
 imperative lowercase summary, no trailing period, <=72 chars, identity from git config matching
-`.pi/factory.json`, no env overrides). If the `standard-commit` skill is installed on your
-machine, read it when you commit:
+`.pi/factory.json`, no env overrides). If the optional `standard-commit` skill is installed on
+your machine (at `$FACTORY_STANDARD_COMMIT_SKILL` or `~/.agents/skills/standard-commit/SKILL.md`),
+read it when you commit; if it is absent, this protocol and `scripts/commit-guard.mjs` are
+self-contained and authoritative:
 
     ~/.agents/skills/standard-commit/SKILL.md
 
