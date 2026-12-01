@@ -9,13 +9,15 @@ One authority per fact:
 
 | Fact | Authority | Notes |
 | --- | --- | --- |
-| Task lifecycle, size, approvals, check, lane, role sessions, events | `<scope>/.pi/factory/durable/factory.sqlite` (WAL sidecars) | One pi-durable ledger per scope. Written only by the factory tools. |
+| Task lifecycle, size, author session, cold review verdict, check, lane, events | `<scope>/.pi/factory/durable/factory.sqlite` (WAL sidecars) | One pi-durable ledger per scope. Written only by the factory tools. |
 | Commits, branches, worktrees, base-branch ancestry | git | `mergeTask` confirms the approved SHA is on the recorded base; `ensureWorktree` reads the branch tip; `cleanupTask` proves the worktree is gone. |
 | Model turns and chat | Pi sessions | The durable `Harness` is opened with a providerless `createModels()` (empty catalog) and never generates. |
 | Writes to the ledger | Factory tools only | No agent writes task state by hand; there is no JSON, markdown, or dual-write fallback. |
 
 Mapping: the **head** is the scope ledger conversation; a **lane** is the task's one `lane`
-record (path, branch, base, tip, state); a **worker** is one `factory.role` session.
+record (path, branch, base, tip, state); each task owns one `factory.task` anchor. Worker and
+cold-reviewer runs execute directly via native Pi `subagent` (`agent="delegate"`, `cwd=<lane>`,
+explicit `options.skill`) with no fake-nesting `factory.role` state machine.
 
 ## Task state
 
@@ -29,21 +31,26 @@ record (path, branch, base, tip, state); a **worker** is one `factory.role` sess
   compatibility reader, and no dual write. Old files left in a checkout are inert and safe to
   delete; `/factory tasks` reads only the durable store.
 
-## Role sessions and the merge gate
+## Cold review and the merge gate
 
-- Every `launchAgent` call opens one `factory.role` session before the spawn attempt, owned by
-  the task's `factory.task` anchor. The session sleeps on a signal while live and records a
-  terminal outcome (role, commit, ok) when it settles.
-- `recordApproval` requires a session for that role and settles the newest live one in the same
-  commit. A terminal session with the same verdict is idempotent; a different commit or `ok`
-  needs a new role run. `ok:false` is a valid verdict.
-- `canMerge` re-reads the approval's `sessionTaskId`: the session must exist, be terminal, and
-  match this task, role, owner/anchor, commit, and `ok:true`. A bare approval, a live session, a
-  receipt borrowed from another task, or a mismatched verdict is refused.
-- A verifier approval still needs the configured check to have passed at that exact commit,
-  recorded by `runCheck` in the task's lane on a clean tree. Architecture-sized work also needs a
-  docs-updater receipt. `merged` and `abandoned` close live sessions; `paused` leaves them.
-- Tool names and parameters are unchanged from the pre-rebase factory.
+- The head dispatches workers and cold reviewers directly with Pi's native `subagent` tool
+  (`agent="delegate"`, `async=false`, `cwd=<lane>`, explicit `options.skill`). `launchAgent`,
+  `recordApproval`, `approvalReceipt`, and the sleeping `factory.role` session state machine were
+  deleted because `pi-subagents` marks `subagent` model-only and head-issued receipts only proved
+  tool-call order, not independent review.
+- `setStatus` records the candidate commit and its `authorSessionId` (explicitly, from the
+  commit's `Factory-Author-Session` trailer, or from the caller's session).
+- `recordReview(taskId, commit, ok, reviewerSessionId?, summary?)` records the cold gatekeeper's
+  verdict (covering real-artifact verification via `.pi/skills/verify-<app>/SKILL.md` plus
+  unmerged Standards and Spec diff passes). It refuses any verdict whose `reviewerSessionId`
+  matches the author session or is missing. When the scope configures a `check`, `ok: true` also
+  requires a passing clean-tree `runCheck` at that exact commit.
+- `canMerge` enforces: size verdict (plus per-task plan for `architecture`), passing `runCheck`
+  at the exact commit when configured, and a passing cold review whose `reviewerSessionId` is
+  strictly distinct from both the task's `authorSessionId` and any `Factory-Author-Session`
+  trailer on the commit. If no separate author session is recorded, `canMerge` fails closed when
+  `reviewerSessionId` matches the calling session.
+- `merged` and `abandoned` settle the task's `factory.task` anchor; `paused` leaves it live.
 
 ## Commit scopes (`commitScopes`)
 
@@ -75,8 +82,7 @@ The factory's `commit-msg` hook (`scripts/commit-guard.mjs`) enforces Convention
 - `cleanupTask` records the final tip, prunes, and records `removed` only when the path is
   actually gone. For a merged task, it also deletes any surviving local or `origin` remote lane
   branch (and prunes any stale remote-tracking ref), while non-merged tasks keep their branches.
-  A survivor is recorded `dead` and reported as incomplete. Status is preserved; terminal tasks
-  also close any stray live session.
+  A survivor is recorded `dead` and reported as incomplete. Status is preserved.
 - `mergeTask` uses the recorded base unless an explicit base is passed (a conflicting base is
   refused), verifies the commit is on it, records the merge event, and flips the status.
 
@@ -139,9 +145,10 @@ The old JSON/latch engine was deleted only after both dummy runs and the real ta
 - `/setup-factory` update mode never overwrites a recorded check; when the recorded
   `check.command` is missing it re-inspects the repo and records a newly added `scripts/prove.sh`
   (or a `package.json` test script), wiring the range check exactly as a fresh setup does.
-- `recordApproval` waits up to 2 s for the terminal receipt it just signalled and names the
-  timeout in its result: the approval is still recorded, and `canMerge` keeps refusing it until
-  that session is terminal (fail-closed).
+- Cold review separation relies on session identity (`ctx.sessionManager.getSessionId()`,
+  `Factory-Author-Session` commit trailers, and `authorSessionId`/`reviewerSessionId`). A host
+  context that does not expose a session id must pass an explicit `reviewerSessionId` distinct
+  from the author session; missing or matching session ids fail closed.
 - The locked-worktree refusal hint depends on git's English wording; older git gets the truthful
   generic fallback.
 - Lane paths and branches derive from the task id, sanitized to `[A-Za-z0-9_-]`. An id that

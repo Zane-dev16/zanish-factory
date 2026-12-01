@@ -1,8 +1,10 @@
 # zanish-factory
 
-Pi factory package (`package.json`). Runs a head agent that dispatches `builder`, `verifier`, and
-`reviewer` through one git worktree lane per task, stores task state in a durable SQLite ledger,
-and merges only when terminal role-session receipts and checks match the exact commit.
+Pi factory package (`package.json`). Runs a head agent that dispatches a `builder` worker and a
+cold `reviewer` gatekeeper directly through Pi's native `subagent` tool inside one git worktree
+lane per task, stores task state in a durable SQLite ledger, and merges only when a passing
+`runCheck` and a cold review from a fresh context (distinct from the author session) match the
+exact commit.
 
 ## 1. Prerequisites
 
@@ -73,9 +75,8 @@ bash scripts/verify-factory.sh
 ```
 
 This runs the static contract checks, commit-guard checks (skipping workspace-only hook/range
-checks on an unconfigured clone), the model-only subagent handoff regression check
-(`skills/verify-factory/scripts/check-model-only-handoff.mjs`), and the full deterministic
-behavioral tool suite (`node scripts/verify-tools.mjs`, 578+ assertions against temp repos).
+checks on an unconfigured clone), and the full deterministic behavioral tool suite
+(`node scripts/verify-tools.mjs`, 520+ assertions against temp repos).
 
 For a full preflight (runtime, hooks, gate, worktrees, and optional live fixture check) or
 per-feature verification recipes, use the verification skill shipped in this repo at
@@ -90,7 +91,8 @@ bash skills/verify-factory/scripts/doctor.sh
 Once task zero has generated `.pi/skills/verify-<app>/SKILL.md`, factory mode is active (toggle
 anytime with `/factory` or `/factory off`). Send a normal message describing the change you want.
 The head records a size verdict, opens a lane under `.pi/factory/worktrees/<taskId>`, dispatches
-builder/verifier/reviewer, runs the configured check, and merges only when the gate passes.
+a worker and a cold reviewer directly via native `subagent` (`agent="delegate"`, `cwd=<lane>`,
+explicit `options.skill`), runs the configured check, and merges only when the gate passes.
 
 Inspect task state and lanes anytime with:
 

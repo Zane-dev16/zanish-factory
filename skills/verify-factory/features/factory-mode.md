@@ -2,15 +2,15 @@
 
 **What it is.** The extension's user surface: `/factory` toggles mode (`on | off | status |
 tasks`); `/setup-factory` creates or updates the workspace config; the tools move a task through
-`planVerdict`, `launchAgent`, `ensureWorktree`, `runCheck`, `recordApproval`, `canMerge`,
-`mergeTask`, `cleanupTask`, with `setStatus`, `requestHuman`, and `doneForNow` alongside.
+`planVerdict`, `ensureWorktree`, `runCheck`, `recordReview`, `canMerge`, `mergeTask`,
+`cleanupTask`, with `setStatus`, `requestHuman`, and `doneForNow` alongside.
 
 State lives in the workspace, not the package:
 
 - `.pi/factory.json` — scope, agreed roles, identity, commit scopes, configured check.
-- `.pi/factory/durable/factory.sqlite` — task state (status, size, commit, role sessions,
-  approvals with their terminal session receipts, check, lane, events); WAL sidecars. The old
-  per-task JSON and markdown files are inert; the engine writes neither.
+- `.pi/factory/durable/factory.sqlite` — task state (status, size, commit, authorSessionId, cold
+  review verdict with reviewerSessionId, check, lane, events); WAL sidecars. The old per-task
+  JSON and markdown files are inert; the engine writes neither.
 - `.pi/factory/worktrees/<taskId>` — the task lane; `.pi/factory/plan/<taskId>.md` — the plan.
 - `.pi/factory/task-zero.md` — the task-zero brief.
 
@@ -37,7 +37,7 @@ against dummy repos. Useful cases to grep:
 
 ```bash
 node scripts/verify-tools.mjs > /tmp/tools.out 2>&1
-grep -E 'approval|merge gate|cleanupTask|role session|setup-factory records' /tmp/tools.out
+grep -E 'cold review|merge gate|cleanupTask|setup-factory records' /tmp/tools.out
 ```
 
 Drive a real lane only with a task id that exists; `ensureWorktree` records the lane on the task
@@ -47,13 +47,13 @@ confirm the recorded state and the evidence, not to re-run the task.
 **What end state proves it works.** All of these together:
 
 - `/factory status` names the workspace and the durable store (`Durable store: ...`);
-  `/factory tasks` lists one line per task with status, size, commit, role sessions, and missing
-  approvals.
-- The durable ledger records the size verdict, role sessions, approvals with the exact commit and
-  terminal session receipt each covers, the lane, and the check result at that commit.
-- The verifier approval is refused until a passing `runCheck` exists at that exact commit in the
-  recorded lane; reviewer approval is the merge minimum; architecture work also needs a plan at
-  `.pi/factory/plan/<id>.md` and a docs-updater approval.
+  `/factory tasks` lists one line per task with status, size, commit, cold review status, and
+  missing gate requirements.
+- The durable ledger records the size verdict, author session id, cold review verdict (exact
+  commit + distinct `reviewerSessionId`), lane, and check result at that commit.
+- `recordReview` with `ok: true` is refused when the reviewer session matches the author session
+  or when a configured `check` has no passing `runCheck` at that exact commit; architecture work
+  also needs a plan at `.pi/factory/plan/<id>.md`.
 - `canMerge` names what is still missing instead of returning a bare false; `mergeTask` refuses
   until the approved commit is on the recorded base, and `cleanupTask` removes the recorded lane
   only after proving the path is gone.

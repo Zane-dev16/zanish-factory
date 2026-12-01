@@ -6,10 +6,7 @@ bash script that checks every invariant and exits 0 only when nothing failed. It
 - static contract checks: required files (including this verification skill), registered
   commands/tools, role briefs, skill wiring, merge-gate logic, hook and protocol files;
 - commit-guard checks: hook wiring, `base..HEAD` range, and the printed example message;
-- model-only subagent handoff regression check:
-  `skills/verify-factory/scripts/check-model-only-handoff.mjs` (runs in the gate and fails
-  hard on any regression after commit `8acc6e0`);
-- the behavioral tool gate: `scripts/verify-tools.mjs` (see `tool-harness.md`, 629+ assertions).
+- the behavioral tool gate: `scripts/verify-tools.mjs` (see `tool-harness.md`, 520+ assertions).
 
 There is no `npm test` and no `node --test` suite. This script is the suite.
 
@@ -62,8 +59,8 @@ bash scripts/verify-factory.sh
 
 Known states, neither of which is a silent pass:
 
-- `FAIL: model-only subagent handoff check` — a regression in the `launchAgent` direct-launch
-  handoff path (fixed in `8acc6e0`); the gate fails closed (exit 1).
+- `FAIL: behavioral tool gate` — inspect `/tmp/factory-tools-gate.log` for the failing behavioral
+  assertion.
 - `FAIL: enclosing hook wiring check` — an enclosing workspace repo points `core.hooksPath` at
   another checkout (for example a removed lane). Repair by running
   `bash scripts/install-hooks.sh <enclosing-repo>` from the checkout you are verifying.
