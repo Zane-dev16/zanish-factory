@@ -1894,13 +1894,14 @@ export default function factory(pi: ExtensionAPI): void {
     name: "recordReview",
     label: "Record cold review",
     description:
-      "Record a cold review verdict for a task on an exact commit. Approval requires separate standards and spec axis verdicts, each with findings/evidence; a single combined ok is refused. A verdict without axes can only be a rejection. The verdict must come from a fresh reviewer session distinct from the session that authored the commit.",
+      "Record a cold review verdict for a task on an exact commit. The boolean ok is required: approval needs ok: true plus separate standards and spec axis verdicts, each with findings/evidence; a single combined ok without axes is refused, and an omitted ok is refused rather than derived. A verdict without axes can only be a rejection. The verdict must come from a fresh reviewer session distinct from the session that authored the commit.",
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       commit: Type.String({ minLength: 1, description: "Exact commit reviewed" }),
-      ok: Type.Optional(
-        Type.Boolean({ description: "Combined VERDICT; an explicit false always rejects, and approval also requires both axes to pass (pass true only when VERDICT is PASS, Verify included)" }),
-      ),
+      ok: Type.Boolean({
+        description:
+          "Required combined VERDICT (pass true only when VERDICT is PASS, Verify included). Approval also requires both axes to pass; false rejects, including a bare rejection without axes, and an omitted ok is refused",
+      }),
       reviewerSessionId: Type.Optional(
         Type.String({ minLength: 1, description: "Child run/session id of the fresh reviewer context taken from the subagent dispatch result (defaults to caller session id)" }),
       ),
@@ -1950,6 +1951,11 @@ export default function factory(pi: ExtensionAPI): void {
       const standardsParam = params.standards as { ok?: boolean; findings?: string } | undefined;
       const specParam = params.spec as { ok?: boolean; findings?: string } | undefined;
       const refusalDetails = { taskId: params.taskId, commit: canonicalCommit, reviewerSessionId: reviewerSession };
+      if (typeof params.ok !== "boolean")
+        return textResult(
+          `Refused: recordReview requires an explicit boolean ok; an omitted or non-boolean ok is never treated as approval. Nothing recorded for "${params.taskId}".`,
+          refusalDetails,
+        );
       if ((standardsParam === undefined) !== (specParam === undefined))
         return textResult(
           `Refused: cold review requires both standards and spec axis verdicts with findings/evidence; provide both or neither. Nothing recorded for "${params.taskId}".`,
@@ -1958,11 +1964,6 @@ export default function factory(pi: ExtensionAPI): void {
       if (standardsParam === undefined && params.ok === true)
         return textResult(
           `Refused: approving cold review requires explicit per-axis verdicts for both standards and spec (with findings/evidence); a single combined approval is not enough. Nothing recorded for "${params.taskId}".`,
-          refusalDetails,
-        );
-      if (standardsParam === undefined && params.ok === undefined)
-        return textResult(
-          `Refused: cold review requires explicit standards and spec axis verdicts (with findings/evidence), or ok=false for an outright rejection. Nothing recorded for "${params.taskId}".`,
           refusalDetails,
         );
       if (
@@ -1977,8 +1978,8 @@ export default function factory(pi: ExtensionAPI): void {
         ? { ok: standardsParam.ok === true, findings: standardsParam.findings.trim() }
         : null;
       const spec: ReviewAxis | null = specParam ? { ok: specParam.ok === true, findings: specParam.findings.trim() } : null;
-      // A pass on one axis never approves: both must pass, and an explicit ok:false still rejects.
-      const approved = standards !== null && spec !== null ? standards.ok && spec.ok && params.ok !== false : false;
+      // A pass on one axis never approves: both must pass, and an explicit ok:true must accompany them.
+      const approved = params.ok === true && standards !== null && spec !== null && standards.ok && spec.ok;
       const configuredCheck = checkCommand(ctx.cwd);
       if (approved && configuredCheck) {
         const checkCommit = task.check?.commit ? await canonicaliseStoredCommit(ctx, task.check.commit, task) : null;

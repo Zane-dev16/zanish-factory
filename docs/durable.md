@@ -50,10 +50,12 @@ explicit `options.skill`) with no fake-nesting `factory.role` state machine.
   session or is missing. Approval requires both axis verdicts: `standards` (repo conventions,
   cited by `file:line`) and `spec` (the task as written, cited by requirement), each with
   non-empty findings/evidence. The head passes `ok: verdict === "PASS" && standards.ok &&
-  spec.ok` (the overall `VERDICT` is `PASS` only when `VERIFY` also passes) and `recordReview`
-  preserves an explicit `ok: false`, so a pass on one axis never approves, a `VERIFY: FAIL` with
-  both axes passing still stores a rejection, and a single combined "looks fine" without axes is
-  refused. A bare `ok: false` rejection without axes is still recorded.
+  spec.ok` (the overall `VERDICT` is `PASS` only when `VERIFY` also passes). `ok` is required: an
+  omitted or non-boolean `ok` is refused and records nothing, so a missing combined verdict never
+  derives approval. `recordReview` preserves an explicit `ok: false`, so a pass on one axis never
+  approves, a `VERIFY: FAIL` with both axes passing still stores a rejection, and a single
+  combined "looks fine" without axes is refused. A bare `ok: false` rejection without axes is
+  still recorded.
   When the scope configures a `check`, approval also requires a passing clean-tree `runCheck` at
   that exact commit. The stored summary keeps `### STANDARDS (PASS|FAIL)` and `### SPEC
   (PASS|FAIL)` as separate sections, with any extra summary under `### SUMMARY`. Each axis body

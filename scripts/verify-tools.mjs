@@ -584,15 +584,49 @@ test("two-axis cold review gates approval and names the failing axis", async () 
     specFailGate,
   );
 
-  // Omitting ok derives approval from both axes, and /factory tasks shows each axis.
-  const derived = await reviewer.call("recordReview", {
+  // Omitting ok is refused (fail-closed) rather than derived from the axes; nothing is recorded.
+  const beforeOmitted = JSON.stringify((await readTaskFile(dir, "tx1")).review);
+  const omitted = await reviewer.call("recordReview", {
     taskId: "tx1",
     commit: "abcdef1",
     reviewerSessionId: "reviewer-two-axis",
     standards: { ok: true, findings: "clean: app.ts:10 matches the named shape" },
     spec: { ok: true, findings: "requirement 1 covered" },
   });
-  record(derived.includes("ok=true"), "omitting ok derives approval from both passing axes", derived);
+  record(
+    omitted.startsWith("Refused:") && omitted.includes("explicit boolean ok"),
+    "omitting ok is refused even when both axes pass",
+    omitted,
+  );
+  const nonBoolean = await reviewer.call("recordReview", {
+    taskId: "tx1",
+    commit: "abcdef1",
+    ok: "true",
+    reviewerSessionId: "reviewer-two-axis",
+    standards: { ok: true, findings: "clean: app.ts:10 matches the named shape" },
+    spec: { ok: true, findings: "requirement 1 covered" },
+  });
+  record(
+    nonBoolean.startsWith("Refused:") && nonBoolean.includes("explicit boolean ok"),
+    "a non-boolean ok is refused",
+    nonBoolean,
+  );
+  record(
+    JSON.stringify((await readTaskFile(dir, "tx1")).review) === beforeOmitted,
+    "refused omitted and non-boolean ok reviews record nothing",
+    JSON.stringify((await readTaskFile(dir, "tx1")).review),
+  );
+
+  // An explicit ok:true with both passing axes still records approval, and /factory tasks shows each axis.
+  const explicitPass = await reviewer.call("recordReview", {
+    taskId: "tx1",
+    commit: "abcdef1",
+    ok: true,
+    reviewerSessionId: "reviewer-two-axis",
+    standards: { ok: true, findings: "clean: app.ts:10 matches the named shape" },
+    spec: { ok: true, findings: "requirement 1 covered" },
+  });
+  record(explicitPass.includes("ok=true"), "an explicit ok=true with both passing axes approves", explicitPass);
   await head.run("factory", "tasks");
   record(
     head.notices.some((n) => n.includes("review ok@abcdef1 (standards=PASS, spec=PASS, reviewer-two-axis)")),
@@ -615,6 +649,40 @@ test("two-axis cold review gates approval and names the failing axis", async () 
     head.notices.some((n) => n.includes("review ok@abcdef1 (forged-reviewer)")),
     "/factory tasks falls back cleanly for a legacy review without axes",
     JSON.stringify(head.notices),
+  );
+});
+
+test("a malformed ledger axis is dropped on read and never approves", async () => {
+  const dir = workspace();
+  const head = harness(dir, { sessionId: "head-malformed", hasUI: true });
+  await head.call("planVerdict", { taskId: "mal1", size: "small", why: "malformed axis normalization" });
+  await head.call("setStatus", { taskId: "mal1", status: "reviewing", commit: "abcdef1" });
+  await durableOf(mod).updateTask(dir, "mal1", (t) => {
+    t.review = {
+      commit: "abcdef1",
+      ok: true,
+      reviewerSessionId: "reviewer-mal1",
+      at: new Date().toISOString(),
+      standards: { ok: "yes", findings: 123 },
+      spec: { ok: true, findings: "requirement 1 covered by app.test.ts:3" },
+    };
+  });
+  const stored = await readTaskFile(dir, "mal1");
+  record(
+    stored.review?.standards === undefined,
+    "normalizeReview drops a malformed standards axis on read",
+    JSON.stringify(stored.review),
+  );
+  record(
+    stored.review?.spec?.ok === true && stored.review?.spec?.findings === "requirement 1 covered by app.test.ts:3",
+    "normalizeReview preserves the valid spec axis",
+    JSON.stringify(stored.review?.spec),
+  );
+  const gate = await head.call("canMerge", { taskId: "mal1" });
+  record(
+    gate.includes("lacks separate Standards and Spec axis verdicts"),
+    "canMerge refuses a review whose malformed axis was dropped",
+    gate,
   );
 });
 

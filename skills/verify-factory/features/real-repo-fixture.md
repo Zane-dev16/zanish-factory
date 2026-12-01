@@ -45,8 +45,10 @@ Preconditions:
 - **Gate.** Call `canMerge(taskId)`. Refusals carry a `Next: ...` repair call. Confirm two-way
   cold-review enforcement: `recordReview` and `canMerge`/`mergeTask` refuse when the reviewer
   session matches the author session (`authorSessionId` or `Factory-Author-Session` commit
-  trailer), and allow once a distinct fresh reviewer session records `ok: true` at the exact
-  commit. Also confirm `canMerge` blocks paused, abandoned, merged, missing verdict, stale
+  trailer), and allow only once a distinct fresh reviewer session records `ok: true` at the exact
+  commit WITH both passing `standards` and `spec` axes (each carrying findings/evidence).
+  Confirm a single combined `ok: true` approval without axes, and an omitted `ok`, are both
+  refused. Also confirm `canMerge` blocks paused, abandoned, merged, missing verdict, stale
   reviews, and blockers.
 - **Merge.** Perform the merge into the base branch (avoid `gh pr merge --delete-branch` while
   the lane worktree is still checked out, because git refuses to delete a branch in use by a
