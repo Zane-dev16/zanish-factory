@@ -165,8 +165,8 @@ function configPath(cwd: string): string {
   return path.join(cwd, CONFIG_REL);
 }
 
-// The recorded identity is read from the repo's git config once at setup time; the commit
-// guard later compares git config and every commit against that one recorded value.
+// Repo-local config only: used for settings that must describe this repo (core.hooksPath),
+// never for the identity a commit will carry.
 function gitConfigValue(cwd: string, key: string): string {
   try {
     return execFileSync("git", ["-C", cwd, "config", "--local", key], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -175,9 +175,23 @@ function gitConfigValue(cwd: string, key: string): string {
   }
 }
 
+// Effective config (local, falling back to global/system) is exactly what a commit in this
+// repo would carry and what scripts/commit-guard.mjs reads. Outside a git work tree `git
+// config` would still surface the host's global identity, so a non-git directory reads nothing.
+function gitEffectiveConfigValue(cwd: string, key: string): string {
+  if (!isGitRepo(cwd)) return "";
+  try {
+    return execFileSync("git", ["-C", cwd, "config", key], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  } catch {
+    return "";
+  }
+}
+
+// The recorded identity is read from the repo's effective git config once at setup time; the
+// commit guard later compares git config and every commit against that one recorded value.
 function recordedIdentity(cwd: string): { name: string; email: string } | null {
-  const name = gitConfigValue(cwd, "user.name");
-  const email = gitConfigValue(cwd, "user.email");
+  const name = gitEffectiveConfigValue(cwd, "user.name");
+  const email = gitEffectiveConfigValue(cwd, "user.email");
   return name && email ? { name, email } : null;
 }
 
@@ -2674,7 +2688,7 @@ async function createFactory(
   } else {
     emit(
       ctx,
-      'No identity recorded: set git config user.name "..." and git config user.email "..." in this repo, then re-run /setup-factory to record it.',
+      'No identity recorded: set git config user.name "..." and git config user.email "..." (local or global), then re-run /setup-factory to record it.',
     );
   }
 
@@ -2824,45 +2838,45 @@ async function updateFactory(
   const recordedName = typeof config?.identity?.name === "string" ? config.identity.name.trim() : "";
   const recordedEmail = typeof config?.identity?.email === "string" ? config.identity.email.trim() : "";
   const recordedComplete = recordedName !== "" && recordedEmail !== "";
-  const localName = gitConfigValue(scopeDir, "user.name");
-  const localEmail = gitConfigValue(scopeDir, "user.email");
-  const localComplete = localName !== "" && localEmail !== "";
+  const gitName = gitEffectiveConfigValue(scopeDir, "user.name");
+  const gitEmail = gitEffectiveConfigValue(scopeDir, "user.email");
+  const localComplete = gitName !== "" && gitEmail !== "";
   if (recordedComplete) {
-    if (localComplete && (localName !== recordedName || localEmail !== recordedEmail)) {
+    if (localComplete && (gitName !== recordedName || gitEmail !== recordedEmail)) {
       let replace = false;
       if (ctx.hasUI) {
         const yes = await ctx.ui.confirm(
-          `Replace the recorded identity ${recordedName} <${recordedEmail}> with git config ${localName} <${localEmail}>?`,
+          `Replace the recorded identity ${recordedName} <${recordedEmail}> with git config ${gitName} <${gitEmail}>?`,
           "The recorded identity is what the commit guard checks every commit against, so a replacement changes what commits must carry.",
         );
         replace = yes === true;
       }
       if (replace) {
-        config.identity = { name: localName, email: localEmail };
+        config.identity = { name: gitName, email: gitEmail };
         changed.push("identity");
-        emit(ctx, `Identity: ${localName} <${localEmail}> (replaced the recorded value after confirmation)`);
+        emit(ctx, `Identity: ${gitName} <${gitEmail}> (replaced the recorded value after confirmation)`);
       } else {
         unchanged.push("identity");
         emit(ctx, `Identity: ${recordedName} <${recordedEmail}> (unchanged)`);
         human.push(
-          `git config identity ${localName} <${localEmail}> differs from the recorded identity; the recorded value was kept. Re-run /setup-factory and confirm to replace it, or align git config.`,
+          `git config identity ${gitName} <${gitEmail}> differs from the recorded identity; the recorded value was kept. Re-run /setup-factory and confirm to replace it, or align git config.`,
         );
       }
     } else {
       unchanged.push("identity");
       emit(ctx, `Identity: ${recordedName} <${recordedEmail}> (unchanged)`);
       if (!localComplete)
-        human.push("git config user.name/email are missing; set them and re-run /setup-factory if the recorded identity should change.");
+        human.push("no git identity is set (local, global, or system); set it and re-run /setup-factory if the recorded identity should change.");
     }
   } else if (localComplete) {
-    config.identity = { name: localName, email: localEmail };
+    config.identity = { name: gitName, email: gitEmail };
     changed.push("identity");
-    emit(ctx, `Identity: ${localName} <${localEmail}>`);
+    emit(ctx, `Identity: ${gitName} <${gitEmail}>`);
   } else {
     unchanged.push("identity");
     emit(
       ctx,
-      'No identity recorded: set git config user.name "..." and git config user.email "..." in this repo, then re-run /setup-factory to record it.',
+      'No identity recorded: set git config user.name "..." and git config user.email "..." (local or global), then re-run /setup-factory to record it.',
     );
     human.push("no identity is recorded and git config has none; set both, then re-run /setup-factory.");
   }

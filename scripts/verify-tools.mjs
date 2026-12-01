@@ -3822,6 +3822,59 @@ test("a missing, incomplete, or unreadable factory identity fails closed with a 
   record(range.status !== 0, "range mode refuses too when the identity is missing", `status ${range.status}`);
 });
 
+// D1: identity is the repo's *effective* git config (local falling back to global/system),
+// the same lookup commit-guard.mjs uses. Global config is isolated per test so the suite is
+// hermetic on any host, and every env override is restored in a finally block.
+async function withGitEnv(overrides, fn) {
+  const saved = {};
+  for (const [key, value] of Object.entries(overrides)) {
+    saved[key] = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+function globalIdentityFile(dir, name = "Global Dev", email = "global@example.com") {
+  const file = path.join(dir, "global.gitconfig");
+  fs.writeFileSync(file, `[user]\n\tname = ${name}\n\temail = ${email}\n`);
+  return file;
+}
+
+function emptyGlobalIdentityFile(dir) {
+  const file = path.join(dir, "empty.gitconfig");
+  fs.writeFileSync(file, "");
+  return file;
+}
+
+function unsetLocalIdentity(repo) {
+  for (const key of ["user.name", "user.email"]) {
+    try {
+      runGit(repo, ["config", "--unset", key]);
+    } catch {
+      // already unset
+    }
+  }
+}
+
+function localIdentity(repo) {
+  const read = (key) => {
+    try {
+      return runGit(repo, ["config", "--local", "--get", key]).trim();
+    } catch {
+      return "";
+    }
+  };
+  return { name: read("user.name"), email: read("user.email") };
+}
+
 test("/setup-factory records the repo identity and prints it", async () => {
   const dir = tempGitRepo();
   fs.rmSync(path.join(dir, ".pi"), { recursive: true, force: true });
@@ -3849,23 +3902,135 @@ test("/setup-factory records the repo identity and prints it", async () => {
 
 test("/setup-factory without a git identity omits the field and says how to set it", async () => {
   const dir = workspace();
-  fakeRepo(dir); // not a git repo, so git config has nothing to read
-  const logs = [];
-  const orig = console.log;
-  console.log = (...a) => logs.push(a.join(" "));
-  try {
-    const { run } = harness(dir);
-    await run("setup-factory");
-  } finally {
-    console.log = orig;
-  }
+  fakeRepo(dir); // not a git repo: a host global identity must not leak into the config
+  const globalFile = globalIdentityFile(dir);
+  const logs = await withGitEnv({ GIT_CONFIG_GLOBAL: globalFile, GIT_CONFIG_NOSYSTEM: "1" }, () =>
+    withLogs(async () => {
+      const { run } = harness(dir);
+      await run("setup-factory");
+    }),
+  );
   const config = readConfig(dir);
-  record(!("identity" in config), "setup omits the identity field when git config has none", JSON.stringify(Object.keys(config)));
+  record(!("identity" in config), "setup omits the identity field in a non-git directory even with a global identity", JSON.stringify(Object.keys(config)));
   record(
     logs.join("\n").includes('git config user.name "..."'),
     "setup prints how to set the identity",
     logs.join("\n"),
   );
+});
+
+test("/setup-factory records the effective global identity on a fresh clone", async () => {
+  const repo = tempGitRepo();
+  // A commit gives the fresh repo an observed scope, so the guarded commit below passes.
+  fs.writeFileSync(path.join(repo, "app.js"), "export const x = 1;\n");
+  runGit(repo, ["add", "app.js"]);
+  runGit(repo, ["commit", "-q", "-m", "feat(factory): seed"]);
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  unsetLocalIdentity(repo); // a fresh clone whose user.name/email live only in ~/.gitconfig
+  const globalFile = globalIdentityFile(repo);
+  await withGitEnv({ GIT_CONFIG_GLOBAL: globalFile, GIT_CONFIG_NOSYSTEM: "1" }, async () => {
+    const logs = await withLogs(async () => {
+      const { run } = harness(repo);
+      await run("setup-factory");
+    });
+    const config = readConfig(repo);
+    record(
+      config.identity?.name === "Global Dev" && config.identity?.email === "global@example.com",
+      "setup records the global identity when no local identity exists",
+      JSON.stringify(config.identity),
+    );
+    record(
+      logs.join("\n").includes("Identity: Global Dev <global@example.com>"),
+      "setup prints the global identity in the summary",
+      logs.join("\n"),
+    );
+    record(
+      JSON.stringify(localIdentity(repo)) === JSON.stringify({ name: "", email: "" }),
+      "setup never writes a local git identity to record it",
+      JSON.stringify(localIdentity(repo)),
+    );
+
+    fs.writeFileSync(path.join(repo, "MSG"), "feat(factory): commit with the global identity\n");
+    const res = runGuard(["--message-file", path.join(repo, "MSG")], repo);
+    record(res.status === 0, "a commit carrying the recorded global identity passes commit-guard", res.stdout);
+  });
+});
+
+test("/setup-factory prefers the local identity over the global identity", async () => {
+  const repo = tempGitRepo(); // local Test Dev
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  const globalFile = globalIdentityFile(repo);
+  await withGitEnv({ GIT_CONFIG_GLOBAL: globalFile, GIT_CONFIG_NOSYSTEM: "1" }, async () => {
+    const logs = await withLogs(async () => {
+      const { run } = harness(repo);
+      await run("setup-factory");
+    });
+    const config = readConfig(repo);
+    record(
+      config.identity?.name === "Test Dev" && config.identity?.email === "dev@example.com",
+      "the local identity wins over the global identity",
+      JSON.stringify(config.identity),
+    );
+    record(!logs.join("\n").includes("Global Dev"), "setup never reports the shadowed global identity", logs.join("\n"));
+  });
+});
+
+test("update records the effective identity when the factory has none", async () => {
+  const globalOnly = tempGitRepo();
+  unsetLocalIdentity(globalOnly);
+  const globalCfg = path.join(globalOnly, ".pi", "factory.json");
+  const globalSeeded = readJson(globalCfg);
+  delete globalSeeded.identity;
+  fs.writeFileSync(globalCfg, `${JSON.stringify(globalSeeded, null, 2)}\n`);
+  const globalFile = globalIdentityFile(globalOnly);
+  await withGitEnv({ GIT_CONFIG_GLOBAL: globalFile, GIT_CONFIG_NOSYSTEM: "1" }, async () => {
+    const logs = await withLogs(async () => {
+      const { run } = harness(globalOnly);
+      await run("setup-factory");
+    });
+    const config = readConfig(globalOnly);
+    record(
+      config.identity?.name === "Global Dev" && config.identity?.email === "global@example.com",
+      "an update fills the missing identity from global git config",
+      JSON.stringify(config.identity),
+    );
+    record(logs.join("\n").includes("Identity: Global Dev <global@example.com>"), "the update prints the picked-up identity", logs.join("\n"));
+  });
+
+  const localWins = tempGitRepo(); // local Test Dev
+  const localCfg = path.join(localWins, ".pi", "factory.json");
+  const localSeeded = readJson(localCfg);
+  delete localSeeded.identity;
+  fs.writeFileSync(localCfg, `${JSON.stringify(localSeeded, null, 2)}\n`);
+  const shadowedGlobal = globalIdentityFile(localWins);
+  await withGitEnv({ GIT_CONFIG_GLOBAL: shadowedGlobal, GIT_CONFIG_NOSYSTEM: "1" }, async () => {
+    await withLogs(async () => {
+      const { run } = harness(localWins);
+      await run("setup-factory");
+    });
+    const config = readConfig(localWins);
+    record(
+      config.identity?.name === "Test Dev" && config.identity?.email === "dev@example.com",
+      "an update keeps local-over-global precedence",
+      JSON.stringify(config.identity),
+    );
+  });
+});
+
+test("a git repo with neither local nor global identity omits the field", async () => {
+  const repo = tempGitRepo();
+  fs.rmSync(path.join(repo, ".pi"), { recursive: true, force: true });
+  unsetLocalIdentity(repo);
+  const emptyGlobal = emptyGlobalIdentityFile(repo);
+  const logs = await withGitEnv({ GIT_CONFIG_GLOBAL: emptyGlobal, GIT_CONFIG_NOSYSTEM: "1" }, () =>
+    withLogs(async () => {
+      const { run } = harness(repo);
+      await run("setup-factory");
+    }),
+  );
+  const config = readConfig(repo);
+  record(!("identity" in config), "identity is omitted when neither local nor global config has one", JSON.stringify(Object.keys(config)));
+  record(logs.join("\n").includes('git config user.name "..."'), "the repair line is printed", logs.join("\n"));
 });
 
 // Setup-update fixtures: real temp repos with a pre-existing factory config. The extension
@@ -4085,18 +4250,21 @@ test("update with neither recorded nor git identity writes nothing and prints th
   delete seeded.identity;
   fs.writeFileSync(cfg, `${JSON.stringify(seeded, null, 2)}\n`);
   const bytes = fs.readFileSync(cfg, "utf8");
-  const logs = await withLogs(async () => {
-    const { run } = harness(repo);
-    await run("setup-factory");
+  const emptyGlobal = emptyGlobalIdentityFile(repo);
+  await withGitEnv({ GIT_CONFIG_GLOBAL: emptyGlobal, GIT_CONFIG_NOSYSTEM: "1" }, async () => {
+    const logs = await withLogs(async () => {
+      const { run } = harness(repo);
+      await run("setup-factory");
+    });
+    const config = readConfig(repo);
+    record(!("identity" in config), "no identity key is invented", JSON.stringify(Object.keys(config)));
+    record(
+      logs.join("\n").includes('git config user.name "..."'),
+      "the existing repair line is printed",
+      logs.join("\n"),
+    );
+    record(fs.readFileSync(cfg, "utf8") === bytes, "no identity write means no config write", "config changed");
   });
-  const config = readConfig(repo);
-  record(!("identity" in config), "no identity key is invented", JSON.stringify(Object.keys(config)));
-  record(
-    logs.join("\n").includes('git config user.name "..."'),
-    "the existing repair line is printed",
-    logs.join("\n"),
-  );
-  record(fs.readFileSync(cfg, "utf8") === bytes, "no identity write means no config write", "config changed");
 });
 
 test("update mode re-detects a check that appears after the first setup", async () => {
