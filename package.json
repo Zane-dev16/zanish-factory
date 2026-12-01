@@ -3,6 +3,28 @@
   "version": "0.1.0",
   "description": "Autonomous software workspace operated through Pi.",
   "license": "MIT",
+  "author": "Irell Zane",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Zane-dev16/zanish-factory.git"
+  },
+  "homepage": "https://github.com/Zane-dev16/zanish-factory#readme",
+  "bugs": {
+    "url": "https://github.com/Zane-dev16/zanish-factory/issues"
+  },
+  "keywords": [
+    "pi",
+    "pi-package",
+    "pi-extension",
+    "factory",
+    "subagents",
+    "worktree",
+    "code-review",
+    "durable"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "type": "module",
   "pi": {
     "extensions": ["./extensions/factory.ts"],
