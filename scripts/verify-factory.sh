@@ -14,9 +14,10 @@ EXT="$ROOT/extensions/factory.ts"
 [ -f "$ROOT/package.json" ] && ok "package.json exists" || no "package.json exists"
 [ -f "$EXT" ] && ok "extensions/factory.ts exists" || no "extensions/factory.ts exists"
 
-for f in agents/head.md agents/builder.md agents/verifier.md agents/reviewer.md skills/maintain-factory/SKILL.md skills/addressing-blockers/SKILL.md; do
+for f in agents/head.md agents/builder.md agents/reviewer.md skills/maintain-factory/SKILL.md skills/addressing-blockers/SKILL.md; do
   [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
 done
+[ ! -f "$ROOT/agents/verifier.md" ] && ok "agents/verifier.md folded into agents/reviewer.md" || no "agents/verifier.md folded into agents/reviewer.md"
 
 has "$EXT" 'registerCommand("factory"' && ok "/factory registered" || no "/factory registered"
 has "$EXT" 'before_agent_start' && ok "mode injects via before_agent_start" || no "mode injects via before_agent_start"
@@ -125,7 +126,9 @@ done
 
 has "$ROOT/agents/builder.md" 'model-the-domain' && ok "builder shape-first pointer present" || no "builder shape-first pointer present"
 has "$ROOT/agents/builder.md" 'prototype-variants' && ok "builder prototype-variants pointer present" || no "builder prototype-variants pointer present"
-has "$ROOT/agents/reviewer.md" 'named shape' && ok "reviewer shape check present" || no "reviewer shape check present"
+has "$ROOT/agents/reviewer.md" 'named shapes' && ok "reviewer shape check present" || no "reviewer shape check present"
+has "$ROOT/agents/reviewer.md" 'parent of `SKILL.md`' && ok "reviewer resolves verification skill-relative paths against the skill directory" || no "reviewer resolves verification skill-relative paths against the skill directory"
+has "$ROOT/agents/reviewer.md" 'Two-axis' && ok "reviewer two-axis present" || no "reviewer two-axis present"
 has "$ROOT/agents/head.md" 'one short question' && ok "head clarify-if-unclear present" || no "head clarify-if-unclear present"
 
 [ -f "$ROOT/agents/planner.md" ] && ok "agents/planner.md exists" || no "agents/planner.md exists"
@@ -142,7 +145,6 @@ for f in skills/garden/SKILL.md skills/retro/SKILL.md skills/prototype-variants/
 done
 
 [ -f "$ROOT/agents/evaluator.md" ] && ok "agents/evaluator.md exists" || no "agents/evaluator.md exists"
-has "$ROOT/agents/reviewer.md" 'Two-axis' && ok "reviewer two-axis present" || no "reviewer two-axis present"
 has "$ROOT/agents/head.md" 'one-way door' && ok "head one-way-door pause present" || no "head one-way-door pause present"
 
 has "$EXT" 'requestHuman' && ok "requestHuman tool present" || no "requestHuman tool present"

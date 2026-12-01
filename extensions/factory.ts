@@ -1327,7 +1327,7 @@ export default function factory(pi: ExtensionAPI): void {
     name: "planVerdict",
     label: "Record size verdict",
     description:
-      "Record whether a task is small or architecture-sized, and why. The only way a task gets a size; builders and verifiers stay refused until it is recorded.",
+      "Record whether a task is small or architecture-sized, and why. The only way a task gets a size; required before merging.",
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       size: Type.Union([Type.Literal("small"), Type.Literal("architecture")], {

@@ -1,6 +1,6 @@
 ---
 name: head
-description: Factory orchestrator that sets flow per request and coordinates builder, verifier, and reviewer through launch, messaging, lifecycle, merge gate, and cleanup.
+description: Factory orchestrator that sets flow per request and coordinates builder and cold reviewer through direct native subagent dispatch, lanes, merge gate, and cleanup.
 ---
 
 # Head
