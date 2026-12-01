@@ -174,7 +174,7 @@ function harness(cwd, options = {}, m = mod) {
           ui.bashResult === undefined
             ? defaultBashResult(args?.command)
             : typeof ui.bashResult === "function"
-              ? ui.bashResult(args?.command)
+              ? await ui.bashResult(args?.command)
               : ui.bashResult;
         return {
           toolCall: { name, arguments: args },
@@ -4059,6 +4059,177 @@ test("fresh repo bootstraps its own commitScopes so the first commit can use its
     JSON.stringify(readConfig(repo2).commitScopes) === JSON.stringify(["api", "web", "docs"]),
     "interactive setup records user-entered commitScopes on bootstrap",
     JSON.stringify(readConfig(repo2).commitScopes),
+  );
+});
+
+test("same-turn parallel recordReview and canMerge sees the committed cold review", async () => {
+  const dir = gitLaneRepo();
+  withCheck(dir, "test -f README.md");
+  // Add a tiny async delay on git commands so recordReview's git rev-parse/show yields while
+  // canMerge would otherwise race ahead against the uncommitted ledger.
+  const asyncBash = (command) =>
+    new Promise((resolve) => setTimeout(() => resolve(realBash(dir)(command)), 15));
+  const { call } = harness(dir, { bashResult: asyncBash, sessionId: "author-race1" });
+  await call("ensureWorktree", { taskId: "race-rev" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "race-rev");
+  fs.writeFileSync(path.join(lane, "work.txt"), "hello\n");
+  runGit(lane, ["add", "-A"]);
+  runGit(lane, ["commit", "-q", "-m", "feat: parallel review race"]);
+  const sha = runGit(lane, ["rev-parse", "HEAD"]).trim();
+
+  await call("planVerdict", { taskId: "race-rev", size: "small", why: "parallel race test" });
+  await call("setStatus", { taskId: "race-rev", status: "reviewing", commit: sha });
+  await call("runCheck", { taskId: "race-rev" });
+
+  // Emit recordReview and canMerge concurrently in the same parallel tool turn.
+  const [reviewOut, gateOut] = await Promise.all([
+    call("recordReview", {
+      taskId: "race-rev",
+      commit: sha,
+      ok: true,
+      reviewerSessionId: "reviewer-race1",
+      summary: "Standards PASS, Spec PASS, Verify PASS",
+    }),
+    call("canMerge", { taskId: "race-rev" }),
+  ]);
+  record(
+    reviewOut.includes(`Recorded cold review for "race-rev" at ${sha}: ok=true`),
+    "parallel recordReview commits the cold review verdict",
+    reviewOut,
+  );
+  record(
+    gateOut.includes(`Task "race-rev" meets the merge gate at ${sha}`) &&
+      !gateOut.includes("lacks a cold review"),
+    "parallel canMerge sees the committed cold review instead of stale state",
+    gateOut,
+  );
+});
+
+test("same-turn parallel mergeTask and cleanupTask sees merged state and removes branch (and reverse order refuses cleanly)", async () => {
+  // Case 1: mergeTask and cleanupTask emitted in parallel (same turn).
+  const dir = gitLaneRepo();
+  withCheck(dir, "test -f README.md");
+  const asyncBash = (command) =>
+    new Promise((resolve) => setTimeout(() => resolve(realBash(dir)(command)), 15));
+  const { call } = harness(dir, { bashResult: asyncBash, sessionId: "author-race2" });
+  await call("ensureWorktree", { taskId: "race-mc" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "race-mc");
+  fs.writeFileSync(path.join(lane, "merged.txt"), "done\n");
+  runGit(lane, ["add", "-A"]);
+  runGit(lane, ["commit", "-q", "-m", "feat: parallel merge+cleanup"]);
+  const sha = runGit(lane, ["rev-parse", "HEAD"]).trim();
+
+  await call("planVerdict", { taskId: "race-mc", size: "small", why: "parallel merge/cleanup race" });
+  await call("setStatus", { taskId: "race-mc", status: "reviewing", commit: sha });
+  await call("runCheck", { taskId: "race-mc" });
+  await call("recordReview", { taskId: "race-mc", commit: sha, ok: true, reviewerSessionId: "reviewer-race2" });
+  // Land the commit on main before calling mergeTask + cleanupTask in parallel.
+  runGit(dir, ["merge", "--ff-only", sha]);
+
+  const [mergeOut, cleanOut] = await Promise.all([
+    call("mergeTask", { taskId: "race-mc" }),
+    call("cleanupTask", { taskId: "race-mc" }),
+  ]);
+  record(
+    mergeOut.includes(`Task "race-mc" meets the merge gate at ${sha}`),
+    "parallel mergeTask confirms the merge",
+    mergeOut,
+  );
+  record(
+    cleanOut.includes('Task "race-mc" merged. Resources released.') && !cleanOut.includes("still reviewing"),
+    "parallel cleanupTask sees status === merged instead of stale reviewing",
+    cleanOut,
+  );
+  record(!fs.existsSync(lane), "parallel cleanupTask removes the worktree", String(fs.existsSync(lane)));
+  const localBranch = spawnSync("git", ["-C", dir, "show-ref", "--verify", "--quiet", "refs/heads/factory/race-mc"]);
+  record(
+    localBranch.status !== 0,
+    "parallel cleanupTask deletes the local lane branch instead of leaving it behind",
+    `show-ref exit=${localBranch.status}`,
+  );
+
+  // Case 2: reverse order (cleanupTask issued before mergeTask in the same parallel turn)
+  // must either complete both safely or refuse cleanly with a clear message, never silently skip
+  // branch deletion while claiming resources were released.
+  const dir2 = gitLaneRepo();
+  withCheck(dir2, "test -f README.md");
+  const asyncBash2 = (command) =>
+    new Promise((resolve) => setTimeout(() => resolve(realBash(dir2)(command)), 15));
+  const h2 = harness(dir2, { bashResult: asyncBash2, sessionId: "author-race3" });
+  await h2.call("ensureWorktree", { taskId: "race-cm" });
+  const lane2 = path.join(dir2, ".pi", "factory", "worktrees", "race-cm");
+  fs.writeFileSync(path.join(lane2, "merged2.txt"), "done2\n");
+  runGit(lane2, ["add", "-A"]);
+  runGit(lane2, ["commit", "-q", "-m", "feat: reverse parallel cleanup+merge"]);
+  const sha2 = runGit(lane2, ["rev-parse", "HEAD"]).trim();
+
+  await h2.call("planVerdict", { taskId: "race-cm", size: "small", why: "reverse order merge/cleanup" });
+  await h2.call("setStatus", { taskId: "race-cm", status: "reviewing", commit: sha2 });
+  await h2.call("runCheck", { taskId: "race-cm" });
+  await h2.call("recordReview", { taskId: "race-cm", commit: sha2, ok: true, reviewerSessionId: "reviewer-race3" });
+  runGit(dir2, ["merge", "--ff-only", sha2]);
+
+  const [cleanFirst, mergeSecond] = await Promise.all([
+    h2.call("cleanupTask", { taskId: "race-cm" }),
+    h2.call("mergeTask", { taskId: "race-cm" }),
+  ]);
+  const branch2 = spawnSync("git", ["-C", dir2, "show-ref", "--verify", "--quiet", "refs/heads/factory/race-cm"]);
+  const cleanRefused = cleanFirst.startsWith("Refused:");
+  const cleanMergedAndDeleted =
+    cleanFirst.includes('Task "race-cm" merged. Resources released.') &&
+    !fs.existsSync(lane2) &&
+    branch2.status !== 0;
+  record(
+    mergeSecond.includes(`Task "race-cm" meets the merge gate at ${sha2}`),
+    "reverse-order parallel mergeTask still confirms the merge",
+    mergeSecond,
+  );
+  record(
+    cleanRefused || cleanMergedAndDeleted,
+    "reverse-order parallel cleanupTask either refuses cleanly or sees merged state and deletes the branch (never silently skips)",
+    JSON.stringify({ cleanFirst, laneExists: fs.existsSync(lane2), branchExit: branch2.status }),
+  );
+  if (cleanRefused) {
+    record(
+      fs.existsSync(lane2) && branch2.status === 0,
+      "when reverse-order cleanupTask refuses, it leaves worktree and branch intact until cleanup runs after merge",
+      JSON.stringify({ laneExists: fs.existsSync(lane2), branchExit: branch2.status }),
+    );
+    const followUpClean = await h2.call("cleanupTask", { taskId: "race-cm" });
+    const branchAfter = spawnSync("git", ["-C", dir2, "show-ref", "--verify", "--quiet", "refs/heads/factory/race-cm"]);
+    record(
+      followUpClean.includes('Task "race-cm" merged. Resources released.') &&
+        !fs.existsSync(lane2) &&
+        branchAfter.status !== 0,
+      "re-running cleanupTask after merge cleans both worktree and local branch",
+      JSON.stringify({ followUpClean, laneExists: fs.existsSync(lane2), branchExit: branchAfter.status }),
+    );
+  }
+});
+
+test("direct durable updateTask and readTask on the same scope serialise without stale reads", async () => {
+  const dir = workspace();
+  const durable = durableOf(mod);
+  await durable.updateTask(dir, "d-race", (t) => {
+    t.status = "running";
+  });
+  const [updated, observed] = await Promise.all([
+    durable.updateTask(dir, "d-race", async (t) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      t.status = "reviewing";
+      t.commit = "abcdef1";
+    }),
+    durable.readTask(dir, "d-race"),
+  ]);
+  record(
+    updated.task.status === "reviewing" && updated.task.commit === "abcdef1",
+    "durable updateTask commits after an async change callback",
+    JSON.stringify(updated.task),
+  );
+  record(
+    observed?.status === "reviewing" && observed?.commit === "abcdef1",
+    "concurrent durable readTask waits for the in-flight updateTask and observes committed state",
+    JSON.stringify(observed),
   );
 });
 
