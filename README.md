@@ -10,7 +10,7 @@ exact commit.
 
 Check that you have:
 
-- **Pi** (`pi --version`), **Node.js** (`node --version`), and **git** (`git --version`)
+- **Pi** (`pi --version`), **Node.js 22.19+** (`node --version`), and **git** (`git --version`)
 - A target **git repository** with `user.name` and `user.email` configured:
   ```bash
   git config user.name && git config user.email
@@ -27,8 +27,8 @@ Install `pi-subagents`, then clone this repo, install its runtime dependency
 # Prerequisite subagent extension
 pi install npm:pi-subagents
 
-# Clone and install zanish-factory (use the SSH URL if the repo is private)
-git clone <repo-url> zanish-factory
+# Clone and install zanish-factory
+git clone https://github.com/Zane-dev16/zanish-factory.git
 cd zanish-factory
 npm install
 pi install "$PWD"          # add -l to install for one project only
@@ -106,14 +106,14 @@ Inspect task state and lanes anytime with:
 | Symptom | Cause & fix |
 | --- | --- |
 | `Missing prerequisite: the "subagent" tool is not installed` | Run `pi install npm:pi-subagents`, restart Pi, and re-run `/setup-factory`. |
-| `the factory store needs @earendil-works/pi-durable` | Run `npm install` inside your `zanish-factory` checkout (or `npm install @earendil-works/pi-durable@1.6.0`). |
+| `Durable store unavailable: @earendil-works/pi-durable is not installed` | Run `npm install` inside your `zanish-factory` checkout (or `npm install @earendil-works/pi-durable@1.6.0`). |
 | `No identity recorded` | Run `git config user.name "..."` and `git config user.email "..."` in the project repo, then re-run `/setup-factory`. |
 | Commit rejected with `scope "..." is outside ...` | Use one of the listed scopes or edit `"commitScopes"` in `.pi/factory.json`. |
 | `core.hooksPath` dangling after moving/re-cloning the package | Re-run `bash scripts/install-hooks.sh <repo-path>` from the current `zanish-factory` checkout. |
 | Duplicate factory package loaded | Keep only one `zanish-factory` entry across global and project `pi list` output (`pi remove <old-source>`). |
 
-For engine internals — authority split, durable task state, lane recovery, `commitScopes`, version
-pin, and acceptance evidence — see [`docs/durable.md`](docs/durable.md).
+For engine internals — authority split, durable task state, lane recovery, `commitScopes`, and
+version pin — see [`docs/durable.md`](docs/durable.md).
 
 ## Licence
 
