@@ -20,8 +20,9 @@ record (path, branch, base, tip, state); a **worker** is one `factory.role` sess
 ## Task state
 
 - Store: `<scope>/.pi/factory/durable/factory.sqlite` (plus `-wal`/`-shm`). Created on first
-  factory call; `/setup-factory` adds `.pi/` to the repository's `.gitignore` (and this package
-  ignores `.pi/` too), so factory state and evidence stay out of git commits.
+  factory call; `/setup-factory` ignores `.pi/` through the repository's `.git/info/exclude`
+  (and this package ignores `.pi/` too), so factory state and evidence stay out of git commits
+  without dirtying the tracked `.gitignore`.
 - The engine writes no per-task markdown log. `setStatus` pause/resume reads the last 20 ledger
   events plus `git log --oneline -5`.
 - The pre-rebase per-task JSON path is no longer read or written. There is no migration, no

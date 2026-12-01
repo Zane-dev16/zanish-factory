@@ -50,17 +50,19 @@ Inside your project's git repository, run:
 
 What setup writes and wires:
 
-- `.pi/factory.json` — agreed flow, detected check command, git identity, and `commitScopes`
-  (observed from conventional git history, or bootstrapped from `package.json`/repo name +
-  `docs`, `chore` for a fresh repo)
-- `.gitignore` — adds `.pi/` if absent so factory state, worktrees, and evidence stay uncommitted
+- `.pi/factory.json` — agreed flow, detected check command, git identity (local git config
+  falling back to global/system), and `commitScopes` (observed from conventional git history,
+  or bootstrapped from `package.json`/repo name + `docs`, `chore` for a fresh repo)
+- `.git/info/exclude` — adds `.pi/` if git does not already ignore it, keeping factory state,
+  worktrees, and evidence uncommitted without touching the tracked `.gitignore` or dirtying
+  `git status`
 - `core.hooksPath` — points at this package's tracked `commit-msg` hook
 - `.pi/factory/task-zero.md` — starts task zero, which generates `.pi/skills/verify-<app>/SKILL.md`
   (in headless/print mode, send one follow-up prompt such as `Continue with task zero.`)
 
 Re-running `/setup-factory` later updates the existing configuration in place (repairing hooks,
-`.gitignore`, identity, `commitScopes`, and check). Edit `commitScopes` in `.pi/factory.json` at
-any time to change allowed commit scopes.
+`.git/info/exclude` ignore entry, identity, `commitScopes`, and check). Edit `commitScopes` in
+`.pi/factory.json` at any time to change allowed commit scopes.
 
 ## 4. Verify factory works
 
