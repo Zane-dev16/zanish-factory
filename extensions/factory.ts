@@ -12,6 +12,7 @@ import {
   readLedger,
   readTask,
   resolveScopeDir,
+  runInScope,
   storePath,
   updateTask,
   type LedgerCheck as CheckRun,
@@ -627,13 +628,17 @@ function durableTool<T extends { execute: (...args: any[]) => Promise<any> }>(de
   return {
     ...definition,
     async execute(...args: any[]) {
-      try {
-        return await execute(...args);
-      } catch (error) {
-        const message = storeFailure(error);
-        if (message === null) throw error;
-        return textResult(message, { durable: false });
-      }
+      const ctx = args[4];
+      const run = async () => {
+        try {
+          return await execute(...args);
+        } catch (error) {
+          const message = storeFailure(error);
+          if (message === null) throw error;
+          return textResult(message, { durable: false });
+        }
+      };
+      return typeof ctx?.cwd === "string" && ctx.cwd ? runInScope(ctx.cwd, run) : run();
     },
   } as T;
 }
@@ -1969,6 +1974,31 @@ export default function factory(pi: ExtensionAPI): void {
       const notes: string[] = [];
       const lane = task?.lane ?? null;
       const target = params.worktree ?? lane?.path ?? null;
+      // Refuse cleanly when cleanupTask arrives before mergeTask on a commit that already meets
+      // the merge gate and has landed on the base branch: removing the worktree while status is
+      // still reviewing/running would silently skip deleting the local and remote lane branches
+      // and strand them behind. Running mergeTask first (or re-running cleanupTask after it)
+      // completes cleanly with nothing lost.
+      if (
+        task &&
+        task.status !== "merged" &&
+        task.status !== "abandoned" &&
+        task.commit &&
+        lane &&
+        target === lane.path &&
+        hasBashTool(ctx)
+      ) {
+        const gate = await canMerge(params.taskId, task, ctx.cwd, ctx);
+        if (gate.ok) {
+          const canonicalCommit = gate.commit ?? task.commit;
+          const reached = await commitOnBase(ctx, canonicalCommit, task.baseBranch ?? undefined);
+          if (reached.on)
+            return textResult(
+              `Refused: task "${params.taskId}" is still ${task.status}, but ${canonicalCommit} meets the merge gate and is already on ${reached.base || task.baseBranch || "the base branch"}. Running cleanupTask before mergeTask would leave branch ${lane.branch} behind. Nothing was removed. Next: call mergeTask("${params.taskId}"), then cleanupTask("${params.taskId}").`,
+              { taskId: params.taskId, lane: target, removed: false, pendingMerge: true },
+            );
+        }
+      }
       let tip = lane && target === lane.path ? lane.tip : null;
       let wasPresent = false;
       let removal = "";
@@ -2200,10 +2230,11 @@ export default function factory(pi: ExtensionAPI): void {
         return;
       }
       if (cmd === "tasks") {
-        // Read-only: a committed snapshot only, so this never writes, moves a status, or starts a turn.
+        // Read-only: wait for any in-flight same-scope tool mutation to settle, then read a
+        // committed snapshot so `/factory tasks` never sees stale mid-turn state and writes nothing.
         let ledger: LedgerSnapshot;
         try {
-          ledger = await readLedger(ctx.cwd);
+          ledger = await runInScope(ctx.cwd, () => readLedger(ctx.cwd));
         } catch (error) {
           const message = storeFailure(error);
           if (message === null) throw error;

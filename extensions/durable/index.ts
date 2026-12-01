@@ -5,7 +5,15 @@ import type {
   TaskStatus,
 } from "./definitions.ts";
 import { emptyLedgerTask } from "./definitions.ts";
-import { storeFor, resolveScopeDir, storePath, DurableUnavailableError, INSTALL_LINE, closeStores } from "./store.ts";
+import {
+  storeFor,
+  resolveScopeDir,
+  storePath,
+  DurableUnavailableError,
+  INSTALL_LINE,
+  closeStores,
+  runInScope,
+} from "./store.ts";
 
 /**
  * Ledger operations. Every mutating factory tool goes through `updateTask`, which writes the
@@ -16,7 +24,7 @@ import { storeFor, resolveScopeDir, storePath, DurableUnavailableError, INSTALL_
  * each factory task owns one `factory.task` anchor.
  */
 export type { LedgerBlocker, LedgerCheck, LedgerEvent, LedgerReview, LedgerTask, FactoryLedger, TaskStatus, TaskSize } from "./definitions.ts";
-export { DurableUnavailableError, INSTALL_LINE, closeStores, resolveScopeDir, storeFor, storePath };
+export { DurableUnavailableError, INSTALL_LINE, closeStores, resolveScopeDir, runInScope, storeFor, storePath };
 
 export type LedgerSnapshot = FactoryLedger;
 
@@ -73,12 +81,14 @@ function normalizeTask(task: LedgerTask): void {
 
 /** Committed ledger for a scope; an untouched scope reads as the empty ledger, writing nothing. */
 export async function readLedger(scopeDir: string): Promise<LedgerSnapshot> {
-  const store = await storeFor(scopeDir);
-  const snapshot = await store.harness.snapshot(store.runtime.definitions.ledger, store.root.id, store.runtime.context);
-  const ledger = snapshot ? clone(snapshot as FactoryLedger) : { tasks: {}, events: [] };
-  if (!ledger.tasks) ledger.tasks = {};
-  for (const task of Object.values(ledger.tasks)) normalizeTask(task);
-  return ledger;
+  return runInScope(scopeDir, async () => {
+    const store = await storeFor(scopeDir);
+    const snapshot = await store.harness.snapshot(store.runtime.definitions.ledger, store.root.id, store.runtime.context);
+    const ledger = snapshot ? clone(snapshot as FactoryLedger) : { tasks: {}, events: [] };
+    if (!ledger.tasks) ledger.tasks = {};
+    for (const task of Object.values(ledger.tasks)) normalizeTask(task);
+    return ledger;
+  });
 }
 
 export async function readTask(scopeDir: string, taskId: string): Promise<LedgerTask | null> {
@@ -115,66 +125,68 @@ export async function updateTask(
   change: TaskChange,
   options: UpdateOptions = {},
 ): Promise<UpdateResult> {
-  const store = await storeFor(scopeDir);
-  const { ledger, task: factoryTask, settle } = store.runtime.definitions;
-  return store.root.commit(
-    async (tx: any) => {
-      const doc = (await tx.doc(ledger, store.root.id)) as FactoryLedger;
-      // Assign, then read back through the draft: only the draft proxy records ops, so mutating
-      // a locally built object would be visible now and gone after the next open.
-      if (!doc.tasks[taskId]) doc.tasks[taskId] = emptyLedgerTask(nowIso());
-      normalizeTask(doc.tasks[taskId]);
-      const task = doc.tasks[taskId];
-      // A terminal anchor cannot be revived, so a task moved back out of a terminal status gets
-      // a new one. The record is read before any table write, as tx.signal() requires.
-      const anchor = task.anchorTaskId ? await tx.task(task.anchorTaskId) : undefined;
-      const anchorTerminal = anchor?.state?.status === "terminal";
-      const anchorNeedsCreate = !task.anchorTaskId || (anchorTerminal && !TERMINAL_STATUSES.has(task.status));
-      if (options.settle && task.anchorTaskId && !anchorTerminal) {
-        if (
-          anchor !== undefined &&
-          anchor.state.status !== "terminal" &&
-          anchor.state.status !== "completing" &&
-          !anchor.abortRequested
-        ) {
-          await tx.signal(task.anchorTaskId, settle, "settle", { status: options.settle }).catch(() => null);
+  return runInScope(scopeDir, async () => {
+    const store = await storeFor(scopeDir);
+    const { ledger, task: factoryTask, settle } = store.runtime.definitions;
+    return store.root.commit(
+      async (tx: any) => {
+        const doc = (await tx.doc(ledger, store.root.id)) as FactoryLedger;
+        // Assign, then read back through the draft: only the draft proxy records ops, so mutating
+        // a locally built object would be visible now and gone after the next open.
+        if (!doc.tasks[taskId]) doc.tasks[taskId] = emptyLedgerTask(nowIso());
+        normalizeTask(doc.tasks[taskId]);
+        const task = doc.tasks[taskId];
+        // A terminal anchor cannot be revived, so a task moved back out of a terminal status gets
+        // a new one. The record is read before any table write, as tx.signal() requires.
+        const anchor = task.anchorTaskId ? await tx.task(task.anchorTaskId) : undefined;
+        const anchorTerminal = anchor?.state?.status === "terminal";
+        const anchorNeedsCreate = !task.anchorTaskId || (anchorTerminal && !TERMINAL_STATUSES.has(task.status));
+        if (options.settle && task.anchorTaskId && !anchorTerminal) {
+          if (
+            anchor !== undefined &&
+            anchor.state.status !== "terminal" &&
+            anchor.state.status !== "completing" &&
+            !anchor.abortRequested
+          ) {
+            await tx.signal(task.anchorTaskId, settle, "settle", { status: options.settle }).catch(() => null);
+          }
+        }
+        let createdAnchor: number | null = null;
+        if (anchorNeedsCreate) {
+          task.anchorTaskId = await tx.createTask(factoryTask, { taskId }, { ownership: { kind: "conversation" } });
+          createdAnchor = task.anchorTaskId;
+        }
+        await change(task, { tx, anchorTaskId: task.anchorTaskId as number });
+        task.updatedAt = nowIso();
+        // The revival branch only applies when this commit did not already create the anchor: a
+        // terminal anchor and a status the change writes as live needs a fresh one, once.
+        if (!createdAnchor && (!task.anchorTaskId || (anchorTerminal && !TERMINAL_STATUSES.has(task.status)))) {
+          task.anchorTaskId = await tx.createTask(factoryTask, { taskId }, { ownership: { kind: "conversation" } });
+          createdAnchor = task.anchorTaskId;
+        }
+        if (options.event) {
+          doc.events.push({
+            at: task.updatedAt,
+            taskId,
+            kind: options.event.kind,
+            ...(options.event.commit ? { commit: options.event.commit } : {}),
+            ...(options.event.note ? { note: options.event.note } : {}),
+          });
+        }
+        return { task: clone(task), eventCount: taskEventCount(doc, taskId), createdAnchor };
+      },
+      store.runtime.context,
+    ).then(async (result: UpdateResult & { createdAnchor?: number | null }) => {
+      // A settle that created its anchor in this commit cannot signal it in the same commit
+      // (tx.signal() reads the table first), so it delivers the signal in a commit of its own.
+      if (options.settle && result.createdAnchor) {
+        try {
+          await store.harness.signal(result.createdAnchor as any, settle, "settle", { status: options.settle }, store.runtime.context);
+        } catch {
+          // the anchor is already terminal or gone; the ledger status stands either way
         }
       }
-      let createdAnchor: number | null = null;
-      if (anchorNeedsCreate) {
-        task.anchorTaskId = await tx.createTask(factoryTask, { taskId }, { ownership: { kind: "conversation" } });
-        createdAnchor = task.anchorTaskId;
-      }
-      await change(task, { tx, anchorTaskId: task.anchorTaskId as number });
-      task.updatedAt = nowIso();
-      // The revival branch only applies when this commit did not already create the anchor: a
-      // terminal anchor and a status the change writes as live needs a fresh one, once.
-      if (!createdAnchor && (!task.anchorTaskId || (anchorTerminal && !TERMINAL_STATUSES.has(task.status)))) {
-        task.anchorTaskId = await tx.createTask(factoryTask, { taskId }, { ownership: { kind: "conversation" } });
-        createdAnchor = task.anchorTaskId;
-      }
-      if (options.event) {
-        doc.events.push({
-          at: task.updatedAt,
-          taskId,
-          kind: options.event.kind,
-          ...(options.event.commit ? { commit: options.event.commit } : {}),
-          ...(options.event.note ? { note: options.event.note } : {}),
-        });
-      }
-      return { task: clone(task), eventCount: taskEventCount(doc, taskId), createdAnchor };
-    },
-    store.runtime.context,
-  ).then(async (result: UpdateResult & { createdAnchor?: number | null }) => {
-    // A settle that created its anchor in this commit cannot signal it in the same commit
-    // (tx.signal() reads the table first), so it delivers the signal in a commit of its own.
-    if (options.settle && result.createdAnchor) {
-      try {
-        await store.harness.signal(result.createdAnchor as any, settle, "settle", { status: options.settle }, store.runtime.context);
-      } catch {
-        // the anchor is already terminal or gone; the ledger status stands either way
-      }
-    }
-    return { task: result.task, eventCount: result.eventCount };
+      return { task: result.task, eventCount: result.eventCount };
+    });
   });
 }

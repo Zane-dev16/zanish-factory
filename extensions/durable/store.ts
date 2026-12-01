@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Harness } from "@earendil-works/pi-durable";
@@ -97,6 +98,41 @@ export type ScopeStore = {
 };
 
 const stores = new Map<string, Promise<ScopeStore>>();
+const scopeQueues = new Map<string, Promise<void>>();
+const activeScopes = new AsyncLocalStorage<Set<string>>();
+
+/**
+ * Serialise operations targeting the same factory scope in arrival order (re-entrant for nested
+ * store calls inside an already-queued operation on the same scope).
+ *
+ * When a model emits dependent factory tool calls in one parallel turn (for example
+ * `recordReview` + `canMerge`, or `mergeTask` + `cleanupTask`), every tool executes its
+ * read/verify/commit cycle inside one FIFO queue per scope dir. A later read or gate call
+ * therefore waits for any earlier in-flight mutation to commit before reading the ledger,
+ * eliminating same-turn stale reads without arbitrary sleeps or prompt workarounds.
+ */
+export function runInScope<T>(scopeDir: string, fn: () => Promise<T>): Promise<T> {
+  const key = resolveScopeDir(scopeDir);
+  const held = activeScopes.getStore();
+  if (held?.has(key)) return fn();
+  const prev = scopeQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => current);
+  scopeQueues.set(key, tail);
+  return prev
+    .then(() => {
+      const nextHeld = new Set(held);
+      nextHeld.add(key);
+      return activeScopes.run(nextHeld, fn);
+    })
+    .finally(() => {
+      release();
+      if (scopeQueues.get(key) === tail) scopeQueues.delete(key);
+    });
+}
 
 async function openStore(scopeDir: string): Promise<ScopeStore> {
   const runtime = await durableRuntime();
