@@ -132,6 +132,8 @@ has "$ROOT/agents/reviewer.md" 'Two-axis' && ok "reviewer two-axis present" || n
 has "$ROOT/agents/reviewer.md" 'VERDICT:' && ok "reviewer brief asks for a structured VERDICT instead of calling recordReview" || no "reviewer brief asks for a structured VERDICT instead of calling recordReview"
 ! grep -qE 'with `recordReview\(' "$ROOT/agents/reviewer.md" && ok "reviewer brief does not instruct delegate to call recordReview" || no "reviewer brief does not instruct delegate to call recordReview"
 has "$ROOT/agents/head.md" 'details.runId' && ok "head brief records reviewer verdict using child dispatch id" || no "head brief records reviewer verdict using child dispatch id"
+has "$ROOT/agents/head.md" 'never pass `--delete-branch`' && ok "head brief forbids --delete-branch before cleanupTask" || no "head brief forbids --delete-branch before cleanupTask"
+has "$ROOT/skills/verify-factory/SKILL.md" 'never pass `--delete-branch`' && ok "verify-factory cleanup section forbids --delete-branch before cleanupTask" || no "verify-factory cleanup section forbids --delete-branch before cleanupTask"
 has "$ROOT/agents/head.md" 'one short question' && ok "head clarify-if-unclear present" || no "head clarify-if-unclear present"
 
 [ -f "$ROOT/agents/planner.md" ] && ok "agents/planner.md exists" || no "agents/planner.md exists"

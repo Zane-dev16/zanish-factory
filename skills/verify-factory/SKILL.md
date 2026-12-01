@@ -233,9 +233,14 @@ Report feature ID and entry point with each artifact, and confirm evidence survi
 ## Cleanup
 
 - Kill only what you started; never kill by process name. Close any herdr panes you opened.
-- Call `cleanupTask(taskId)` to remove a recorded lane (and for merged tasks, delete surviving
-  local and `origin` remote lane branches); use `git worktree remove <path> --force` only for a
-  lane you created by hand in a simulation. Never remove another task's lane.
+- **Merge-and-cleanup ordering:** never pass `--delete-branch` to `gh pr merge` while the lane
+  worktree is still checked out (git exits 1 trying to delete a branch checked out in a worktree
+  and breaks chained `&& git pull`). Instead, run in order: (1) `gh pr merge <N> --merge`
+  without `--delete-branch` + `git pull` / `git fetch origin`, (2) `mergeTask(taskId)`,
+  (3) in a separate turn, `cleanupTask(taskId)` with no path — it removes the worktree first,
+  then deletes both the local `factory/<taskId>` branch and the `origin` remote lane branch. Use
+  `git worktree remove <path> --force` only for a lane you created by hand in a simulation. Never
+  remove another task's lane.
 - Delete temp dirs you created (`/tmp/factory-baseline`, `/tmp/factory-verify-*`,
   `/tmp/pi-verify-*`, `.pi-lens-probe-home/`, and any artifact dirs `verify-tools.mjs` left on
   failure).

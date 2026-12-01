@@ -39,6 +39,12 @@ Track tasks with `setStatus(taskId, status, commit?, authorSessionId?)`. Statuse
 
 Enforce with `canMerge(taskId)` before any merge, and call `mergeTask(taskId)` only after the commit is actually on the base branch. `mergeTask` verifies reachability and refuses otherwise, so a status flip can never stand in for a merge git never did.
 
+Merge ordering (never pass `--delete-branch` to `gh pr merge` while the lane worktree is checked out — git exits 1 trying to delete an in-use branch and breaks chained pulls):
+1. `canMerge(taskId)` passes on the exact commit.
+2. Merge the PR without `--delete-branch` (e.g. `gh pr merge <N> --merge`), then update the base checkout (`git pull` / `git fetch origin`).
+3. Call `mergeTask(taskId)` to confirm reachability on the base branch and record `merged`.
+4. In a separate turn after `mergeTask`, call `cleanupTask(taskId)` with no path — it removes the worktree first, then deletes both the local `factory/<taskId>` branch and the `origin/factory/<taskId>` remote branch.
+
 Requirements on the exact candidate commit:
 1. Size verdict recorded via `planVerdict` (and for `architecture`, a per-task plan file at `.pi/factory/plan/<taskId>.md`).
 2. When `.pi/factory.json` configures a `check`, a passing `runCheck(taskId)` at that exact commit on a clean tree in the task's recorded lane.
@@ -48,7 +54,7 @@ New commits invalidate stale checks and reviews. Never report success while requ
 
 ## Cleanup
 
-Run `cleanupTask(taskId)` with no path after merge or explicit abandonment; it removes the recorded lane and, for merged tasks, deletes any surviving local or `origin` remote lane branch (pass an explicit path only for a legacy task). Release task resources, preserve work still needed, and surface incomplete cleanup. Never report completion falsely.
+After `mergeTask(taskId)` confirms the merge (in a separate turn, never batched with `mergeTask`), run `cleanupTask(taskId)` with no path (or after explicit abandonment). Because `gh pr merge` omits `--delete-branch` while the lane worktree is still checked out, `cleanupTask` owns the full teardown in order: it removes the recorded worktree first, then for merged tasks deletes both the local `factory/<taskId>` branch and any surviving `origin` remote lane branch (pass an explicit path only for a legacy task). Release task resources, preserve work still needed, and surface incomplete cleanup. Never report completion falsely.
 
 ## Small context
 

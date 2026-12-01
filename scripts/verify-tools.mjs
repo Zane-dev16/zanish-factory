@@ -1815,7 +1815,9 @@ test("cleanupTask deletes a surviving remote lane branch after merge and preserv
   withCheck(dir, "test -f README.md");
   const { call } = harness(dir, { bashResult: realBash(dir) });
 
-  // 1. Merged task whose remote branch survived an external merge (no --delete-branch).
+  // 1. Merged task whose remote branch survived a no---delete-branch merge:
+  // First prove the exact failure mode we avoid: trying to delete the local branch while the
+  // lane worktree is checked out exits non-zero (just like `gh pr merge --delete-branch`).
   await call("ensureWorktree", { taskId: "remote-merged" });
   const lane = path.join(dir, ".pi", "factory", "worktrees", "remote-merged");
   fs.writeFileSync(path.join(lane, "greet.txt"), "hello\n");
@@ -1829,22 +1831,36 @@ test("cleanupTask deletes a surviving remote lane branch after merge and preserv
   await call("runCheck", { taskId: "remote-merged" });
   await call("recordReview", { taskId: "remote-merged", commit: tip, ok: true, reviewerSessionId: "reviewer-rm1" });
 
-  // Simulate an external merge (e.g. human merges PR on GitHub or `gh pr merge` without --delete-branch).
+  // Simulate `gh pr merge <N> --merge` WITHOUT `--delete-branch`, followed by `git pull` on base:
+  // the lane worktree is still checked out, so merging on remote + pulling base succeeds cleanly,
+  // whereas deleting the checked-out local branch beforehand fails with exit != 0.
   runGit(root, ["clone", "-q", bare, merger]);
   runGit(merger, ["config", "user.name", "Human Reviewer"]);
   runGit(merger, ["config", "user.email", "human@example.com"]);
   runGit(merger, ["merge", "--no-ff", "-q", "origin/factory/remote-merged", "-m", "Merge PR #1"]);
   runGit(merger, ["push", "-q", "origin", "main"]);
-  runGit(dir, ["fetch", "-q", "origin"]);
+  const prematureDelete = spawnSync("git", ["-C", dir, "branch", "-D", "factory/remote-merged"], { encoding: "utf-8" });
+  record(
+    prematureDelete.status !== 0 && /used by worktree/i.test(prematureDelete.stderr || ""),
+    "deleting lane branch while worktree is checked out fails (why --delete-branch must be omitted)",
+    `exit=${prematureDelete.status} stderr=${(prematureDelete.stderr || "").trim()}`,
+  );
+  const pullAfterMerge = spawnSync("git", ["-C", dir, "pull", "--ff-only", "-q", "origin", "main"], { encoding: "utf-8" });
+  record(
+    pullAfterMerge.status === 0,
+    "merge without --delete-branch chains cleanly into git pull on base",
+    `exit=${pullAfterMerge.status} stderr=${(pullAfterMerge.stderr || "").trim()}`,
+  );
 
   const merged = await call("mergeTask", { taskId: "remote-merged" });
-  record(merged.includes('Task "remote-merged" meets the merge gate'), "mergeTask confirms external merge on origin/main", merged);
+  record(merged.includes('Task "remote-merged" meets the merge gate'), "mergeTask confirms merge on main after pull", merged);
 
   const cleaned = await call("cleanupTask", { taskId: "remote-merged" });
   record(
-    cleaned.includes("Deleted remote branch origin/factory/remote-merged.") &&
+    cleaned.includes("Deleted branch factory/remote-merged") &&
+      cleaned.includes("Deleted remote branch origin/factory/remote-merged.") &&
       cleaned.includes('Task "remote-merged" merged. Resources released.'),
-    "cleanup reports deleting the surviving remote branch",
+    "cleanup removes worktree then deletes both local and remote lane branches",
     cleaned,
   );
   record(!fs.existsSync(lane), "cleanup removes the merged worktree directory", String(fs.existsSync(lane)));
