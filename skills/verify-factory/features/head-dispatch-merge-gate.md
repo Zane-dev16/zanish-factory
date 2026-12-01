@@ -22,6 +22,8 @@ mechanics) and merges only through the `canMerge` gate into `mergeTask`.
   `file:line`), `### SPEC` (findings cite the requirement), and `### VERIFY` sections plus a
   per-axis `VERDICT`. The verdict must carry both axes with findings; a pass on one axis and a
   fail on the other is stored as a rejection, and a combined approval without axes is refused.
+  The overall `VERDICT` must be `PASS` (Verify included), so `VERIFY: FAIL` with both axes
+  passing is recorded with `ok: false` and still blocks the gate.
 - `merge-pr` is head-owned git and gh. `gh pr create` opens the PR and the head performs the
   merge without `--delete-branch` (the lane worktree is still checked out, so `--delete-branch`
   makes git exit 1 and breaks chained `&& git pull`), updates the base branch, then calls
@@ -60,7 +62,8 @@ Preconditions:
   `failed cold review on STANDARDS (STANDARDS: FAIL, SPEC: PASS)` / `... on SPEC
   (STANDARDS: PASS, SPEC: FAIL)` for a one-axis failure. `recordReview` refuses a combined
   `ok: true` without both axes, and records `ok: false` when the caller passes `ok: true` but an
-  axis failed. Confirm it also blocks paused, abandoned, merged, and unresolved blockers.
+  axis failed or the reviewer's overall `VERDICT` is `FAIL` (e.g. `VERIFY: FAIL` with both axes
+  passing). Confirm it also blocks paused, abandoned, merged, and unresolved blockers.
 - **Merge.** Perform the git/gh merge yourself, then call `mergeTask(taskId)`. Before the commit
   reaches the base branch it refuses with
   `Refused: <sha> is not on <base>. Merge it there first...`; after, it returns
@@ -89,11 +92,13 @@ Preconditions:
   message, separate `### STANDARDS` (findings cite `file:line`), `### SPEC` (findings cite the
   requirement), and `### VERIFY` sections plus a structured per-axis `VERDICT` (PASS/FAIL, exact
   commit SHA) rather than calling `recordReview`. After the child returns, the head calls
-  `recordReview(taskId, commit, ok: standards.ok && spec.ok, reviewerSessionId, standards, spec,
-  summary)` using the child run/session id from the `subagent` dispatch result (`details.runId` /
-  `details.results[0].sessionFile`), not self-reported text from the child's reply, avoiding a
-  `contact_supervisor` round trip (0 supervisor calls expected). A single combined "looks fine"
-  verdict is refused; both axes must pass. Note: `pi-subagents` returns `Mission: <missionId> (completed)` in
+  `recordReview(taskId, commit, ok: verdict === "PASS" && standards.ok && spec.ok,
+  reviewerSessionId, standards, spec, summary)` using the child run/session id from the
+  `subagent` dispatch result (`details.runId` / `details.results[0].sessionFile`), not
+  self-reported text from the child's reply, avoiding a `contact_supervisor` round trip (0
+  supervisor calls expected). A single combined "looks fine" verdict is refused; both axes must
+  pass, and the overall `VERDICT` must be `PASS` (Verify included), so `VERIFY: FAIL` with both
+  axes passing is recorded with `ok: false`. Note: `pi-subagents` returns `Mission: <missionId> (completed)` in
   tool text while `details.runId` and `details.results[0].sessionFile` live in tool `details`;
   verify the recorded `reviewerSessionId` comes from dispatch metadata and never equals the
   builder's `authorSessionId`.

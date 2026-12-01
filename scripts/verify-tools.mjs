@@ -486,9 +486,24 @@ test("two-axis cold review gates approval and names the failing axis", async () 
     spec: { ok: true, findings: "requirement 1 covered" },
   });
   record(
-    emptyFindings.startsWith("Refused:") && emptyFindings.includes("non-empty findings"),
+    emptyFindings.startsWith("Refused:") &&
+      emptyFindings.includes("cold review requires non-empty findings/evidence for both standards and spec"),
     "an approving axis with empty findings is refused",
     emptyFindings,
+  );
+  const emptyFindingsReject = await reviewer.call("recordReview", {
+    taskId: "tx1",
+    commit: "abcdef1",
+    ok: false,
+    reviewerSessionId: "reviewer-two-axis",
+    standards: { ok: true, findings: "   " },
+    spec: { ok: true, findings: "requirement 1 covered" },
+  });
+  record(
+    emptyFindingsReject.startsWith("Refused:") &&
+      emptyFindingsReject.includes("cold review requires non-empty findings/evidence for both standards and spec"),
+    "a rejection with an empty axis gets the same non-empty-findings refusal",
+    emptyFindingsReject,
   );
 
   // Both axes pass: approval is recorded with both sections separated.
@@ -600,6 +615,35 @@ test("two-axis cold review gates approval and names the failing axis", async () 
     head.notices.some((n) => n.includes("review ok@abcdef1 (forged-reviewer)")),
     "/factory tasks falls back cleanly for a legacy review without axes",
     JSON.stringify(head.notices),
+  );
+});
+
+test("a long standards body never truncates away the SPEC heading", async () => {
+  const dir = workspace();
+  const { call } = harness(dir);
+  await call("planVerdict", { taskId: "long1", size: "small", why: "summary truncation" });
+  await call("setStatus", { taskId: "long1", status: "reviewing", commit: "abcdef1" });
+  const longStandards = `clean with evidence: ${"app.ts:1 matches the named shape. ".repeat(60)}`;
+  const longExtra = `summary: ${"detail ".repeat(120)}`;
+  const recorded = await call("recordReview", {
+    taskId: "long1",
+    commit: "abcdef1",
+    ok: true,
+    reviewerSessionId: "reviewer-long1",
+    standards: { ok: true, findings: longStandards },
+    spec: { ok: true, findings: "requirement 1 covered by app.test.ts:3" },
+    summary: longExtra,
+  });
+  record(recorded.includes("### SPEC (PASS)"), "the review response keeps the SPEC heading", recorded.slice(-200));
+  const stored = await readTaskFile(dir, "long1");
+  const summary = stored.review?.summary ?? "";
+  record(
+    longStandards.length > 1500 &&
+      summary.includes("### STANDARDS (PASS)") &&
+      summary.includes("### SPEC (PASS)") &&
+      summary.length <= 2000,
+    "a long standards body never truncates away the SPEC heading",
+    `standards=${longStandards.length} summary=${summary.length} hasSpec=${summary.includes("### SPEC (PASS)")}`,
   );
 });
 
@@ -760,7 +804,7 @@ test("delegate reviewer returns VERDICT without factory tools and head records i
   const recorded = await head.call("recordReview", {
     taskId: "d1proof",
     commit: parsed.commit,
-    ok: parsed.standards === "PASS" && parsed.spec === "PASS",
+    ok: parsed.verdict === "PASS" && parsed.standards === "PASS" && parsed.spec === "PASS",
     reviewerSessionId: dispatchChildId,
     ...axesFromVerdict(parsed),
     summary: "Verify PASS, Standards PASS, Spec PASS",
@@ -785,7 +829,7 @@ test("delegate reviewer returns VERDICT without factory tools and head records i
   const standardsFailRecorded = await head.call("recordReview", {
     taskId: "d1proof",
     commit: standardsFail.commit,
-    ok: standardsFail.standards === "PASS" && standardsFail.spec === "PASS",
+    ok: standardsFail.verdict === "PASS" && standardsFail.standards === "PASS" && standardsFail.spec === "PASS",
     reviewerSessionId: "subagent-run-cold-standards",
     ...axesFromVerdict(standardsFail),
   });
@@ -809,7 +853,7 @@ test("delegate reviewer returns VERDICT without factory tools and head records i
   const specFailRecorded = await head.call("recordReview", {
     taskId: "d1proof",
     commit: specFail.commit,
-    ok: specFail.standards === "PASS" && specFail.spec === "PASS",
+    ok: specFail.verdict === "PASS" && specFail.standards === "PASS" && specFail.spec === "PASS",
     reviewerSessionId: "subagent-run-cold-spec",
     ...axesFromVerdict(specFail),
   });
@@ -826,6 +870,46 @@ test("delegate reviewer returns VERDICT without factory tools and head records i
       specFailGate.includes("STANDARDS: PASS, SPEC: FAIL"),
     "canMerge refuses and names SPEC when only the standards axis passed",
     specFailGate,
+  );
+
+  // Verify fail while both axes pass: the overall VERDICT is FAIL, so the head records ok:false.
+  const verifyFail = parseVerdict(reviewMessage({ verify: "FAIL" }));
+  record(
+    verifyFail.verdict === "FAIL" &&
+      verifyFail.verify === "FAIL" &&
+      verifyFail.standards === "PASS" &&
+      verifyFail.spec === "PASS",
+    "simulated reviewer returns VERDICT FAIL for VERIFY FAIL with both axes passing",
+    JSON.stringify(verifyFail),
+  );
+  const verifyFailRecorded = await head.call("recordReview", {
+    taskId: "d1proof",
+    commit: verifyFail.commit,
+    ok: verifyFail.verdict === "PASS" && verifyFail.standards === "PASS" && verifyFail.spec === "PASS",
+    reviewerSessionId: "subagent-run-cold-verify",
+    ...axesFromVerdict(verifyFail),
+  });
+  record(
+    verifyFailRecorded.includes("ok=false") &&
+      verifyFailRecorded.includes("### STANDARDS (PASS)") &&
+      verifyFailRecorded.includes("### SPEC (PASS)"),
+    "VERIFY FAIL with both axes passing records a rejection",
+    verifyFailRecorded,
+  );
+  const storedVerifyFail = await readTaskFile(dir, "d1proof");
+  record(
+    storedVerifyFail.review?.ok === false &&
+      storedVerifyFail.review?.standards?.ok === true &&
+      storedVerifyFail.review?.spec?.ok === true,
+    "the verify veto is stored as ok:false while both axes stay PASS",
+    JSON.stringify(storedVerifyFail.review),
+  );
+  const verifyFailGate = await head.call("canMerge", { taskId: "d1proof" });
+  record(
+    verifyFailGate.includes("has a failing cold review verdict (ok=false)") &&
+      !verifyFailGate.includes("meets the merge gate"),
+    "canMerge refuses when VERIFY failed even though both axes passed",
+    verifyFailGate,
   );
 });
 
@@ -2886,7 +2970,13 @@ test("canMerge refusals name the repair call", async () => {
   await call("setStatus", { taskId: "rep1", status: "reviewing", commit: "abcdef1" });
   const gate = await call("canMerge", { taskId: "rep1" });
   record(gate.includes("lacks a cold review verdict at abcdef1"), "refusal names the missing cold review", gate);
-  record(gate.includes('recordReview("rep1",abcdef1,true,<reviewerSessionId>)'), "refusal names the repair call with the commit", gate);
+  record(
+    gate.includes('recordReview("rep1",abcdef1,<ok>,<reviewerSessionId>)') &&
+      gate.includes("standards and spec axis verdicts") &&
+      gate.includes("VERDICT is PASS"),
+    "refusal names the repair call with the commit and both axes",
+    gate,
+  );
 });
 
 test("head section names the verification skill path and skill directory when present", async () => {

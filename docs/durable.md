@@ -49,12 +49,16 @@ explicit `options.skill`) with no fake-nesting `factory.role` state machine.
   child's reply. `recordReview` refuses any verdict whose `reviewerSessionId` matches the author
   session or is missing. Approval requires both axis verdicts: `standards` (repo conventions,
   cited by `file:line`) and `spec` (the task as written, cited by requirement), each with
-  non-empty findings/evidence. `ok` is derived from `standards.ok && spec.ok` (an explicit
-  `ok: false` still rejects), so a pass on one axis never approves and a single combined "looks
-  fine" without axes is refused. A bare `ok: false` rejection without axes is still recorded.
+  non-empty findings/evidence. The head passes `ok: verdict === "PASS" && standards.ok &&
+  spec.ok` (the overall `VERDICT` is `PASS` only when `VERIFY` also passes) and `recordReview`
+  preserves an explicit `ok: false`, so a pass on one axis never approves, a `VERIFY: FAIL` with
+  both axes passing still stores a rejection, and a single combined "looks fine" without axes is
+  refused. A bare `ok: false` rejection without axes is still recorded.
   When the scope configures a `check`, approval also requires a passing clean-tree `runCheck` at
   that exact commit. The stored summary keeps `### STANDARDS (PASS|FAIL)` and `### SPEC
-  (PASS|FAIL)` as separate sections, with any extra summary under `### SUMMARY`.
+  (PASS|FAIL)` as separate sections, with any extra summary under `### SUMMARY`. Each axis body
+  is capped individually (800 chars for findings, 400 for the extra summary) before joining, so
+  both headings always survive the 2000-char stored limit.
 - `canMerge` enforces: size verdict (plus per-task plan for `architecture`), passing `runCheck`
   at the exact commit when configured, and a passing two-axis cold review whose
   `reviewerSessionId` is strictly distinct from both the task's `authorSessionId` and any

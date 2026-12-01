@@ -187,12 +187,14 @@ parallel-safe (`mkdtemp` per case).
   return one final message with separate `### STANDARDS` (findings citing `file:line`), `### SPEC`
   (findings citing the requirement), and `### VERIFY` sections plus a per-axis `VERDICT` block
   (PASS/FAIL, exact commit SHA) rather than calling `recordReview`. After the child returns, the
-  head calls `recordReview(taskId, commit, ok: standards.ok && spec.ok, reviewerSessionId,
-  { ok, findings } standards, { ok, findings } spec, summary)` passing the child run/session id
-  from the `subagent` dispatch result (`details.runId` / `details.results[0].sessionFile`, or
+  head calls `recordReview(taskId, commit, ok: verdict === "PASS" && standards.ok && spec.ok,
+  reviewerSessionId, { ok, findings } standards, { ok, findings } spec, summary)` passing the
+  child run/session id from the `subagent` dispatch result (`details.runId` / `details.results[0].sessionFile`, or
   `missionId` as printed in tool text), not self-reported text from the child's reply. Approval
   requires both axes; a single combined "looks fine" is refused, and a pass on one axis with a
-  fail on the other is recorded as a rejection naming the failed axis. Durable store operations
+  fail on the other is recorded as a rejection naming the failed axis. The overall `VERDICT`
+  must be `PASS` (Verify included), so `VERIFY: FAIL` with both axes passing is recorded with
+  `ok: false` and still blocks the gate. Durable store operations
   are serialised per scope (`runInScope`), so same-turn parallel batches (`recordReview` +
   `canMerge`, or `mergeTask` + `cleanupTask`) observe earlier writes in arrival order rather than
   racing; reverse-order `cleanupTask` before `mergeTask` refuses cleanly without destroying the

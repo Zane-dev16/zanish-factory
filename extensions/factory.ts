@@ -79,6 +79,10 @@ function subagentMissingMessage(): string {
 
 const PROTOCOL_SKILL_REL = "skills/commit-protocol/SKILL.md";
 const REVIEW_SUMMARY_LIMIT = 2000;
+// Per-section caps applied BEFORE joining, so a long STANDARDS body can never push the SPEC
+// heading past the stored summary limit.
+const REVIEW_AXIS_FINDINGS_LIMIT = 800;
+const REVIEW_SUMMARY_EXTRA_LIMIT = 400;
 
 function standardCommitSkillPath(): string {
   const fromEnv = process.env.FACTORY_STANDARD_COMMIT_SKILL?.trim();
@@ -956,22 +960,30 @@ function isNonEmptyString(v: unknown): v is string {
   return typeof v === "string" && v.trim().length > 0;
 }
 
+/** Cap one section body so joined sections always fit the stored summary. */
+function truncateReviewSection(body: string, limit: number): string {
+  const trimmed = body.trim();
+  return trimmed.length > limit ? `${trimmed.slice(0, limit - 1)}…` : trimmed;
+}
+
 /** Two axes, each with its own verdict and evidence, formatted as separate sections. */
 function formatReviewAxes(standards: ReviewAxis, spec: ReviewAxis): string {
-  return `### STANDARDS (${standards.ok ? "PASS" : "FAIL"})\n${standards.findings}\n\n### SPEC (${spec.ok ? "PASS" : "FAIL"})\n${spec.findings}`;
+  const standardsBody = truncateReviewSection(standards.findings, REVIEW_AXIS_FINDINGS_LIMIT);
+  const specBody = truncateReviewSection(spec.findings, REVIEW_AXIS_FINDINGS_LIMIT);
+  return `### STANDARDS (${standards.ok ? "PASS" : "FAIL"})\n${standardsBody}\n\n### SPEC (${spec.ok ? "PASS" : "FAIL"})\n${specBody}`;
 }
 
 /** The stored verdict summary: both axis sections, then any extra summary the head supplied. */
 function formatReviewSummary(standards: ReviewAxis, spec: ReviewAxis, extra?: string): string {
   const parts = [formatReviewAxes(standards, spec)];
-  if (isNonEmptyString(extra)) parts.push(`### SUMMARY\n${extra.trim()}`);
+  if (isNonEmptyString(extra)) parts.push(`### SUMMARY\n${truncateReviewSection(extra, REVIEW_SUMMARY_EXTRA_LIMIT)}`);
   return parts.join("\n\n").slice(0, REVIEW_SUMMARY_LIMIT);
 }
 
 /** One-line axis status for ledger event notes and `/factory tasks`. */
-function reviewAxesTag(review: ReviewVerdict): string {
+function reviewAxesTag(review: ReviewVerdict, separator = " "): string {
   if (!review.standards || !review.spec) return "";
-  return `standards=${review.standards.ok ? "PASS" : "FAIL"} spec=${review.spec.ok ? "PASS" : "FAIL"}`;
+  return `standards=${review.standards.ok ? "PASS" : "FAIL"}${separator}spec=${review.spec.ok ? "PASS" : "FAIL"}`;
 }
 
 /** Schema for one review axis; the two axes share shape but not verdict. */
@@ -1114,7 +1126,7 @@ async function canMerge(
   if (!coldReview.ok)
     return {
       ok: false,
-      reason: `Task "${taskId}" ${coldReview.detail}. Next: dispatch a fresh cold reviewer subagent (different session from author) to review ${taskCommit} and call recordReview("${taskId}",${taskCommit},true,<reviewerSessionId>) with standards and spec axis verdicts (each with findings/evidence).`,
+      reason: `Task "${taskId}" ${coldReview.detail}. Next: dispatch a fresh cold reviewer subagent (different session from author) to review ${taskCommit} and call recordReview("${taskId}",${taskCommit},<ok>,<reviewerSessionId>) with standards and spec axis verdicts (each with findings/evidence), passing ok: true only when the reviewer's VERDICT is PASS (Verify included) and both axes pass.`,
     };
   if (task.blocker)
     return { ok: false, reason: `Task "${taskId}" has an unresolved blocker. Next: resolve it, then canMerge("${taskId}").` };
@@ -1257,11 +1269,11 @@ function headSection(scopeDir: string, config: string, taskZero: string): string
     `Factory config: ${config}`,
     `Agreed roles for this repo: ${agreedRoles(config).join(", ")}. Optional roles are opted in for consequential requests; the human can override per request.`,
     `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work, open the lane with ensureWorktree(taskId), then dispatch workers and cold reviewers directly with Pi's native subagent tool (agent="delegate", async=false, cwd=<lane>, options={ skill: ... }).`,
-    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): pass that lane path as cwd to subagent and runCheck defaults to it, so never run git worktree add yourself. setStatus(taskId, status, commit?, authorSessionId?) moves lifecycle and records the commit/author session; merged only comes from mergeTask. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. recordReview(taskId, commit, ok, reviewerSessionId?, standards?, spec?, summary?) records a cold review verdict on an exact commit and refuses any verdict from the author's session; approval requires both standards:{ok,findings} and spec:{ok,findings} axes, so pass ok: standards.ok && spec.ok and never a single combined "looks fine". canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only. doneForNow(taskId, summary) parks a task with a done/next summary.`,
-    `Direct subagent dispatch. Pass agent="delegate", async=false, cwd=<lane>, and explicit options.skill (never skill:true, never omitted): workers get ["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"] plus the commit protocol path below; cold reviewers get options={ skill: false } plus the project verification skill path below when present. Delegate exposes built-in tools only (no factory extension tools): ask the cold reviewer to return one fresh-context message with separate ### STANDARDS (findings citing file:line, or clean with evidence), ### SPEC (findings citing the requirement, or clean with evidence), and ### VERIFY sections, plus a VERDICT block with per-axis verdicts and the exact commit SHA. Then the head calls recordReview(taskId, commit, ok: standards.ok && spec.ok, reviewerSessionId, {ok,findings} standards, {ok,findings} spec, summary) with the child run/session id from the subagent dispatch result (not self-reported text), carrying both axes into the ledger.`,
+    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): pass that lane path as cwd to subagent and runCheck defaults to it, so never run git worktree add yourself. setStatus(taskId, status, commit?, authorSessionId?) moves lifecycle and records the commit/author session; merged only comes from mergeTask. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. recordReview(taskId, commit, ok, reviewerSessionId?, standards?, spec?, summary?) records a cold review verdict on an exact commit and refuses any verdict from the author's session; approval requires both standards:{ok,findings} and spec:{ok,findings} axes, so pass ok: verdict === "PASS" && standards.ok && spec.ok (a VERDICT: FAIL, including VERIFY: FAIL with both axes passing, means ok: false) and never a single combined "looks fine". canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only. doneForNow(taskId, summary) parks a task with a done/next summary.`,
+    `Direct subagent dispatch. Pass agent="delegate", async=false, cwd=<lane>, and explicit options.skill (never skill:true, never omitted): workers get ["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"] plus the commit protocol path below; cold reviewers get options={ skill: false } plus the project verification skill path below when present. Delegate exposes built-in tools only (no factory extension tools): ask the cold reviewer to return one fresh-context message with separate ### STANDARDS (findings citing file:line, or clean with evidence), ### SPEC (findings citing the requirement, or clean with evidence), and ### VERIFY sections, plus a VERDICT block with per-axis verdicts and the exact commit SHA. Then the head calls recordReview(taskId, commit, ok: verdict === "PASS" && standards.ok && spec.ok, reviewerSessionId, {ok,findings} standards, {ok,findings} spec, summary) with the child run/session id from the subagent dispatch result (not self-reported text), carrying both axes into the ledger.`,
     `Commit protocol: ${commitProtocolPath()}. Read it before any commit. It adds the recorded factory identity (the guard compares git config and every commit against the identity in .pi/factory.json), the per-workspace scope set (commitScopes in that same config, defaulting to factory, docs, agents, skills), the local hook, and the pre-merge range check to the conventional-commit standards (also documented in ${standardCommitSkillPath()} if installed). Pass this path in worker briefs.`,
     `Code tasks open PRs and merge with gh without routine permission prompts. Never pass --delete-branch to gh pr merge while the lane worktree is checked out (git exits 1 on an in-use branch): merge without --delete-branch, update the base branch, call mergeTask(taskId), then in a separate turn call cleanupTask(taskId) to remove the worktree and delete both the local and origin remote lane branches.`,
-    `Merge gate. A passing runCheck at the exact commit (when a check is configured) and a cold review verdict (recordReview) from a fresh reviewer session distinct from the author session are required. The verdict must carry separate Standards and Spec axes with findings/evidence, and both must pass: one axis passing never covers the other, and a single combined "looks fine" is refused. Architecture-sized work also needs a per-task plan at ${PLAN_REL}/<taskId>.md. New commits invalidate stale checks and reviews. Merge with mergeTask, which refuses while the gate fails. Never report success while required checks or cold review are missing or failures stand.`,
+    `Merge gate. A passing runCheck at the exact commit (when a check is configured) and a cold review verdict (recordReview) from a fresh reviewer session distinct from the author session are required. The verdict must carry separate Standards and Spec axes with findings/evidence, and both must pass: one axis passing never covers the other, and a single combined "looks fine" is refused. The reviewer's overall VERDICT must also be PASS (Verify included), so VERIFY: FAIL with both axes passing is recorded as ok: false. Architecture-sized work also needs a per-task plan at ${PLAN_REL}/<taskId>.md. New commits invalidate stale checks and reviews. Merge with mergeTask, which refuses while the gate fails. Never report success while required checks or cold review are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop means setStatus(taskId,"abandoned") first, then cleanup: release worktrees, preserve work still needed, surface incomplete work. Never report completion falsely.`,
     verifySkill
       ? `Verification skill present at ${verifySkill}. Pass its path (and its skill directory ${path.dirname(verifySkill)} for skill-relative files) to the cold reviewer; the head does not verify.`
@@ -1887,7 +1899,7 @@ export default function factory(pi: ExtensionAPI): void {
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
       commit: Type.String({ minLength: 1, description: "Exact commit reviewed" }),
       ok: Type.Optional(
-        Type.Boolean({ description: "Combined verdict; approval also requires both axes to pass (defaults to standards.ok && spec.ok when axes are supplied)" }),
+        Type.Boolean({ description: "Combined VERDICT; an explicit false always rejects, and approval also requires both axes to pass (pass true only when VERDICT is PASS, Verify included)" }),
       ),
       reviewerSessionId: Type.Optional(
         Type.String({ minLength: 1, description: "Child run/session id of the fresh reviewer context taken from the subagent dispatch result (defaults to caller session id)" }),
@@ -1958,7 +1970,7 @@ export default function factory(pi: ExtensionAPI): void {
         (specParam && !isNonEmptyString(specParam.findings))
       )
         return textResult(
-          `Refused: approving cold review requires non-empty findings/evidence for both standards and spec. Nothing recorded for "${params.taskId}".`,
+          `Refused: cold review requires non-empty findings/evidence for both standards and spec. Nothing recorded for "${params.taskId}".`,
           refusalDetails,
         );
       const standards: ReviewAxis | null = standardsParam
@@ -2371,11 +2383,9 @@ export default function factory(pi: ExtensionAPI): void {
             }
           }
           const base = t.baseBranch ? `, base ${t.baseBranch}` : "";
-          const axesTag = t.review?.standards && t.review.spec
-            ? `standards=${t.review.standards.ok ? "PASS" : "FAIL"}, spec=${t.review.spec.ok ? "PASS" : "FAIL"}, `
-            : "";
+          const axesTag = t.review ? reviewAxesTag(t.review, ", ") : "";
           const reviewTag = t.review
-            ? `, review ${t.review.ok ? "ok" : "fail"}@${t.review.commit.slice(0, 7)} (${axesTag}${t.review.reviewerSessionId})`
+            ? `, review ${t.review.ok ? "ok" : "fail"}@${t.review.commit.slice(0, 7)} (${axesTag ? `${axesTag}, ` : ""}${t.review.reviewerSessionId})`
             : "";
           emit(
             ctx,
