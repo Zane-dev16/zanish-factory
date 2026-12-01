@@ -31,7 +31,15 @@ has "$EXT" 'cleanupTask' && ok "cleanup present" || no "cleanup present"
 
 has "$EXT" 'name: "planVerdict"' && ok "planVerdict tool registered" || no "planVerdict tool registered"
 ! has "$EXT" 'task.dispatched' && ok "the task-level dispatch latch is gone" || no "the task-level dispatch latch is gone"
-has "$EXT" '"reviewer" | "verifier" | "docs-updater"' && ok "docs-updater joins the approval roles" || no "docs-updater joins the approval roles"
+! has "$EXT" 'name: "launchAgent"' && ok "launchAgent fake-nesting wrapper is gone" || no "launchAgent fake-nesting wrapper is gone"
+! has "$EXT" 'name: "recordApproval"' && ok "self-issued recordApproval is gone" || no "self-issued recordApproval is gone"
+! has "$EXT" 'childLaunchFails' && ok "childLaunchFails latch is gone" || no "childLaunchFails latch is gone"
+! has "$EXT" 'ROLE_SKILLS' && ok "ROLE_SKILLS table is gone" || no "ROLE_SKILLS table is gone"
+! has "$EXT" 'subagentName' && ok "subagentName helper is gone" || no "subagentName helper is gone"
+! has "$EXT" 'approvalReceipt' && ok "approvalReceipt ceremony is gone" || no "approvalReceipt ceremony is gone"
+! has "$EXT" 'missingApprovals' && ok "missingApprovals ceremony is gone" || no "missingApprovals ceremony is gone"
+has "$EXT" 'name: "recordReview"' && ok "cold review tool (recordReview) registered" || no "cold review tool (recordReview) registered"
+has "$EXT" 'checkColdReview' && ok "cold review gate check present" || no "cold review gate check present"
 DURABLE="$ROOT/extensions/durable"
 DURABLE_INDEX="$DURABLE/index.ts"
 DURABLE_STORE="$DURABLE/store.ts"
@@ -52,39 +60,27 @@ has "$DURABLE_STORE" 'never falls back to JSON task files' && ok "missing pi-dur
 has "$EXT" 'session_shutdown' && ok "session shutdown closes the durable store" || no "session shutdown closes the durable store"
 has "$DURABLE_DEFS" 'defineDoc' && ok "the ledger is a typed document" || no "the ledger is a typed document"
 has "$DURABLE_DEFS" 'defineTask' && ok "each factory task owns a durable task" || no "each factory task owns a durable task"
-has "$DURABLE_DEFS" 'factory.role' && ok "the durable role session kind is named" || no "the durable role session kind is named"
-has "$DURABLE_DEFS" 'factory.role.settle' && ok "the role session settle signal is named" || no "the role session settle signal is named"
+! has "$DURABLE_DEFS" 'factory.role' && ok "the factory.role session state machine is gone" || no "the factory.role session state machine is gone"
+! has "$DURABLE_DEFS" 'factory.role.settle' && ok "the role session settle signal is gone" || no "the role session settle signal is gone"
 ! has "$DURABLE_DEFS" 'dispatched' && ok "the durable definitions carry no dispatch array" || no "the durable definitions carry no dispatch array"
-has "$DURABLE_DEFS" 'taskRoles' && ok "role labels derive from sessions" || no "role labels derive from sessions"
-has "$DURABLE_STORE" 'tasks: [definitions.task, definitions.role]' && ok "both task kinds are registered" || no "both task kinds are registered"
-has "$DURABLE_INDEX" 'createRoleSession' && ok "launchAgent opens a durable role session" || no "launchAgent opens a durable role session"
-has "$DURABLE_INDEX" 'markRoleSessionLaunch' && ok "the session records how it was delivered" || no "the session records how it was delivered"
-has "$DURABLE_INDEX" 'settleSession' && ok "an approval settles its session in the same commit" || no "an approval settles its session in the same commit"
+has "$DURABLE_STORE" 'tasks: [definitions.task]' && ok "only factory.task is registered in the durable store" || no "only factory.task is registered in the durable store"
 has "$DURABLE_DEFS" 'LaneState = "live" | "dead" | "removed"' && ok "the lane record has exactly live, dead, and removed states" || no "the lane record has exactly live, dead, and removed states"
 has "$DURABLE_DEFS" 'lane: LedgerLane | null' && ok "the task carries one authoritative lane record" || no "the task carries one authoritative lane record"
 has "$DURABLE_DEFS" 'baseBranch: string | null' && ok "the task carries its base branch" || no "the task carries its base branch"
+has "$DURABLE_DEFS" 'authorSessionId: string | null' && ok "the task carries its author session id" || no "the task carries its author session id"
+has "$DURABLE_DEFS" 'reviewerSessionId: string' && ok "the cold review verdict carries its reviewer session id" || no "the cold review verdict carries its reviewer session id"
 ! has "$DURABLE_DEFS" 'worktreePath' && ok "the lane record replaces the bare worktree path" || no "the lane record replaces the bare worktree path"
 ! has "$EXT" 'worktreePath' && ok "no tool reads a bare worktree path" || no "no tool reads a bare worktree path"
 has "$EXT" 'lane-dead' && ok "a dead lane is recorded" || no "a dead lane is recorded"
 has "$EXT" 'lane-resumed' && ok "a resumed lane is recorded" || no "a resumed lane is recorded"
 has "$EXT" 'probeLane' && ok "the lane is diagnosed before it is trusted" || no "the lane is diagnosed before it is trusted"
 has "$EXT" 'readBranchTip' && ok "cleanup recovers a dead lane's branch tip" || no "cleanup recovers a dead lane's branch tip"
-has "$DURABLE_DEFS" 'sessionTaskId: number' && ok "an approval names the role session that produced it" || no "an approval names the role session that produced it"
-has "$DURABLE_INDEX" 'readSession' && ok "the gate can read a role session record" || no "the gate can read a role session record"
-has "$DURABLE_INDEX" 'waitForSessionTerminal' && ok "an approval waits for the receipt it committed" || no "an approval waits for the receipt it committed"
 has "$DURABLE_INDEX" 'delete legacy.dispatched' && ok "the old dispatch latch is deleted on read" || no "the old dispatch latch is deleted on read"
-has "$EXT" 'approvalReceipt' && ok "the merge gate requires a terminal session receipt" || no "the merge gate requires a terminal session receipt"
-has "$EXT" 'with no role session receipt' && ok "a pre-session approval is refused, never accepted bare" || no "a pre-session approval is refused, never accepted bare"
-has "$EXT" 'already recorded' && ok "a terminal verdict cannot be rewritten by an approval" || no "a terminal verdict cannot be rewritten by an approval"
-has "$EXT" 'abort-marked' && ok "an abort-marked session is refused" || no "an abort-marked session is refused"
-has "$EXT" 'straySessions' && ok "cleanup closes stray live sessions on a terminal task" || no "cleanup closes stray live sessions on a terminal task"
-has "$DURABLE_INDEX" 'settleSession?: SessionSignal | SessionSignal[]' && ok "cleanup settles several sessions in one commit" || no "cleanup settles several sessions in one commit"
 has "$EXT" 'resume failed at' && ok "a failed lane add is recorded with its output" || no "a failed lane add is recorded with its output"
 has "$EXT" 'checked out at' && ok "a branch checked out elsewhere is named and refused" || no "a branch checked out elsewhere is named and refused"
 has "$EXT" 'different repository' && ok "a foreign worktree is named as a different repository" || no "a foreign worktree is named as a different repository"
 has "$EXT" 'Nothing was deleted or repaired' && ok "a dead lane is refused, never auto-repaired" || no "a dead lane is refused, never auto-repaired"
 has "$EXT" 'recordedBase' && ok "only a live lane pins the task's base" || no "only a live lane pins the task's base"
-has "$DURABLE_INDEX" 'options.settle === "merged" || options.settle === "abandoned"' && ok "a terminal task closes its live sessions" || no "a terminal task closes its live sessions"
 has "$DURABLE_DEFS" 'factory.ledger' && ok "the ledger document kind is named" || no "the ledger document kind is named"
 has "$DURABLE_INDEX" 'root.commit' && ok "each ledger change is one atomic commit" || no "each ledger change is one atomic commit"
 has "$DURABLE_INDEX" 'doc.events.push' && ok "the ledger carries the task event list" || no "the ledger carries the task event list"
@@ -100,7 +96,7 @@ has "$ROOT/package.json" '"@earendil-works/pi-durable": "1.6.0"' && ok "pi-durab
 has "$EXT" 'task-zero.md' && ok "task zero travels through a file" || no "task zero travels through a file"
 has "$EXT" 'persistedMode' && ok "mode persists per directory, not per session" || no "mode persists per directory, not per session"
 has "$EXT" 'commitOnBase' && ok "mergeTask verifies the commit reached the base branch" || no "mergeTask verifies the commit reached the base branch"
-has "$EXT" 'async function resolveCommit' && ok "setStatus and recordApproval resolve commits against this repo" || no "setStatus and recordApproval resolve commits against this repo"
+has "$EXT" 'async function resolveCommit' && ok "setStatus and recordReview resolve commits against this repo" || no "setStatus and recordReview resolve commits against this repo"
 has "$EXT" 'planExists(scopeDir, taskId)' && ok "the plan gate is per task, not per repo" || no "the plan gate is per task, not per repo"
 has "$ROOT/agents/planner.md" '.pi/factory/plan/<taskId>.md' && ok "planner is told the exact plan path" || no "planner is told the exact plan path"
 
@@ -111,18 +107,17 @@ done
 has "$ROOT/agents/builder.md" 'Run and observe' && ok "builder run notes present" || no "builder run notes present"
 has "$ROOT/agents/builder.md" 'reuse-first' && ok "builder reuse-first pointer present" || no "builder reuse-first pointer present"
 
-for f in agents/head.md agents/builder.md agents/verifier.md agents/reviewer.md; do
+for f in agents/head.md agents/builder.md agents/reviewer.md; do
   has "$ROOT/$f" 'path:line' && ok "$f small-context pointer" || no "$f small-context pointer"
 done
 
-has "$ROOT/agents/head.md" 'launchAgent' && ok "head notes any-role launchAgent" || no "head notes any-role launchAgent"
+has "$ROOT/agents/head.md" 'agent="delegate"' && ok "head documents direct native subagent dispatch" || no "head documents direct native subagent dispatch"
 
 for s in Launch Doctor Drive Evidence Cleanup; do
   has "$ROOT/skills/create-verification/SKILL.md" "$s" && ok "create-verification covers $s" || no "create-verification covers $s"
 done
 has "$ROOT/skills/create-verification/SKILL.md" 'parent of `SKILL.md`' && ok "create-verification resolves skill-relative paths against the skill directory" || no "create-verification resolves skill-relative paths against the skill directory"
-has "$ROOT/agents/verifier.md" 'parent of `SKILL.md`' && ok "verifier resolves skill-relative paths against the skill directory" || no "verifier resolves skill-relative paths against the skill directory"
-has "$EXT" 'against the skill directory' && ok "launchAgent verifier brief names skill-directory path resolution" || no "launchAgent verifier brief names skill-directory path resolution"
+has "$ROOT/agents/head.md" 'parent of `SKILL.md`' && ok "head documents skill-directory path resolution for cold reviewers" || no "head documents skill-directory path resolution for cold reviewers"
 
 for f in skills/diagnose-fix/SKILL.md skills/model-the-domain/SKILL.md; do
   [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
@@ -148,7 +143,6 @@ done
 
 [ -f "$ROOT/agents/evaluator.md" ] && ok "agents/evaluator.md exists" || no "agents/evaluator.md exists"
 has "$ROOT/agents/reviewer.md" 'Two-axis' && ok "reviewer two-axis present" || no "reviewer two-axis present"
-has "$ROOT/agents/head.md" 'verifiersPerPR' && ok "head verifier dial present" || no "head verifier dial present"
 has "$ROOT/agents/head.md" 'one-way door' && ok "head one-way-door pause present" || no "head one-way-door pause present"
 
 has "$EXT" 'requestHuman' && ok "requestHuman tool present" || no "requestHuman tool present"
@@ -169,8 +163,6 @@ has "$ROOT/skills/commit-protocol/SKILL.md" '~/.agents/skills/standard-commit/SK
 has "$ROOT/skills/commit-protocol/SKILL.md" 'install-hooks.sh' && ok "protocol documents the hook installer" || no "protocol documents the hook installer"
 has "$ROOT/skills/commit-protocol/SKILL.md" 'Catalog isolation' && ok "protocol states the honest limit" || no "protocol states the honest limit"
 ! has "$ROOT/package.json" 'commit-protocol' && ok "protocol skill is not registered in pi.skills" || no "protocol skill is not registered in pi.skills"
-has "$EXT" 'ROLE_SKILLS' && ok "role skill table present" || no "role skill table present"
-has "$EXT" 'skill: skillValue' && ok "launch passes an explicit skill value" || no "launch passes an explicit skill value"
 has "$ROOT/agents/builder.md" 'commit-protocol' && ok "builder references the commit protocol" || no "builder references the commit protocol"
 has "$ROOT/agents/head.md" 'commit-protocol' && ok "head references the commit protocol" || no "head references the commit protocol"
 has "$ROOT/agents/head.md" 'Catalog isolation' && ok "head states the catalog isolation limit" || no "head states the catalog isolation limit"
@@ -184,10 +176,8 @@ has "$ROOT/scripts/verify-factory.sh" 'no base branch' && ok "an unresolvable ba
 has "$EXT" 'user.name' && ok "/setup-factory reads the repo identity from git config" || no "/setup-factory reads the repo identity from git config"
 
 VERIFY_SKILL="$ROOT/skills/verify-factory/SKILL.md"
-HANDOFF_CHECK="$ROOT/skills/verify-factory/scripts/check-model-only-handoff.mjs"
 DOCTOR_SCRIPT="$ROOT/skills/verify-factory/scripts/doctor.sh"
 [ -f "$VERIFY_SKILL" ] && ok "tracked verification skill exists (skills/verify-factory/SKILL.md)" || no "tracked verification skill exists (skills/verify-factory/SKILL.md)"
-[ -f "$HANDOFF_CHECK" ] && ok "model-only subagent handoff check script exists" || no "model-only subagent handoff check script exists"
 [ -f "$DOCTOR_SCRIPT" ] && ok "verification doctor script exists" || no "verification doctor script exists"
 ! has "$ROOT/package.json" 'verify-factory' && ok "verify-factory skill is not registered in pi.skills" || no "verify-factory skill is not registered in pi.skills"
 
@@ -302,27 +292,12 @@ else
 fi
 
 if command -v node >/dev/null 2>&1; then
-  # Regression check: when `pi-subagents` IS registered (`pi.getAllTools()` contains `subagent`)
-  # and nested `ctx.executeTool("subagent", ...)` returns Pi's `Tool subagent not found` (because
-  # `subagent` is `exposure: "model-only"`), `launchAgent` must emit a direct-launch handoff rather
-  # than misreporting `pi-subagents` as missing. Fixed in 8acc6e0; any failure is a genuine
-  # regression and must fail the gate hard.
-  if [ -f "$HANDOFF_CHECK" ]; then
-    if node "$HANDOFF_CHECK" "$ROOT" >/tmp/factory-handoff-check.log 2>&1; then
-      ok "model-only subagent handoff check ($(tail -n 1 /tmp/factory-handoff-check.log))"
-    else
-      no "model-only subagent handoff check ($(head -n 1 /tmp/factory-handoff-check.log))"
-    fi
-  else
-    no "model-only subagent handoff check (script missing: $HANDOFF_CHECK)"
-  fi
   if node "$ROOT/scripts/verify-tools.mjs" >/tmp/factory-tools-gate.log 2>&1; then
     ok "behavioral tool gate ($(tail -n 1 /tmp/factory-tools-gate.log))"
   else
     no "behavioral tool gate ($(tail -n 1 /tmp/factory-tools-gate.log))"
   fi
 else
-  no "model-only subagent handoff check (node not found)"
   no "behavioral tool gate (node not found)"
 fi
 

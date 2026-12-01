@@ -151,7 +151,11 @@ function harness(cwd, options = {}, m = mod) {
     cwd,
     hasUI: ui.hasUI,
     tools: [{ name: "bash" }],
-    sessionManager: { getBranch: () => entries, getEntries: () => entries },
+    sessionManager: {
+      getBranch: () => entries,
+      getEntries: () => entries,
+      ...(ui.sessionId ? { getSessionId: () => ui.sessionId } : {}),
+    },
     ui: {
       notify: (text) => notices.push(text),
       confirm: async (question, body) =>
@@ -329,702 +333,147 @@ async function waitForAnchor(dir, taskId, wanted, factory = mod) {
   return anchor;
 }
 
-// One role session's committed `factory.role` record, read through the sandbox module that wrote it.
-async function readRoleSession(dir, taskId, role, factory = mod) {
-  const task = await readTaskFile(dir, taskId, factory);
-  const session = task.sessions.filter((entry) => entry.role === role).at(-1);
-  if (!session) return null;
-  const store = await durableOf(factory).storeFor(dir);
-  const record = await store.harness.getTask(session.taskId, store.runtime.context);
-  return { ...session, kind: record?.kind, owner: record?.owner, input: record?.input, status: record?.state?.status, state: record?.state };
-}
-
-async function readRoleSessions(dir, taskId, factory = mod) {
-  const task = await readTaskFile(dir, taskId, factory);
-  const store = await durableOf(factory).storeFor(dir);
-  const out = [];
-  for (const session of task.sessions) {
-    const record = await store.harness.getTask(session.taskId, store.runtime.context);
-    out.push({ ...session, kind: record?.kind, owner: record?.owner, input: record?.input, status: record?.state?.status, state: record?.state });
-  }
-  return out;
-}
-
-async function waitForRoleSession(dir, taskId, role, wanted = "terminal", factory = mod) {
-  let session = await readRoleSession(dir, taskId, role, factory);
-  for (let attempt = 0; attempt < 100 && session?.status !== wanted; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    session = await readRoleSession(dir, taskId, role, factory);
-  }
-  return session;
-}
-
-/** Wait until no role session is pending or running, so a second process cannot claim one. */
-async function waitForSessionsQuiet(dir, taskId, factory = mod) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const sessions = await readRoleSessions(dir, taskId, factory);
-    if (sessions.length && sessions.every((session) => session.status === "sleeping" || session.status === "terminal"))
-      return sessions;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  return readRoleSessions(dir, taskId, factory);
-}
-
 const cases = [];
 const test = (name, fn) => cases.push({ name, fn });
 
-test("builder launch needs a verify skill", async () => {
+test("fake-nesting role machinery is deleted and cold review is registered", async () => {
   const dir = workspace();
-  const { call } = harness(dir);
-  const refused = await call("launchAgent", { taskId: "t1", role: "builder", task: "build" });
-  record(refused.includes("Refused: no verification skill"), "builder refused before a verify skill exists", refused);
-
-  fakeVerify(dir);
-  await call("planVerdict", { taskId: "t1", size: "small", why: "one file change" });
-  const allowed = await call("launchAgent", { taskId: "t1", role: "builder", task: "build" });
-  record(allowed.includes('Launched builder via delegate for "t1"'), "builder allowed once a verify skill exists", allowed);
+  const { tools } = harness(dir);
+  record(!tools.has("launchAgent"), "launchAgent tool is deleted", [...tools.keys()].join(","));
+  record(!tools.has("recordApproval"), "recordApproval tool is deleted", [...tools.keys()].join(","));
+  record(tools.has("recordReview"), "recordReview tool is registered", [...tools.keys()].join(","));
+  record(tools.has("canMerge") && tools.has("mergeTask") && tools.has("runCheck"), "core gate tools remain registered", [...tools.keys()].join(","));
 });
 
-test("builder waits for a size verdict", async () => {
+test("cold review refuses approval from the author session and accepts a distinct fresh reviewer session", async () => {
   const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
+  const author = harness(dir, { sessionId: "session-author-1" });
+  const reviewer = harness(dir, { sessionId: "session-reviewer-2" });
 
-  const noSize = await call("launchAgent", { taskId: "v1", role: "builder", task: "build" });
+  await author.call("planVerdict", { taskId: "cr1", size: "small", why: "cold review enforcement" });
+  await author.call("setStatus", { taskId: "cr1", status: "reviewing", commit: "abcdef1" });
+
+  const selfImplicit = await author.call("recordReview", { taskId: "cr1", commit: "abcdef1", ok: true });
   record(
-    noSize.includes('Refused: task "v1" has no size verdict. Call planVerdict'),
-    "builder refused before a size verdict",
-    noSize,
+    selfImplicit.startsWith("Refused:") && selfImplicit.includes("matches the author session"),
+    "recordReview refuses self-approval from the author's own session",
+    selfImplicit,
+  );
+  const selfExplicit = await reviewer.call("recordReview", {
+    taskId: "cr1",
+    commit: "abcdef1",
+    ok: true,
+    reviewerSessionId: "session-author-1",
+  });
+  record(
+    selfExplicit.startsWith("Refused:") && selfExplicit.includes("matches the author session"),
+    "recordReview refuses an explicit reviewerSessionId equal to the author session",
+    selfExplicit,
+  );
+  const noSession = await harness(dir).call("recordReview", { taskId: "cr1", commit: "abcdef1", ok: true });
+  record(
+    noSession.startsWith("Refused:") && noSession.includes("requires a reviewerSessionId"),
+    "recordReview refuses a verdict with no reviewerSessionId",
+    noSession,
   );
 
-  const verifier = await call("launchAgent", { taskId: "v1", role: "verifier", task: "verify" });
+  // Even if a self-review somehow landed directly in the ledger, canMerge and mergeTask refuse it.
+  await durableOf(mod).updateTask(dir, "cr1", (t) => {
+    t.review = { commit: "abcdef1", ok: true, reviewerSessionId: "session-author-1", at: new Date().toISOString() };
+  });
+  const forgedGate = await author.call("canMerge", { taskId: "cr1" });
   record(
-    verifier.includes('Refused: task "v1" has no size verdict'),
-    "verifier refused before a size verdict",
-    verifier,
+    forgedGate.includes("came from the author session (session-author-1)"),
+    "canMerge refuses a ledger review whose session matches the author session",
+    forgedGate,
+  );
+  const forgedMerge = await author.call("mergeTask", { taskId: "cr1" });
+  record(
+    forgedMerge.includes("came from the author session (session-author-1)"),
+    "mergeTask refuses a merge whose approval came from the author session",
+    forgedMerge,
   );
 
-  const verdict = await call("planVerdict", { taskId: "v1", size: "small", why: "one screen change" });
-  record(
-    verdict === 'Recorded size verdict "small" for "v1" at event-1: one screen change',
-    "planVerdict records the size and the why",
-    verdict,
-  );
+  const rejected = await reviewer.call("recordReview", {
+    taskId: "cr1",
+    commit: "abcdef1",
+    ok: false,
+    summary: "missing edge test",
+  });
+  record(rejected.includes("ok=false") && rejected.includes("session-reviewer-2"), "cold reviewer can record ok=false", rejected);
+  const failGate = await author.call("canMerge", { taskId: "cr1" });
+  record(failGate.includes("failing cold review verdict (ok=false)"), "ok=false cold review blocks merge", failGate);
 
-  const ledger = await readLedgerFile(dir);
-  const verdictEvent = ledger.events.find((event) => event.taskId === "v1");
+  const approved = await reviewer.call("recordReview", {
+    taskId: "cr1",
+    commit: "abcdef1",
+    ok: true,
+    summary: "Standards PASS, Spec PASS, Verify PASS",
+  });
+  record(approved.includes("ok=true") && approved.includes("session-reviewer-2"), "cold reviewer approves exact commit", approved);
+  const passed = await author.call("canMerge", { taskId: "cr1" });
   record(
-    verdictEvent?.kind === "running" && verdictEvent?.note === "size=small: one screen change" && !verdictEvent?.commit,
-    "the ledger event carries the verdict why with no commit",
-    JSON.stringify(verdictEvent),
-  );
-
-  const allowed = await call("launchAgent", { taskId: "v1", role: "builder", task: "build" });
-  record(allowed.includes('Launched builder via delegate for "v1"'), "builder allowed after a verdict", allowed);
-
-  const state = await readTaskFile(dir, "v1");
-  const session = await readRoleSession(dir, "v1", "builder");
-  record(
-    state.sessions.length === 1 &&
-      state.sessions[0].role === "builder" &&
-      typeof state.sessions[0].taskId === "number" &&
-      state.sessions[0].lane === null &&
-      state.sessions[0].launch === "nested",
-    "launchAgent opens one role session, records its id, the lane, and the nested delivery",
-    JSON.stringify(state.sessions),
-  );
-  record(
-    session?.kind === "factory.role" &&
-      session?.owner === state.anchorTaskId &&
-      session?.input?.taskId === "v1" &&
-      session?.input?.role === "builder" &&
-      session?.input?.anchorTaskId === state.anchorTaskId,
-    "the session is a factory.role task owned by the task's durable anchor",
-    JSON.stringify({ kind: session?.kind, owner: session?.owner, input: session?.input }),
+    passed.includes('Task "cr1" meets the merge gate at abcdef1') && passed.includes("session-reviewer-2"),
+    "canMerge passes with a cold review from a distinct session",
+    passed,
   );
 });
 
-test("architecture verdict refuses the builder without a plan", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
-  await call("planVerdict", { taskId: "t2", size: "architecture", why: "migration" });
+test("cold review refuses a reviewer session matching the commit's Factory-Author-Session trailer", async () => {
+  const dir = gitLaneRepo();
+  const { call } = harness(dir, { bashResult: realBash(dir), sessionId: "session-head" });
+  await call("ensureWorktree", { taskId: "tr1" });
+  const lane = path.join(dir, ".pi", "factory", "worktrees", "tr1");
+  fs.writeFileSync(path.join(lane, "work.txt"), "hello\n");
+  runGit(lane, ["add", "-A"]);
+  runGit(lane, ["commit", "-q", "-m", "feat: trailer test\n\nFactory-Author-Session: worker-sess-42"]);
+  const sha = runGit(lane, ["rev-parse", "HEAD"]).trim();
 
-  const refused = await call("launchAgent", { taskId: "t2", role: "builder", task: "build" });
+  await call("planVerdict", { taskId: "tr1", size: "small", why: "trailer check" });
+  await call("setStatus", { taskId: "tr1", status: "reviewing", commit: sha });
+  const saved = await readTaskFile(dir, "tr1");
+  record(saved.authorSessionId === "worker-sess-42", "setStatus captures Factory-Author-Session from the commit trailer", String(saved.authorSessionId));
+
+  const workerHarness = harness(dir, { bashResult: realBash(dir), sessionId: "worker-sess-42" });
+  const refused = await workerHarness.call("recordReview", { taskId: "tr1", commit: sha, ok: true });
   record(
-    refused ===
-      `Refused: this request is architecture-sized and has no plan for "t2". Launch the planner first. Expected ${path.join(dir, ".pi", "factory", "plan", "t2.md")}.`,
-    "builder refused on architecture without a plan",
+    refused.startsWith("Refused:") && refused.includes("worker-sess-42"),
+    "worker session cannot approve its own commit identified by trailer",
     refused,
   );
 
-  fs.mkdirSync(path.join(dir, ".pi", "factory", "plan"), { recursive: true });
-  fs.writeFileSync(path.join(dir, ".pi", "factory", "plan", "t2.md"), "# plan\n");
-  const allowed = await call("launchAgent", { taskId: "t2", role: "builder", task: "build" });
-  record(allowed.includes('Launched builder via delegate for "t2"'), "builder allowed once a plan exists", allowed);
-
-  const verifier = await call("launchAgent", { taskId: "t2", role: "verifier", task: "verify" });
-  record(
-    verifier.includes('Launched verifier via delegate for "t2"'),
-    "a verifier is not held to the plan file",
-    verifier,
-  );
-});
-
-test("approvals only count from a launched role", async () => {
-  const dir = workspace();
-  const { call } = harness(dir);
-  await call("planVerdict", { taskId: "l1", size: "small", why: "typo" });
-  await call("setStatus", { taskId: "l1", status: "reviewing", commit: "abcdef1" });
-
-  const refused = await call("recordApproval", { taskId: "l1", role: "reviewer", commit: "abcdef1", ok: true });
-  record(
-    refused ===
-      'Refused: role "reviewer" was never dispatched for task "l1". Dispatch it with launchAgent before approving its work.',
-    "approval refused for a role with no role session",
-    refused,
-  );
-  record(
-    (await readTaskFile(dir, "l1")).approvals.length === 0,
-    "a refused approval records nothing",
-    JSON.stringify((await readTaskFile(dir, "l1")).approvals),
-  );
-
-  await call("launchAgent", { taskId: "l1", role: "reviewer", task: "review" });
-  const before = await readRoleSession(dir, "l1", "reviewer");
-  const ok = await call("recordApproval", { taskId: "l1", role: "reviewer", commit: "abcdef1", ok: true });
-  record(
-    ok === 'Recorded reviewer approval for "l1" at abcdef1: ok=true.',
-    "approval allowed once the role session exists",
-    ok,
-  );
-  const settled = await waitForRoleSession(dir, "l1", "reviewer");
-  record(
-    before?.status === "sleeping" &&
-      settled?.status === "terminal" &&
-      settled.state?.outcome?.status === "completed" &&
-      settled.state?.outcome?.result?.role === "reviewer" &&
-      settled.state?.outcome?.result?.commit === "abcdef1" &&
-      settled.state?.outcome?.result?.ok === true,
-    "the approval settles the live session with { role, commit, ok } as its terminal outcome",
-    JSON.stringify({ before: before?.status, after: settled?.state?.outcome }),
-  );
-
-  await call("launchAgent", { taskId: "l1", role: "docs-updater", task: "document" });
-  const docs = await call("recordApproval", { taskId: "l1", role: "docs-updater", commit: "abcdef1", ok: true });
-  record(
-    docs === 'Recorded docs-updater approval for "l1" at abcdef1: ok=true.',
-    "a docs-updater approval round-trips",
-    docs,
-  );
-});
-
-test("duplicate dispatch keeps both role sessions and an approval closes the newest", async () => {
-  const dir = workspace();
-  const { call } = harness(dir);
-  await call("planVerdict", { taskId: "dup1", size: "small", why: "duplicate probe" });
-  await call("setStatus", { taskId: "dup1", status: "reviewing", commit: "abcdef1" });
-  await call("launchAgent", { taskId: "dup1", role: "reviewer", task: "review once" });
-  await call("launchAgent", { taskId: "dup1", role: "reviewer", task: "review twice" });
-
-  const before = await readTaskFile(dir, "dup1");
-  record(
-    before.sessions.length === 2 && before.sessions.every((session) => session.role === "reviewer"),
-    "duplicate dispatch keeps both role sessions",
-    JSON.stringify(before.sessions),
-  );
-  record(
-    !("dispatched" in before) && before.sessions.every((session) => typeof session.taskId === "number"),
-    "the ledger task carries sessions instead of a dispatch array",
-    JSON.stringify(Object.keys(before)),
-  );
-  const gate = await call("canMerge", { taskId: "dup1" });
-  record(
-    gate.includes("(dispatched: reviewer)"),
-    "the gate's role label deduplicates duplicate sessions in dispatch order",
-    gate,
-  );
-
-  const ok = await call("recordApproval", { taskId: "dup1", role: "reviewer", commit: "abcdef1", ok: true });
-  record(ok === 'Recorded reviewer approval for "dup1" at abcdef1: ok=true.', "the approval records", ok);
-  const newest = await waitForRoleSession(dir, "dup1", "reviewer");
-  const after = await readRoleSessions(dir, "dup1");
-  record(
-    after[0]?.status === "sleeping" &&
-      newest?.status === "terminal" &&
-      newest.state?.outcome?.result?.commit === "abcdef1",
-    "the approval closes the newest live session and leaves the older one live",
-    JSON.stringify(after.map((session) => `${session.taskId}:${session.status}`)),
-  );
-  const firstStored = await readTaskFile(dir, "dup1");
-  record(
-    firstStored.approvals.length === 1 && firstStored.approvals[0].sessionTaskId === newest?.taskId,
-    "the approval names the session that produced the verdict",
-    JSON.stringify(firstStored.approvals),
-  );
-
-  // The same verdict from the same terminal session is an idempotent re-record, not a new run.
-  const idem = await call("recordApproval", { taskId: "dup1", role: "reviewer", commit: "abcdef1", ok: true });
-  record(idem === 'Recorded reviewer approval for "dup1" at abcdef1: ok=true.', "re-recording the same verdict is idempotent", idem);
-  const idemStored = await readTaskFile(dir, "dup1");
-  record(
-    idemStored.sessions.length === 2 && idemStored.approvals[0].sessionTaskId === newest?.taskId,
-    "the idempotent approval names the same terminal session and opens no new run",
-    JSON.stringify({ sessions: idemStored.sessions.length, approvals: idemStored.approvals }),
-  );
-
-  // A session that already produced a verdict cannot change it: a different commit or ok needs a
-  // new role run, and the refusal names both the old verdict and the repair.
-  const again = await call("recordApproval", { taskId: "dup1", role: "reviewer", commit: "fedcba9", ok: false });
-  record(
-    again.startsWith("Refused:") &&
-      again.includes("already recorded role reviewer, commit abcdef1, ok=true") &&
-      again.includes('launchAgent("dup1","reviewer")') &&
-      again.includes('recordApproval("dup1","reviewer",fedcba9,false)'),
-    "a closed session refuses a different verdict and names the relaunch",
-    again,
-  );
-  const receipt = await readRoleSessions(dir, "dup1");
-  const stored = await readTaskFile(dir, "dup1");
-  record(
-    receipt[1]?.status === "terminal" &&
-      receipt[1].state?.outcome?.result?.commit === "abcdef1" &&
-      receipt[1].state?.outcome?.result?.ok === true,
-    "a refused re-approval keeps the closed session's durable receipt",
-    JSON.stringify(receipt[1]?.state?.outcome),
-  );
-  record(
-    stored.approvals.length === 1 && stored.approvals[0].commit === "abcdef1" && stored.approvals[0].ok === true,
-    "a refused re-approval leaves the prior approval in place",
-    JSON.stringify(stored.approvals),
-  );
-
-  // A new launch opens a fresh session, which can record the new verdict.
-  await call("launchAgent", { taskId: "dup1", role: "reviewer", task: "review again" });
-  const fresh = await call("recordApproval", { taskId: "dup1", role: "reviewer", commit: "fedcba9", ok: false });
-  record(fresh === 'Recorded reviewer approval for "dup1" at fedcba9: ok=false.', "a new role run records a different verdict", fresh);
-  const replaced = await readTaskFile(dir, "dup1");
-  record(
-    replaced.approvals.length === 1 &&
-      replaced.approvals[0].commit === "fedcba9" &&
-      replaced.approvals[0].ok === false &&
-      replaced.approvals[0].sessionTaskId === replaced.sessions.at(-1).taskId,
-    "the new approval replaces the prior one and names the new session",
-    JSON.stringify(replaced.approvals),
-  );
-});
-
-test("a false verdict needs a new role run to become a pass", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
-  await call("planVerdict", { taskId: "rv1", size: "small", why: "verdict probe" });
-  await call("setStatus", { taskId: "rv1", status: "reviewing", commit: "abcdef1" });
-  await call("launchAgent", { taskId: "rv1", role: "verifier", task: "verify" });
-
-  const no = await call("recordApproval", { taskId: "rv1", role: "verifier", commit: "abcdef1", ok: false });
-  record(no === 'Recorded verifier approval for "rv1" at abcdef1: ok=false.', "a false verdict is itself a valid approval", no);
-  const saved = await readTaskFile(dir, "rv1");
-  record(
-    saved.approvals.length === 1 && saved.approvals[0].ok === false && typeof saved.approvals[0].sessionTaskId === "number",
-    "the false approval carries its session receipt",
-    JSON.stringify(saved.approvals),
-  );
-  const settled = await waitForRoleSession(dir, "rv1", "verifier");
-  record(
-    settled?.status === "terminal" && settled.state?.outcome?.result?.ok === false,
-    "the false verdict settles the live session false",
-    JSON.stringify(settled?.state?.outcome),
-  );
-
-  const flip = await call("recordApproval", { taskId: "rv1", role: "verifier", commit: "abcdef1", ok: true });
-  record(
-    flip.startsWith("Refused:") && flip.includes("already recorded role verifier, commit abcdef1, ok=false") && flip.includes('launchAgent("rv1","verifier")'),
-    "a false verdict cannot be flipped without a new role run",
-    flip,
-  );
-  const kept = await readTaskFile(dir, "rv1");
-  record(
-    kept.approvals.length === 1 && kept.approvals[0].ok === false,
-    "the refused flip leaves the false approval in place",
-    JSON.stringify(kept.approvals),
-  );
-
-  await call("launchAgent", { taskId: "rv1", role: "verifier", task: "verify again" });
-  const yes = await call("recordApproval", { taskId: "rv1", role: "verifier", commit: "abcdef1", ok: true });
-  record(
-    yes === 'Recorded verifier approval for "rv1" at abcdef1: ok=true. This approval rests on the recorded role session because no check is configured for this scope.',
-    "a new role run can pass after a false verdict",
-    yes,
-  );
-  const flipped = await readTaskFile(dir, "rv1");
-  record(
-    flipped.approvals.length === 1 &&
-      flipped.approvals[0].ok === true &&
-      flipped.approvals[0].sessionTaskId === flipped.sessions.at(-1).taskId,
-    "the pass replaces the false approval and names the new session",
-    JSON.stringify(flipped.approvals),
-  );
-});
-
-test("an aborted role session cannot back an approval", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
-  await call("planVerdict", { taskId: "ab1", size: "small", why: "abort probe" });
-  await call("launchAgent", { taskId: "ab1", role: "reviewer", task: "review" });
-  await call("setStatus", { taskId: "ab1", status: "abandoned" });
-  const aborted = await waitForRoleSession(dir, "ab1", "reviewer");
-  record(
-    aborted?.status === "terminal" && aborted.state?.outcome?.status === "aborted",
-    "abandoning the task records an aborted session",
-    JSON.stringify(aborted?.state?.outcome),
-  );
-  await call("setStatus", { taskId: "ab1", status: "running" });
-
-  const refused = await call("recordApproval", { taskId: "ab1", role: "reviewer", commit: "abcdef1", ok: true });
-  record(
-    refused.startsWith("Refused:") &&
-      refused.includes("is aborted") &&
-      refused.includes("A relaunch is required") &&
-      refused.includes('launchAgent("ab1","reviewer")'),
-    "an aborted session is refused and names the relaunch",
-    refused,
-  );
-  record(
-    (await readTaskFile(dir, "ab1")).approvals.length === 0,
-    "an aborted session records no approval",
-    JSON.stringify((await readTaskFile(dir, "ab1")).approvals),
-  );
-
-  await call("launchAgent", { taskId: "ab1", role: "reviewer", task: "review again" });
-  const ok = await call("recordApproval", { taskId: "ab1", role: "reviewer", commit: "abcdef1", ok: true });
-  record(ok === 'Recorded reviewer approval for "ab1" at abcdef1: ok=true.', "a relaunched session can approve", ok);
-});
-
-test("the merge gate reads the terminal session, not the approval alone", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
-  const { call, run, notices } = harness(dir, { hasUI: true });
-  const durable = durableOf(mod);
-  await call("planVerdict", { taskId: "fg1", size: "small", why: "forged receipt" });
-  await call("launchAgent", { taskId: "fg1", role: "builder", task: "build" });
-  await call("setStatus", { taskId: "fg1", status: "reviewing", commit: "abcdef1" });
-
-  // A pre-session approval has no receipt and can never gate, even with dispatched roles forged.
-  await durable.updateTask(dir, "fg1", (t) => {
-    t.approvals = [{ role: "reviewer", commit: "abcdef1", ok: true }];
-    t.dispatched = ["reviewer", "verifier"];
+  await durableOf(mod).updateTask(dir, "tr1", (t) => {
+    t.authorSessionId = null;
+    t.review = { commit: sha, ok: true, reviewerSessionId: "worker-sess-42", at: new Date().toISOString() };
   });
-  const bare = await call("canMerge", { taskId: "fg1" });
+  const trailerGate = await call("canMerge", { taskId: "tr1" });
   record(
-    bare.startsWith('Task "fg1" has a reviewer approval at abcdef1 with no role session receipt') &&
-      bare.includes('launchAgent("fg1","reviewer")') &&
-      bare.includes('recordApproval("fg1","reviewer",abcdef1,true)'),
-    "an approval with no session receipt is refused with the repair",
-    bare,
-  );
-  const normalized = await readTaskFile(dir, "fg1");
-  record(
-    !("dispatched" in normalized) && !("worktreePath" in normalized),
-    "the old dispatch latch and bare path are deleted on read, never revived",
-    JSON.stringify(Object.keys(normalized)),
-  );
-  await run("factory", "tasks");
-  record(
-    notices.some((n) => n.includes("fg1: reviewing, small, abcdef1, dispatched: builder, missing: reviewer, verifier")),
-    "the listing agrees with the gate about the missing receipt",
-    JSON.stringify(notices),
+    trailerGate.includes("came from the author session (worker-sess-42)"),
+    "canMerge checks Factory-Author-Session trailer even when ledger authorSessionId is absent",
+    trailerGate,
   );
 
-  // An approval naming a session that does not exist is not evidence.
-  await durable.updateTask(dir, "fg1", (t) => {
-    t.approvals = [{ role: "reviewer", commit: "abcdef1", ok: true, sessionTaskId: 987654 }];
-  });
-  const missing = await call("canMerge", { taskId: "fg1" });
-  record(missing.includes("whose role session 987654 is missing"), "an approval naming a missing session is refused", missing);
-
-  // A live session is not a terminal receipt, even if the approval claims one.
-  await call("launchAgent", { taskId: "fg1", role: "reviewer", task: "review" });
-  const liveSession = (await readTaskFile(dir, "fg1")).sessions.at(-1);
-  await durable.updateTask(dir, "fg1", (t) => {
-    t.approvals = [{ role: "reviewer", commit: "abcdef1", ok: true, sessionTaskId: liveSession.taskId }];
-  });
-  const live = await call("canMerge", { taskId: "fg1" });
-  record(live.includes(`whose role session ${liveSession.taskId} is sleeping`), "a live session is not a terminal receipt", live);
-
-  // A terminal session that recorded a different verdict cannot be presented as a pass.
-  await call("recordApproval", { taskId: "fg1", role: "reviewer", commit: "abcdef1", ok: false });
-  await durable.updateTask(dir, "fg1", (t) => {
-    t.approvals = [{ role: "reviewer", commit: "abcdef1", ok: true, sessionTaskId: liveSession.taskId }];
-  });
-  const mismatched = await call("canMerge", { taskId: "fg1" });
-  record(
-    mismatched.includes(`whose role session ${liveSession.taskId} recorded role reviewer, commit abcdef1, ok=false`),
-    "a terminal session's different verdict is refused even when the approval claims a pass",
-    mismatched,
-  );
-  await run("factory", "tasks");
-  record(
-    notices.some((n) => n.includes("fg1: reviewing, small, abcdef1, dispatched: builder, reviewer, missing: reviewer, verifier")),
-    "the listing agrees with the gate about a mismatched receipt",
-    JSON.stringify(notices),
-  );
-});
-
-test("a role-session receipt cannot be borrowed across tasks", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
-  const { call, run, notices } = harness(dir, { hasUI: true });
-  const durable = durableOf(mod);
-
-  // Task A earns a genuine terminal verifier receipt at abcdef1.
-  await call("planVerdict", { taskId: "borrow1a", size: "small", why: "owns a receipt" });
-  await call("launchAgent", { taskId: "borrow1a", role: "builder", task: "build" });
-  await call("launchAgent", { taskId: "borrow1a", role: "verifier", task: "verify" });
-  await call("setStatus", { taskId: "borrow1a", status: "reviewing", commit: "abcdef1" });
-  await call("launchAgent", { taskId: "borrow1a", role: "reviewer", task: "review" });
-  await call("recordApproval", { taskId: "borrow1a", role: "reviewer", commit: "abcdef1", ok: true });
-  const approved = await call("recordApproval", { taskId: "borrow1a", role: "verifier", commit: "abcdef1", ok: true });
-  record(
-    approved.startsWith('Recorded verifier approval for "borrow1a" at abcdef1: ok=true.'),
-    "task A records a genuine verifier approval",
-    approved,
-  );
-  const aVerifier = await waitForRoleSession(dir, "borrow1a", "verifier");
-  record(
-    aVerifier?.status === "terminal" &&
-      aVerifier.state?.outcome?.result?.commit === "abcdef1" &&
-      aVerifier.state?.outcome?.result?.ok === true &&
-      aVerifier.input?.taskId === "borrow1a",
-    "task A's verifier session is terminal at the approved commit with its own input",
-    JSON.stringify({ status: aVerifier?.status, result: aVerifier?.state?.outcome?.result, input: aVerifier?.input }),
-  );
-  const ownGate = await call("canMerge", { taskId: "borrow1a" });
-  record(ownGate === 'Task "borrow1a" meets the merge gate at abcdef1.', "the genuine receipt still gates its own task", ownGate);
-
-  // Task B launches only builder and reviewer: it never earned a verifier session.
-  await call("planVerdict", { taskId: "borrow1b", size: "small", why: "borrows a receipt" });
-  await call("launchAgent", { taskId: "borrow1b", role: "builder", task: "build" });
-  await call("launchAgent", { taskId: "borrow1b", role: "reviewer", task: "review" });
-  await call("setStatus", { taskId: "borrow1b", status: "reviewing", commit: "abcdef1" });
-  await call("recordApproval", { taskId: "borrow1b", role: "reviewer", commit: "abcdef1", ok: true });
-  const bSessionsBefore = (await readTaskFile(dir, "borrow1b")).sessions.length;
-
-  // The forged approval claims task A's verifier receipt for task B at the same commit and ok.
-  await durable.updateTask(dir, "borrow1b", (t) => {
-    t.approvals = t.approvals
-      .filter((a) => a.role !== "verifier")
-      .concat({ role: "verifier", commit: "abcdef1", ok: true, sessionTaskId: aVerifier.taskId });
-  });
-  const gate = await call("canMerge", { taskId: "borrow1b" });
-  record(
-    gate.startsWith('Task "borrow1b" has a verifier approval at abcdef1') &&
-      gate.includes(`whose role session ${aVerifier.taskId} belongs to task "borrow1a", not "borrow1b"`) &&
-      gate.includes('launchAgent("borrow1b","verifier")'),
-    "a receipt borrowed from another task is refused by the task it belongs to",
-    gate,
-  );
-  const refusedMerge = await call("mergeTask", { taskId: "borrow1b" });
-  const afterMerge = await readTaskFile(dir, "borrow1b");
-  record(
-    refusedMerge === gate && afterMerge.status === "reviewing" && afterMerge.commit === "abcdef1",
-    "a refused merge does not flip the task's status",
-    JSON.stringify({ refusedMerge, status: afterMerge.status }),
-  );
-  await run("factory", "tasks");
-  record(
-    notices.some((n) => n.includes("borrow1b: reviewing, small, abcdef1, dispatched: builder, reviewer, missing: verifier")),
-    "the listing agrees that the borrowed verifier receipt is missing",
-    JSON.stringify(notices.filter((n) => n.startsWith("borrow1"))),
-  );
-  const bSessionsAfter = (await readTaskFile(dir, "borrow1b")).sessions;
-  record(
-    bSessionsAfter.length === bSessionsBefore && bSessionsAfter.every((session) => session.role !== "verifier"),
-    "the refused gate opened no verifier session for task B",
-    JSON.stringify(bSessionsAfter.map((session) => `${session.role}:${session.taskId}`)),
-  );
-
-  // A session of the right task but the wrong role is refused by the role it actually recorded.
-  const bBuilder = (await readTaskFile(dir, "borrow1b")).sessions.find((session) => session.role === "builder");
-  await durable.updateTask(dir, "borrow1b", (t) => {
-    t.approvals = t.approvals
-      .filter((a) => a.role !== "reviewer")
-      .concat({ role: "reviewer", commit: "abcdef1", ok: true, sessionTaskId: bBuilder.taskId });
-  });
-  const roleGate = await call("canMerge", { taskId: "borrow1b" });
-  record(
-    roleGate.includes(`whose role session ${bBuilder.taskId} is a builder-role session, not reviewer`),
-    "a different-role receipt is refused with the role it recorded",
-    roleGate,
-  );
-});
-
-test("the unsettled receipt note names the timeout and stays fail-closed", () => {
-  const { unsettledReceiptNote } = durableOf(mod);
-  const live = { taskId: 4242, kind: "factory.role", status: "sleeping", abortRequested: false, owner: 1, input: null, outcome: null };
-  const terminal = { ...live, status: "terminal" };
-  const nullNote = unsettledReceiptNote(null, 2000);
-  record(
-    nullNote.includes("2000 ms") && nullNote.includes("fail-closed") && nullNote.includes("recorded"),
-    "the note for a null session names the timeout and the fail-closed gate",
-    nullNote,
-  );
-  const liveNote = unsettledReceiptNote(live, 2000);
-  record(
-    liveNote.includes("4242") && liveNote.includes("2000 ms") && liveNote.includes("fail-closed"),
-    "the note for a live session names its id, the timeout, and the fail-closed gate",
-    liveNote,
-  );
-  record(unsettledReceiptNote(terminal, 2000) === "", "a terminal session needs no note", unsettledReceiptNote(terminal, 2000));
-});
-
-test("the gate refuses a receipt whose session never settled", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
-  const durable = durableOf(mod);
-  await call("planVerdict", { taskId: "to1", size: "small", why: "timeout probe" });
-  await call("launchAgent", { taskId: "to1", role: "builder", task: "build" });
-  await call("setStatus", { taskId: "to1", status: "reviewing", commit: "abcdef1" });
-  await call("launchAgent", { taskId: "to1", role: "reviewer", task: "review" });
-  const live = (await readTaskFile(dir, "to1")).sessions.at(-1);
-  // The exact shape a timed-out wait leaves behind: the approval is committed and its role
-  // session has not reached terminal, so the receipt the gate wants does not exist yet.
-  await durable.updateTask(dir, "to1", (t) => {
-    t.approvals = [{ role: "reviewer", commit: "abcdef1", ok: true, sessionTaskId: live.taskId }];
-  });
-  const refused = await call("canMerge", { taskId: "to1" });
-  record(
-    refused.includes(`whose role session ${live.taskId} is sleeping`) && refused.includes("Next:"),
-    "the gate refuses the unsettled receipt and names the live session",
-    refused,
-  );
-
-  // Once that session settles, the same approval is a receipt and the gate moves on.
-  await call("recordApproval", { taskId: "to1", role: "reviewer", commit: "abcdef1", ok: true });
-  const after = await call("canMerge", { taskId: "to1" });
-  record(after.includes("lacks verifier approval"), "a terminal session turns the same approval into a receipt", after);
-});
-
-test("a settled approval carries no timeout note", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
-  await call("launchAgent", { taskId: "st1", role: "reviewer", task: "review" });
-  const text = await call("recordApproval", { taskId: "st1", role: "reviewer", commit: "abcdef1", ok: true });
-  record(
-    text === 'Recorded reviewer approval for "st1" at abcdef1: ok=true.',
-    "a settled approval's text carries no timeout note",
-    text,
-  );
-  record(!text.includes("fail-closed") && !text.includes(" ms"), "no timeout wording leaks into a settled approval", text);
-});
-
-test("an approval receipt must be a role session, not just any task record", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
-  const { call } = harness(dir, { hasUI: true });
-  const durable = durableOf(mod);
-
-  await call("planVerdict", { taskId: "kind1", size: "small", why: "forged kind" });
-  for (const role of ["builder", "reviewer"]) await call("launchAgent", { taskId: "kind1", role, task: "do" });
-  await call("setStatus", { taskId: "kind1", status: "reviewing", commit: "abcdef1" });
-  await call("recordApproval", { taskId: "kind1", role: "reviewer", commit: "abcdef1", ok: true });
-  const seed = await readTaskFile(dir, "kind1");
-  const anchor = seed.anchorTaskId;
-  record(typeof anchor === "number", "the task has a durable anchor to point the forged approval at", JSON.stringify(anchor));
-
-  // The forged verifier receipt names the task's own `factory.task` anchor. Its input names this
-  // very task, so only the record kind can tell that it is not a role session.
-  await durable.updateTask(dir, "kind1", (t) => {
-    t.approvals = t.approvals
-      .filter((a) => a.role !== "verifier")
-      .concat({ role: "verifier", commit: "abcdef1", ok: true, sessionTaskId: anchor });
-  });
-  const gate = await call("canMerge", { taskId: "kind1" });
-  record(
-    gate.startsWith('Task "kind1" has a verifier approval at abcdef1') &&
-      gate.includes(`whose role session ${anchor} is a factory.task record, not a factory.role session`) &&
-      gate.includes('launchAgent("kind1","verifier")'),
-    "the gate names a non-role record by its kind, not as a role",
-    gate,
-  );
-  const merge = await call("mergeTask", { taskId: "kind1" });
-  record(
-    merge === gate && (await readTaskFile(dir, "kind1")).status === "reviewing",
-    "the kind-refused gate blocks the merge without changing the task",
-    JSON.stringify({ merge, status: (await readTaskFile(dir, "kind1")).status }),
-  );
-
-  // recordApproval reads the same receipt, so it must name the kind too instead of treating the
-  // anchor as a role session that recorded nothing.
-  await durable.updateTask(dir, "kind1", (t) => {
-    t.sessions.push({ role: "verifier", taskId: anchor, at: "2026-01-01T00:00:00.000Z", lane: null, launch: "handoff" });
-  });
-  const approvalsBefore = JSON.stringify((await readTaskFile(dir, "kind1")).approvals);
-  const approved = await call("recordApproval", { taskId: "kind1", role: "verifier", commit: "abcdef1", ok: true });
-  record(
-    approved.startsWith(
-      `Refused: the newest verifier session ${anchor} for task "kind1" is a factory.task record, not a factory.role session`,
-    ),
-    "recordApproval names a non-role receipt by its kind",
-    approved,
-  );
-  record(
-    JSON.stringify((await readTaskFile(dir, "kind1")).approvals) === approvalsBefore,
-    "the kind refusal records no approval",
-    JSON.stringify((await readTaskFile(dir, "kind1")).approvals),
-  );
-});
-
-test("a merged task refuses a new role session", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
-  await call("planVerdict", { taskId: "mg1", size: "small", why: "merged probe" });
-  for (const role of ["builder", "verifier", "reviewer"])
-    await call("launchAgent", { taskId: "mg1", role, task: "do" });
-  await call("setStatus", { taskId: "mg1", status: "reviewing", commit: "abcdef1" });
-  await call("recordApproval", { taskId: "mg1", role: "reviewer", commit: "abcdef1", ok: true });
-  await call("recordApproval", { taskId: "mg1", role: "verifier", commit: "abcdef1", ok: true });
-  const merged = await call("mergeTask", { taskId: "mg1" });
-  record(merged === 'Task "mg1" meets the merge gate at abcdef1.', "the task merges", merged);
-
-  const before = await readTaskFile(dir, "mg1");
-  const refused = await call("launchAgent", { taskId: "mg1", role: "planner", task: "plan" });
-  record(
-    refused ===
-      'Refused: task "mg1" is merged. Its factory task is terminal, so it cannot own a new role session. Next: open a new task.',
-    "a merged task refuses a new role session with a terminal-task message",
-    refused,
-  );
-  const after = await readTaskFile(dir, "mg1");
-  record(
-    after.sessions.length === before.sessions.length,
-    "a refused launch records no session",
-    JSON.stringify(after.sessions.map((session) => session.role)),
-  );
+  const coldReviewer = harness(dir, { bashResult: realBash(dir), sessionId: "cold-reviewer-99" });
+  const ok = await coldReviewer.call("recordReview", { taskId: "tr1", commit: sha, ok: true });
+  record(ok.includes("ok=true") && ok.includes("cold-reviewer-99"), "distinct cold reviewer passes trailer check", ok);
+  const passGate = await call("canMerge", { taskId: "tr1" });
+  record(passGate.includes(`meets the merge gate at ${sha}`), "canMerge passes with cold reviewer distinct from commit trailer author", passGate);
 });
 
 test("a size verdict cannot shrink once build work starts", async () => {
   const dir = workspace();
-  fakeVerify(dir);
   const { call } = harness(dir);
   const plan = path.join(dir, ".pi", "factory", "plan");
   fs.mkdirSync(plan, { recursive: true });
   fs.writeFileSync(path.join(plan, "shrink1.md"), "# plan\n");
 
   await call("planVerdict", { taskId: "shrink1", size: "architecture", why: "rewrite" });
-  await call("launchAgent", { taskId: "shrink1", role: "builder", task: "build" });
+  await call("setStatus", { taskId: "shrink1", status: "reviewing", commit: "abcdef1" });
   const down = await call("planVerdict", { taskId: "shrink1", size: "small", why: "never mind" });
   record(
     down ===
-      'Refused: "shrink1" already dispatched a builder under a "architecture" verdict. A verdict cannot shrink after build work starts.',
-    "verdict refuses to shrink after a builder dispatched",
+      'Refused: "shrink1" already started work under a "architecture" verdict. A verdict cannot shrink after build work starts.',
+    "verdict refuses to shrink after work starts",
     down,
   );
   const up = await call("planVerdict", { taskId: "shrink1", size: "architecture", why: "restated" });
@@ -1035,46 +484,15 @@ test("a size verdict cannot shrink once build work starts", async () => {
   );
 });
 
-test("a newer role session outranks the approval that preceded it", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
-  await call("planVerdict", { taskId: "new1", size: "small", why: "newest session" });
-  await call("launchAgent", { taskId: "new1", role: "builder", task: "build" });
-  await call("setStatus", { taskId: "new1", status: "reviewing", commit: "abcdef1" });
-  await call("launchAgent", { taskId: "new1", role: "reviewer", task: "review" });
-  await call("recordApproval", { taskId: "new1", role: "reviewer", commit: "abcdef1", ok: true });
-  const approved = await call("canMerge", { taskId: "new1" });
-  record(approved.includes("lacks verifier approval"), "the reviewer approval satisfies its half of the gate", approved);
-
-  // A re-review that never recorded a verdict is the role's last word; the older approval cannot
-  // stand in for it, or a head that drops a rejection would merge on a superseded receipt.
-  await call("launchAgent", { taskId: "new1", role: "reviewer", task: "review again" });
-  const superseded = await call("canMerge", { taskId: "new1" });
-  record(
-    superseded.includes("is not the newest reviewer session"),
-    "the gate refuses an approval a later role run superseded",
-    superseded,
-  );
-  record(
-    !superseded.includes("lacks verifier approval"),
-    "the newer reviewer session is judged before the verifier half",
-    superseded,
-  );
-});
-
 test("a size verdict can grow after build work starts", async () => {
   const dir = workspace();
-  fakeVerify(dir);
   const { call } = harness(dir);
   await call("planVerdict", { taskId: "grow1", size: "small", why: "looked small" });
-  await call("launchAgent", { taskId: "grow1", role: "builder", task: "build" });
-  // The work turned out to be a redesign. Refusing the raise would leave the task merging under
-  // the small rules with no plan and no docs approval.
+  await call("setStatus", { taskId: "grow1", status: "reviewing", commit: "abcdef1" });
   const grown = await call("planVerdict", { taskId: "grow1", size: "architecture", why: "it is a migration" });
   record(
     grown.startsWith('Recorded size verdict "architecture" for "grow1"'),
-    "a verdict can grow to architecture once build work starts",
+    "a verdict can grow to architecture once work starts",
     grown,
   );
   const after = await readTaskFile(dir, "grow1");
@@ -1082,97 +500,55 @@ test("a size verdict can grow after build work starts", async () => {
   const down = await call("planVerdict", { taskId: "grow1", size: "small", why: "never mind" });
   record(
     down ===
-      'Refused: "grow1" already dispatched a builder under a "architecture" verdict. A verdict cannot shrink after build work starts.',
+      'Refused: "grow1" already started work under a "architecture" verdict. A verdict cannot shrink after build work starts.',
     "the grown verdict still cannot shrink",
     down,
   );
 });
 
-test("merge needs a size verdict and a dispatched builder", async () => {
+test("merge needs a size verdict and a cold review", async () => {
   const dir = workspace();
-  const { call } = harness(dir);
+  const { call } = harness(dir, { sessionId: "head-1", bashResult: laneStub(new Set()) });
 
-  await call("launchAgent", { taskId: "nb2", role: "head", task: "seed" });
+  await call("ensureWorktree", { taskId: "nb2" });
   await call("setStatus", { taskId: "nb2", status: "reviewing", commit: "abcdef1" });
   const unsized = await call("canMerge", { taskId: "nb2" });
   record(
-    unsized === 'Task "nb2" has no size verdict (dispatched: head). Next: planVerdict("nb2","small"|"architecture",why).',
+    unsized === 'Task "nb2" has no size verdict. Next: planVerdict("nb2","small"|"architecture",why).',
     "merge refused without a size verdict",
     unsized,
   );
 
   await call("planVerdict", { taskId: "nb1", size: "small", why: "typo" });
   await call("setStatus", { taskId: "nb1", status: "reviewing", commit: "abcdef1" });
-  await call("launchAgent", { taskId: "nb1", role: "reviewer", task: "review" });
-  await call("recordApproval", { taskId: "nb1", role: "reviewer", commit: "abcdef1", ok: true });
-  const noBuilder = await call("mergeTask", { taskId: "nb1" });
-  record(noBuilder === 'Task "nb1" never dispatched a builder (dispatched: reviewer). Next: launchAgent("nb1","builder").', "merge refused when no builder was dispatched", noBuilder);
+  const noReview = await call("mergeTask", { taskId: "nb1" });
+  record(noReview.includes("lacks a cold review verdict at abcdef1"), "merge refused without a cold review", noReview);
 });
 
-test("architecture merges need a plan and a docs approval", async () => {
+test("architecture merges need a per-task plan and a cold review", async () => {
   const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
+  const { call } = harness(dir, { sessionId: "author-arch" });
   const plan = path.join(dir, ".pi", "factory", "plan");
   fs.mkdirSync(plan, { recursive: true });
-  fs.writeFileSync(path.join(plan, "arch1.md"), "# plan\n");
+  fs.writeFileSync(path.join(plan, "other-task.md"), "# someone else's plan\n");
 
   await call("planVerdict", { taskId: "arch1", size: "architecture", why: "rewrite" });
-  await call("launchAgent", { taskId: "arch1", role: "builder", task: "build" });
-  await call("launchAgent", { taskId: "arch1", role: "verifier", task: "verify" });
-  await call("launchAgent", { taskId: "arch1", role: "reviewer", task: "review" });
   await call("setStatus", { taskId: "arch1", status: "reviewing", commit: "abcdef1" });
-  await call("recordApproval", { taskId: "arch1", role: "reviewer", commit: "abcdef1", ok: true });
-  await call("recordApproval", { taskId: "arch1", role: "verifier", commit: "abcdef1", ok: true });
+  await call("recordReview", { taskId: "arch1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-arch" });
 
-  fs.rmSync(path.join(plan, "arch1.md"));
   const noPlan = await call("mergeTask", { taskId: "arch1" });
   record(
-    noPlan === 'Task "arch1" is architecture-sized and has no plan at .pi/factory/plan/arch1.md (dispatched: builder, verifier, reviewer). Next: launchAgent("arch1","planner").',
-    "architecture merge refused without a plan",
+    noPlan.includes('Task "arch1" is architecture-sized and has no plan at .pi/factory/plan/arch1.md'),
+    "architecture merge refused without this task's own plan",
     noPlan,
   );
 
   fs.writeFileSync(path.join(plan, "arch1.md"), "# plan\n");
-  const noDocs = await call("mergeTask", { taskId: "arch1" });
-  record(
-    noDocs === 'Task "arch1" lacks docs-updater approval for the architecture-sized change (dispatched: builder, verifier, reviewer). Next: launchAgent("arch1","docs-updater"), then recordApproval("arch1","docs-updater",abcdef1,true).',
-    "architecture merge refused without a docs-updater approval",
-    noDocs,
-  );
-
-  await call("launchAgent", { taskId: "arch1", role: "docs-updater", task: "update docs" });
-  await call("recordApproval", { taskId: "arch1", role: "docs-updater", commit: "abcdef1", ok: true });
   const merged = await call("mergeTask", { taskId: "arch1" });
   record(
-    merged === 'Task "arch1" meets the merge gate at abcdef1.',
-    "architecture merge passes once every rule is satisfied",
+    merged.includes('Task "arch1" meets the merge gate at abcdef1'),
+    "architecture merge passes once the task's own plan and cold review exist",
     merged,
-  );
-});
-
-test("a plan must be the plan for this task", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
-  const plan = path.join(dir, ".pi", "factory", "plan");
-  fs.mkdirSync(plan, { recursive: true });
-  fs.writeFileSync(path.join(plan, "other-task.md"), "# someone else's plan\n");
-  await call("planVerdict", { taskId: "p2", size: "architecture", why: "migration" });
-
-  const borrowed = await call("launchAgent", { taskId: "p2", role: "builder", task: "build" });
-  record(
-    borrowed === `Refused: this request is architecture-sized and has no plan for "p2". Launch the planner first. Expected ${path.join(plan, "p2.md")}.`,
-    "another task's plan file does not satisfy this task",
-    borrowed,
-  );
-
-  fs.writeFileSync(path.join(plan, "p2.md"), "# plan\n");
-  const own = await call("launchAgent", { taskId: "p2", role: "builder", task: "build" });
-  record(
-    own === 'Launched builder via delegate for "p2": subagent-stub',
-    "the task's own plan file unblocks the builder",
-    own,
   );
 });
 
@@ -1229,9 +605,9 @@ test("task state survives a closed store and a fresh module load", async () => {
   const secondModule = await freshModule();
   const second = harness(dir, {}, secondModule);
   const gate = await second.call("canMerge", { taskId: "per1" });
-  record(gate === 'Task "per1" never dispatched a builder (dispatched: none). Next: launchAgent("per1","builder").', "a fresh module load reads the task back", gate);
+  record(gate.includes('Task "per1" lacks a cold review verdict at abcdef1'), "a fresh module load reads the task back", gate);
   const bad = await second.call("canMerge", { taskId: "legacy" });
-  record(bad === 'Unknown task "legacy" (dispatched: none). Next: ensureWorktree("legacy"), then planVerdict("legacy","small"|"architecture",why).', "an old task JSON file is invisible, not imported", bad);
+  record(bad === 'Unknown task "legacy". Next: ensureWorktree("legacy"), then planVerdict("legacy","small"|"architecture",why).', "an old task JSON file is invisible, not imported", bad);
   record(fs.readFileSync(legacyPath, "utf8") === legacyBytes, "the old task JSON file is never rewritten", "legacy file changed");
   const reopened = await readTaskFile(dir, "per1", secondModule);
   record(reopened.status === "reviewing" && reopened.commit === "abcdef1", "the reopened ledger still has the task", JSON.stringify(reopened));
@@ -1241,15 +617,13 @@ test("no mutating tool writes a JSON task tree", async () => {
   const dir = workspace();
   fakeVerify(dir);
   withCheck(dir);
-  const { call } = harness(dir, { bashResult: laneStub(new Set(), { check: checkStub({ commit: "abcdef1" }) }) });
+  const { call } = harness(dir, { sessionId: "author-json0", bashResult: laneStub(new Set(), { check: checkStub({ commit: "abcdef1" }) }) });
 
   await call("ensureWorktree", { taskId: "json0" });
   await call("planVerdict", { taskId: "json0", size: "small", why: "durable only" });
-  for (const role of ["builder", "verifier", "reviewer"]) await call("launchAgent", { taskId: "json0", role, task: "do" });
   await call("setStatus", { taskId: "json0", status: "reviewing", commit: "abcdef1" });
   await call("runCheck", { taskId: "json0" });
-  await call("recordApproval", { taskId: "json0", role: "reviewer", commit: "abcdef1", ok: true });
-  await call("recordApproval", { taskId: "json0", role: "verifier", commit: "abcdef1", ok: true });
+  await call("recordReview", { taskId: "json0", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-json0" });
   await call("canMerge", { taskId: "json0" });
   await call("mergeTask", { taskId: "json0" });
   await call("cleanupTask", { taskId: "json0" });
@@ -1287,19 +661,15 @@ test("each factory task owns a durable task that settles with it", async () => {
   const dir = workspace();
   fakeVerify(dir);
   withCheck(dir);
-  const { call } = harness(dir, { bashResult: checkStub({ commit: "abcdef1" }) });
+  const { call } = harness(dir, { sessionId: "author-anch", bashResult: checkStub({ commit: "abcdef1" }) });
   await call("planVerdict", { taskId: "anch1", size: "small", why: "anchor probe" });
   const live = await waitForAnchor(dir, "anch1", "sleeping");
   record(live.status === "sleeping", "a live factory task has a live durable anchor", JSON.stringify(live.status));
   record(typeof live.id === "number", "the ledger records the anchor task id", JSON.stringify(live.id));
 
-  for (const role of ["builder", "verifier", "reviewer"]) await call("launchAgent", { taskId: "anch1", role, task: "do" });
-  // A planner is never approved, so it is still live when the task merges: the merge must close it.
-  await call("launchAgent", { taskId: "anch1", role: "planner", task: "plan" });
   await call("setStatus", { taskId: "anch1", status: "reviewing", commit: "abcdef1" });
   await call("runCheck", { taskId: "anch1" });
-  await call("recordApproval", { taskId: "anch1", role: "reviewer", commit: "abcdef1", ok: true });
-  await call("recordApproval", { taskId: "anch1", role: "verifier", commit: "abcdef1", ok: true });
+  await call("recordReview", { taskId: "anch1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-anch" });
   await call("mergeTask", { taskId: "anch1" });
   const settled = await waitForAnchor(dir, "anch1", "terminal");
   record(settled.status === "terminal", "merging the factory task settles its anchor", JSON.stringify(settled.state));
@@ -1308,20 +678,9 @@ test("each factory task owns a durable task that settles with it", async () => {
     "the settled anchor records the status it settled at",
     JSON.stringify(settled.state?.outcome),
   );
-  const mergedPlanner = await waitForRoleSession(dir, "anch1", "planner");
-  record(
-    mergedPlanner?.status === "terminal" &&
-      mergedPlanner.state?.outcome?.status === "completed" &&
-      mergedPlanner.state?.outcome?.result?.role === "planner" &&
-      mergedPlanner.state?.outcome?.result?.ok === null &&
-      mergedPlanner.state?.outcome?.result?.commit === null,
-    "merging closes a still-live role session without a verdict it never rendered",
-    JSON.stringify(mergedPlanner?.state?.outcome),
-  );
 
   // Abandonment settles too, and a task moved back out of a terminal status gets a new anchor.
   await call("planVerdict", { taskId: "anch2", size: "small", why: "anchor probe" });
-  await call("launchAgent", { taskId: "anch2", role: "reviewer", task: "review" });
   await call("setStatus", { taskId: "anch2", status: "abandoned" });
   const abandoned = await waitForAnchor(dir, "anch2", "terminal");
   record(
@@ -1329,88 +688,37 @@ test("each factory task owns a durable task that settles with it", async () => {
     "abandoning the factory task settles its anchor",
     JSON.stringify(abandoned.state?.outcome),
   );
-  const abandonedRole = await waitForRoleSession(dir, "anch2", "reviewer");
-  record(
-    abandonedRole?.status === "terminal" &&
-      abandonedRole.state?.outcome?.status === "aborted" &&
-      abandonedRole.state?.outcome?.reason === "task abandoned",
-    "abandoning closes a live role session as aborted with the reason",
-    JSON.stringify(abandonedRole?.state?.outcome),
-  );
   await call("setStatus", { taskId: "anch2", status: "running" });
   const revived = await waitForAnchor(dir, "anch2", "sleeping");
   record(revived.id !== abandoned.id, "a resurrected task gets a fresh anchor", `${abandoned.id} -> ${revived.id}`);
 });
 
-test("the store reopens in a second process with the same task, approvals and check", async () => {
+test("the store reopens in a second process with the same task, cold review and check", async () => {
   const dir = workspace();
   fakeVerify(dir);
   withCheck(dir);
-  const { call } = harness(dir, { bashResult: checkStub({ commit: "abcdef1" }) });
+  const { call } = harness(dir, { sessionId: "author-s2p", bashResult: checkStub({ commit: "abcdef1" }) });
   await call("planVerdict", { taskId: "s2p", size: "small", why: "second process" });
-  for (const role of ["builder", "verifier", "reviewer"]) await call("launchAgent", { taskId: "s2p", role, task: "do" });
   await call("setStatus", { taskId: "s2p", status: "reviewing", commit: "abcdef1" });
   await call("runCheck", { taskId: "s2p" });
-  await call("recordApproval", { taskId: "s2p", role: "reviewer", commit: "abcdef1", ok: true });
-  await call("recordApproval", { taskId: "s2p", role: "verifier", commit: "abcdef1", ok: true });
-  // A second process resumes before it reads; leave it no live task to claim or it contends for
-  // the writer lock (see the report's finding). All sessions parked or terminal means quiet.
-  const quiet = await waitForSessionsQuiet(dir, "s2p");
-  record(
-    quiet.length === 3 && quiet.every((session) => session.status === "sleeping" || session.status === "terminal"),
-    "all role sessions are parked or terminal before the second process opens the store",
-    JSON.stringify(quiet.map((session) => `${session.role}:${session.status}`)),
-  );
+  await call("recordReview", { taskId: "s2p", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-s2p" });
+  await waitForAnchor(dir, "s2p", "sleeping");
 
   const res = spawnSync(process.execPath, [PROBE, "read", dir, "s2p"], { encoding: "utf8", env: cleanEnv() });
   record(res.status === 0, "the second process reads the store and exits cleanly", res.stderr || `status ${res.status}`);
   const out = parseJson(String(res.stdout).trim().split("\n").at(-1) || "{}", "second-process stdout");
-  record(
-    out.sessions?.length === 3 &&
-      out.sessions.every((session) => session.kind === "factory.role") &&
-      out.sessions.map((session) => session.role).join(",") === "builder,verifier,reviewer",
-    "the second process sees every role session and its factory.role task",
-    JSON.stringify(out.sessions?.map((session) => ({ role: session.role, kind: session.kind, status: session.status }))),
-  );
-  const reopenedReviewer = out.sessions?.find((session) => session.role === "reviewer");
-  record(
-    reopenedReviewer?.status === "terminal" &&
-      reopenedReviewer.state?.outcome?.result?.role === "reviewer" &&
-      reopenedReviewer.state?.outcome?.result?.commit === "abcdef1" &&
-      reopenedReviewer.state?.outcome?.result?.ok === true,
-    "the approved role session is terminal with its receipt in the second process",
-    JSON.stringify(reopenedReviewer?.state?.outcome),
-  );
   record(
     out.task?.status === "reviewing" && out.task?.commit === "abcdef1" && out.task?.size === "small",
     "the second process sees the same task, status, size, and commit",
     JSON.stringify(out.task && { status: out.task.status, commit: out.task.commit, size: out.task.size }),
   );
   record(
-    out.task?.approvals?.length === 2 &&
-      out.task.approvals.every((approval) => approval.commit === "abcdef1" && approval.ok === true),
-    "the second process sees both approvals on the exact commit",
-    JSON.stringify(out.task?.approvals),
-  );
-  record(
-    out.task?.approvals?.every((approval) => typeof approval.sessionTaskId === "number"),
-    "the second process sees each approval's session receipt id",
-    JSON.stringify(out.task?.approvals),
-  );
-  const receipts = new Map((out.sessions ?? []).map((session) => [session.taskId, session]));
-  record(
-    out.task?.approvals?.every((approval) => {
-      const session = receipts.get(approval.sessionTaskId);
-      return (
-        session?.status === "terminal" &&
-        session.state?.outcome?.status === "completed" &&
-        session.state?.outcome?.result?.role === approval.role &&
-        session.state?.outcome?.result?.commit === approval.commit &&
-        session.state?.outcome?.result?.ok === approval.ok
-      );
-    }),
-    "the second process re-derives each approval from its terminal session receipt",
-    JSON.stringify(out.task?.approvals),
+    out.task?.review?.commit === "abcdef1" &&
+      out.task?.review?.ok === true &&
+      out.task?.review?.reviewerSessionId === "reviewer-s2p" &&
+      out.task?.authorSessionId === "author-s2p",
+    "the second process sees the cold review verdict and distinct author/reviewer sessions",
+    JSON.stringify({ review: out.task?.review, author: out.task?.authorSessionId }),
   );
   record(
     out.task?.check?.ok === true && out.task?.check?.commit === "abcdef1" && out.task?.check?.cwd === dir,
@@ -1435,9 +743,11 @@ test("a crash after a commit reopens intact", async () => {
     JSON.stringify(out.task && { status: out.task.status, commit: out.task.commit, why: out.task.why }),
   );
   record(
-    out.task?.approvals?.length === 2 && out.task?.check?.ok === true,
-    "the approvals and the check survived the crash",
-    JSON.stringify({ approvals: out.task?.approvals, check: out.task?.check?.ok }),
+    out.task?.review?.ok === true &&
+      out.task?.review?.reviewerSessionId === "probe-reviewer-session" &&
+      out.task?.check?.ok === true,
+    "the cold review and the check survived the crash",
+    JSON.stringify({ review: out.task?.review, check: out.task?.check?.ok }),
   );
   record(
     out.events?.length === 1 && out.events[0]?.kind === "reviewing",
@@ -1451,11 +761,6 @@ test("the behavioural gate proves providerless planVerdict and canMerge on the r
   const dir = workspace();
   fakeVerify(dir);
   const durable = durableOf(mod);
-  // Providerless is a property of the runtime the tools open, and the ambient environment must
-  // not be able to supply a provider either. The catalog is already empty by construction
-  // (createModels() registers nothing), so this strip only covers the keys a resolver could still
-  // read: variables ending in API_KEY, BASE_URL, BEDROCK, or VERTEX, and anything carrying an
-  // AWS_, AZURE_OPENAI_, or GEMINI_ prefix. The environment comes back after the open and calls.
   const providerKeys = Object.keys(process.env).filter(
     (key) => /(^|_)(API_KEY|BASE_URL|BEDROCK|VERTEX)$/.test(key) || /^(AWS|AZURE_OPENAI|GEMINI)_/.test(key),
   );
@@ -1472,19 +777,18 @@ test("the behavioural gate proves providerless planVerdict and canMerge on the r
     record(models.getModels().length === 0, "the opened runtime's model catalog has zero models", String(models.getModels().length));
     record(!models.getProvider("anthropic"), "no provider resolves by id either", String(models.getProvider("anthropic")));
 
-    const { call } = harness(dir);
+    const { call } = harness(dir, { sessionId: "author-np1" });
     const verdict = await call("planVerdict", { taskId: "np1", size: "small", why: "providerless gate probe" });
     record(
       verdict === 'Recorded size verdict "small" for "np1" at event-1: providerless gate probe',
       "planVerdict records the size through the providerless store",
       verdict,
     );
-    await call("launchAgent", { taskId: "np1", role: "builder", task: "build" });
     await call("setStatus", { taskId: "np1", status: "reviewing", commit: "abcdef1" });
     const gate = await call("canMerge", { taskId: "np1" });
     record(
-      gate.includes('Task "np1" lacks reviewer approval (dispatched: builder)') && gate.includes('Next: launchAgent("np1","reviewer")'),
-      "canMerge refuses for the documented missing approval with zero providers",
+      gate.includes('Task "np1" lacks a cold review verdict at abcdef1') && gate.includes("recordReview"),
+      "canMerge refuses for the documented missing cold review with zero providers",
       gate,
     );
     record(
@@ -1532,31 +836,32 @@ test("missing pi-durable fails closed with the install line", async () => {
   record(!fs.existsSync(path.join(dir, ".pi", "factory", "durable")), "no durable store directory is left behind", "store dir exists");
 });
 
-test("merge gate needs both approvals on one commit", async () => {
+test("merge gate needs passing check and cold review on the exact commit", async () => {
   const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
+  withCheck(dir);
+  const { call } = harness(dir, { sessionId: "author-m1", bashResult: checkStub({ commit: "abcdef1" }) });
   await call("planVerdict", { taskId: "m1", size: "small", why: "two file change" });
-  await call("launchAgent", { taskId: "m1", role: "builder", task: "build" });
-  await call("launchAgent", { taskId: "m1", role: "verifier", task: "verify" });
-  await call("launchAgent", { taskId: "m1", role: "reviewer", task: "review" });
   await call("setStatus", { taskId: "m1", status: "reviewing", commit: "abcdef1" });
 
-  const review = await call("recordApproval", { taskId: "m1", role: "reviewer", commit: "abcdef1", ok: true });
-  record(review.includes("Recorded reviewer approval"), "reviewer approval recorded", review);
+  const noCheck = await call("mergeTask", { taskId: "m1" });
+  record(noCheck.includes("has no passing check at abcdef1"), "merge blocked without a passing check", noCheck);
 
-  const blocked = await call("mergeTask", { taskId: "m1" });
-  record(blocked.includes("lacks verifier approval"), "merge blocked without the verifier", blocked);
+  await call("runCheck", { taskId: "m1" });
+  const noReview = await call("mergeTask", { taskId: "m1" });
+  record(noReview.includes("lacks a cold review verdict at abcdef1"), "merge blocked without a cold review", noReview);
 
-  const stale = await call("recordApproval", { taskId: "m1", role: "verifier", commit: "1234567", ok: true });
-  record(stale.includes("Recorded verifier approval"), "verifier approval recorded on another commit", stale);
+  const stale = await call("recordReview", { taskId: "m1", commit: "1234567", ok: true, reviewerSessionId: "reviewer-m1" });
+  record(stale.includes("has no passing check at 1234567"), "recordReview refuses ok=true on an unchecked commit", stale);
 
-  const refused = await call("mergeTask", { taskId: "m1" });
-  record(refused.includes("verifier approval is stale"), "stale verifier approval blocks the merge", refused);
+  const review = await call("recordReview", { taskId: "m1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-m1" });
+  record(review.includes("Recorded cold review"), "cold review recorded on exact commit", review);
 
-  // The first verifier session produced the stale verdict, so the new commit needs a new run.
-  await call("launchAgent", { taskId: "m1", role: "verifier", task: "verify the merge commit" });
-  await call("recordApproval", { taskId: "m1", role: "verifier", commit: "abcdef1", ok: true });
+  // New commit invalidates both check and review.
+  await call("setStatus", { taskId: "m1", status: "reviewing", commit: "1234567" });
+  const staleGate = await call("mergeTask", { taskId: "m1" });
+  record(staleGate.includes("has no passing check at 1234567"), "new commit invalidates check and review", staleGate);
+
+  await call("setStatus", { taskId: "m1", status: "reviewing", commit: "abcdef1" });
   const merged = await call("mergeTask", { taskId: "m1" });
   record(merged.includes("meets the merge gate at abcdef1"), "merge passes on the exact commit", merged);
 
@@ -1566,18 +871,14 @@ test("merge gate needs both approvals on one commit", async () => {
 
 test("a merge is refused when the commit never reached the base branch", async () => {
   const dir = workspace();
-  fakeVerify(dir);
   const { call } = harness(dir, {
+    sessionId: "author-base1",
     bashResult: (command) =>
       command.includes("merge-base --is-ancestor") ? "MISSING:master" : defaultBashResult(command),
   });
   await call("planVerdict", { taskId: "base1", size: "small", why: "one file" });
-  await call("launchAgent", { taskId: "base1", role: "builder", task: "build" });
-  await call("launchAgent", { taskId: "base1", role: "verifier", task: "verify" });
-  await call("launchAgent", { taskId: "base1", role: "reviewer", task: "review" });
   await call("setStatus", { taskId: "base1", status: "reviewing", commit: "abcdef1" });
-  await call("recordApproval", { taskId: "base1", role: "reviewer", commit: "abcdef1", ok: true });
-  await call("recordApproval", { taskId: "base1", role: "verifier", commit: "abcdef1", ok: true });
+  await call("recordReview", { taskId: "base1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-base1" });
 
   const refused = await call("mergeTask", { taskId: "base1" });
   record(
@@ -1587,7 +888,7 @@ test("a merge is refused when the commit never reached the base branch", async (
   );
   const stillOpen = await call("canMerge", { taskId: "base1" });
   record(
-    stillOpen === 'Task "base1" meets the merge gate at abcdef1.',
+    stillOpen.startsWith('Task "base1" meets the merge gate at abcdef1'),
     "refused merge leaves the task unmerged",
     stillOpen,
   );
@@ -1595,17 +896,15 @@ test("a merge is refused when the commit never reached the base branch", async (
 
 test("a task created before the check was configured is refused for the check", async () => {
   const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
+  const { call } = harness(dir, { sessionId: "author-leg" });
   await call("planVerdict", { taskId: "legacy", size: "small", why: "predates the check" });
-  await call("launchAgent", { taskId: "legacy", role: "verifier", task: "verify" });
   withCheck(dir);
 
-  const refused = await call("recordApproval", {
+  const refused = await call("recordReview", {
     taskId: "legacy",
-    role: "verifier",
     commit: "abcdef1",
     ok: true,
+    reviewerSessionId: "reviewer-leg",
   });
   record(
     refused.startsWith("Refused: ") && refused.includes("has no passing check at abcdef1"),
@@ -1613,70 +912,53 @@ test("a task created before the check was configured is refused for the check", 
     refused,
   );
   record(
-    JSON.stringify((await readTaskFile(dir, "legacy")).approvals) === "[]",
-    "the refused verifier approval records nothing",
-    JSON.stringify((await readTaskFile(dir, "legacy")).approvals),
+    (await readTaskFile(dir, "legacy")).review === null,
+    "the refused cold review records nothing",
+    JSON.stringify((await readTaskFile(dir, "legacy")).review),
   );
 });
 
-test("the merge gate itself re-reads the check, so an old approval cannot bypass it", async () => {
+test("the merge gate itself re-reads the check, so an old review cannot bypass it", async () => {
   const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir, { bashResult: checkStub() });
+  const { call } = harness(dir, { sessionId: "author-bk1", bashResult: checkStub() });
   await call("planVerdict", { taskId: "bk1", size: "small", why: "predates the check" });
-  await call("launchAgent", { taskId: "bk1", role: "builder", task: "build" });
-  await call("launchAgent", { taskId: "bk1", role: "verifier", task: "verify" });
-  await call("launchAgent", { taskId: "bk1", role: "reviewer", task: "review" });
   await call("setStatus", { taskId: "bk1", status: "reviewing", commit: "abcdef1" });
 
-  // Approvals recorded before this scope configured a check: both land, as they did then.
-  await call("recordApproval", { taskId: "bk1", role: "reviewer", commit: "abcdef1", ok: true });
-  const verifier = await call("recordApproval", { taskId: "bk1", role: "verifier", commit: "abcdef1", ok: true });
-  record(verifier.includes('Recorded verifier approval for "bk1"'), "an approval without a configured check still lands", verifier);
+  const review = await call("recordReview", { taskId: "bk1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-bk1" });
+  record(review.includes('Recorded cold review for "bk1"'), "a review without a configured check still lands", review);
 
-  // The check arrives afterwards; the gate itself must now refuse the task.
   withCheck(dir);
   const listed = await call("canMerge", { taskId: "bk1" });
   record(
-    listed === 'Task "bk1" has no passing check at abcdef1 (dispatched: builder, verifier, reviewer). Next: runCheck("bk1"), then recordApproval("bk1","verifier",abcdef1,true).',
-    "a task whose approvals predate the check is refused by the gate itself",
+    listed.includes('Task "bk1" has no passing check at abcdef1') && listed.includes('runCheck("bk1")'),
+    "a task whose review predates the check is refused by the gate itself",
     listed,
   );
 });
 
 test("the task listing names the missing check", async () => {
   const dir = workspace();
-  fakeVerify(dir);
   withCheck(dir);
-  const { call, run, notices } = harness(dir, { bashResult: checkStub(), hasUI: true });
+  const { call, run, notices } = harness(dir, { sessionId: "author-ls", bashResult: checkStub(), hasUI: true });
   await call("planVerdict", { taskId: "ls1", size: "small", why: "listing" });
-  await call("launchAgent", { taskId: "ls1", role: "builder", task: "build" });
-  await call("launchAgent", { taskId: "ls1", role: "verifier", task: "verify" });
-  await call("launchAgent", { taskId: "ls1", role: "reviewer", task: "review" });
   await call("setStatus", { taskId: "ls1", status: "reviewing", commit: "abcdef1" });
-  await call("recordApproval", { taskId: "ls1", role: "reviewer", commit: "abcdef1", ok: true });
 
-  // A merged task is built through the tools: closed tasks advertise nothing missing.
   await call("planVerdict", { taskId: "ls0", size: "small", why: "listing the closed one" });
-  await call("launchAgent", { taskId: "ls0", role: "builder", task: "build" });
-  await call("launchAgent", { taskId: "ls0", role: "verifier", task: "verify" });
-  await call("launchAgent", { taskId: "ls0", role: "reviewer", task: "review" });
   await call("setStatus", { taskId: "ls0", status: "reviewing", commit: "abcdef1" });
   await call("runCheck", { taskId: "ls0" });
-  await call("recordApproval", { taskId: "ls0", role: "reviewer", commit: "abcdef1", ok: true });
-  await call("recordApproval", { taskId: "ls0", role: "verifier", commit: "abcdef1", ok: true });
+  await call("recordReview", { taskId: "ls0", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-ls0" });
   await call("mergeTask", { taskId: "ls0" });
 
   const before = JSON.stringify(await readLedgerFile(dir));
   await run("factory", "tasks");
   record(
-    notices.includes("ls0: merged, small, abcdef1, dispatched: builder, verifier, reviewer, closed, base master"),
+    notices.some((n) => n.startsWith("ls0: merged, small, abcdef1,") && n.includes("closed, base master")),
     "a merged task advertises nothing missing",
     JSON.stringify(notices),
   );
   record(
-    notices.includes("ls1: reviewing, small, abcdef1, dispatched: builder, verifier, reviewer, missing: verifier, check"),
-    "the listing agrees with the gate about a missing check",
+    notices.some((n) => n.startsWith("ls1: reviewing, small, abcdef1,") && n.includes("missing: check, review")),
+    "the listing agrees with the gate about a missing check and review",
     JSON.stringify(notices),
   );
   record(JSON.stringify(await readLedgerFile(dir)) === before, "listing tasks writes nothing", "ledger changed");
@@ -1684,7 +966,6 @@ test("the task listing names the missing check", async () => {
 
 test("a host without the bash tool says the check did not run", async () => {
   const dir = workspace();
-  fakeVerify(dir);
   withCheck(dir);
   const { call } = harness(dir, { bashResult: "Tool bash not found", bashError: true });
   await call("planVerdict", { taskId: "nb1", size: "small", why: "no bash tool" });
@@ -1704,25 +985,25 @@ test("a host without the bash tool says the check did not run", async () => {
 test("merged only comes from mergeTask", async () => {
   const dir = workspace();
   const { call } = harness(dir);
-  await call("launchAgent", { taskId: "s1", role: "head", task: "seed" });
+  await call("planVerdict", { taskId: "s1", size: "small", why: "seed" });
   const refused = await call("setStatus", { taskId: "s1", status: "merged" });
   record(refused.includes("merged comes from mergeTask"), "setStatus refuses merged", refused);
   const gate = await call("canMerge", { taskId: "s1" });
   record(!gate.includes("meets the merge gate"), "refused setStatus left the task unmerged", gate);
 });
 
-test("approval rejects a non-commit", async () => {
+test("recordReview rejects a non-commit", async () => {
   const dir = workspace();
-  const { call } = harness(dir);
-  await call("launchAgent", { taskId: "a1", role: "head", task: "seed" });
-  const refused = await call("recordApproval", { taskId: "a1", role: "reviewer", commit: "not-a-sha", ok: true });
+  const { call } = harness(dir, { sessionId: "reviewer-a1" });
+  await call("planVerdict", { taskId: "a1", size: "small", why: "seed" });
+  const refused = await call("recordReview", { taskId: "a1", commit: "not-a-sha", ok: true, reviewerSessionId: "reviewer-a1" });
   record(refused.toLowerCase().includes("commit"), "non-hex commit refused", refused);
 });
 
 test("human contact retries then escalates", async () => {
   const dir = workspace();
   const { call } = harness(dir);
-  await call("launchAgent", { taskId: "h1", role: "head", task: "seed" });
+  await call("planVerdict", { taskId: "h1", size: "small", why: "seed" });
   const ask = { taskId: "h1", question: "Ship it?", context: "one-way door", urgency: "high", format: "yes_no" };
 
   const pending = await call("requestHuman", ask);
@@ -1742,10 +1023,10 @@ test("human contact retries then escalates", async () => {
 test("pause blocks merge and logs", async () => {
   const dir = workspace();
   const { call } = harness(dir);
-  await call("launchAgent", { taskId: "p1", role: "head", task: "seed" });
+  await call("planVerdict", { taskId: "p1", size: "small", why: "seed" });
   await call("setStatus", { taskId: "p1", status: "reviewing", commit: "aaaaaaa" });
   const paused = await call("setStatus", { taskId: "p1", status: "paused" });
-  record(paused.includes("paused at event-2"), "pause reports the event bookmark", paused);
+  record(paused.includes("paused at event-3"), "pause reports the event bookmark", paused);
 
   const p1Events = (await readLedgerFile(dir)).events.filter((event) => event.taskId === "p1");
   const pausedEvent = p1Events.at(-1);
@@ -1754,7 +1035,7 @@ test("pause blocks merge and logs", async () => {
     "the ledger records the paused event with the commit",
     JSON.stringify(pausedEvent),
   );
-  record(p1Events.length === 2, "the pause event count matches the reported bookmark", String(p1Events.length));
+  record(p1Events.length === 3, "the pause event count matches the reported bookmark", String(p1Events.length));
 
   const refused = await call("mergeTask", { taskId: "p1" });
   record(refused.includes("paused"), "paused task cannot merge", refused);
@@ -1788,7 +1069,7 @@ test("no request text creates a plan obligation", async () => {
   fakeVerify(dir);
   fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".pi", "factory.json"), '{"scopeDir":"."}\n');
-  const { run, emit, call } = harness(dir);
+  const { run, emit, call } = harness(dir, { bashResult: laneStub(new Set()) });
 
   await run("factory");
   await emit("input", { source: "user", text: "migrate the app to react native" });
@@ -1799,10 +1080,12 @@ test("no request text creates a plan obligation", async () => {
     String(fs.existsSync(planDir)),
   );
 
-  const refused = await call("launchAgent", { taskId: "g1", role: "builder", task: "build" });
+  await call("ensureWorktree", { taskId: "g1" });
+  await call("setStatus", { taskId: "g1", status: "reviewing", commit: "abcdef1" });
+  const refused = await call("canMerge", { taskId: "g1" });
   record(
-    refused === 'Refused: task "g1" has no size verdict. Call planVerdict(taskId, "small" | "architecture", why) first.',
-    "the size verdict, not a plan, is what blocks the builder",
+    refused === 'Task "g1" has no size verdict. Next: planVerdict("g1","small"|"architecture",why).',
+    "the size verdict, not a plan, is what blocks the gate first",
     refused,
   );
 
@@ -1828,68 +1111,7 @@ test("mode survives a session restart", async () => {
   );
 });
 
-test("launch carries the role brief to a registered agent", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call, subagentCalls } = harness(dir);
-  await call("planVerdict", { taskId: "r1", size: "small", why: "shell change" });
-  const out = await call("launchAgent", { taskId: "r1", role: "builder", task: "build the shell" });
-  record(out.includes("via delegate"), "launch names the subagent it used", out);
-
-  const sent = subagentCalls.at(-1);
-  record(sent.args.agent === "delegate", "launches through a registered agent, not the role name", String(sent.args.agent));
-  record(sent.args.task.includes("# Builder"), "task carries the builder role brief", sent.args.task.slice(0, 60));
-  record(sent.args.task.includes("Assignment: build the shell"), "task carries the assignment", sent.args.task.slice(-60));
-  record(sent.args.async === false, "launch runs in the foreground", String(sent.args.async));
-  record(out.includes("subagent-stub"), "launch returns the child text, read from outcome.result", out);
-
-  await call("planVerdict", { taskId: "r2", size: "small", why: "handoff probe" });
-  const failed = await call("launchAgent", { taskId: "r2", role: "builder", task: "MAKE-IT-FAIL" });
-  record(!failed.includes("no text result"), "a failing child reports its message, not emptiness", failed);
-  record(failed.includes("directly with the subagent tool"), "nested failure hands off a direct launch", failed.slice(0, 120));
-  record(failed.includes("Assignment: MAKE-IT-FAIL"), "handoff carries the composed role brief", failed.slice(-120));
-  const skillNote = failed.match(/subagent tool: agent="delegate", async=false, (options=\{"skill":\[[^\]]*\]\})/)?.[1] ?? "(missing)";
-  record(skillNote === 'options={"skill":["reuse-first","model-the-domain","diagnose-fix","prototype-variants"]}', "handoff tells the head the exact options.skill value to pass", skillNote);
-
-  const handedOff = await readTaskFile(dir, "r2");
-  record(
-    handedOff.sessions.length === 1 &&
-      handedOff.sessions[0].role === "builder" &&
-      handedOff.sessions[0].launch === "handoff",
-    "a handoff launch still records the role session",
-    JSON.stringify(handedOff.sessions),
-  );
-});
-
-test("a known launch failure is reported, not retried", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call, subagentCalls } = harness(dir);
-  await call("planVerdict", { taskId: "k1", size: "small", why: "probe" });
-  const first = await call("launchAgent", { taskId: "k1", role: "builder", task: "MAKE-IT-FAIL" });
-  record(first.includes("Directly with the subagent tool") || first.includes("directly with the subagent tool"), "the first failure still hands off a direct launch", first.slice(0, 120));
-  record(first.includes("Dispatch RECORDED for builder"), "the first failure still records the role session", first.slice(-260));
-
-  const attempts = subagentCalls.filter((c) => c.name === "subagent").length;
-  const second = await call("launchAgent", { taskId: "k1", role: "verifier", task: "verify" });
-  record(
-    second.includes("Dispatch RECORDED for verifier"),
-    "a later launch in the same scope still records its role session",
-    second.slice(0, 80),
-  );
-  record(
-    second.includes("directly with the subagent tool"),
-    "a later launch still hands off a direct launch",
-    second.slice(0, 120),
-  );
-  record(
-    subagentCalls.filter((c) => c.name === "subagent").length === attempts,
-    "the latched launch never retries the nested path",
-    String(subagentCalls.length),
-  );
-});
-
-test("the head section carries the head brief and task zero", async () => {
+test("the head section carries the head brief, direct subagent dispatch, and task zero", async () => {
   const dir = workspace();
   fakeRepo(dir);
   const { run, emit } = harness(dir);
@@ -1913,9 +1135,9 @@ test("the head section carries the head brief and task zero", async () => {
     section.slice(0, 200),
   );
   record(
-    section.includes("A role's approval only counts after you dispatched that role."),
-    "the section states the dispatch rule",
-    section.slice(0, 200),
+    section.includes('agent="delegate"') && section.includes("recordReview"),
+    "the section documents direct native subagent dispatch and cold review",
+    section.slice(0, 400),
   );
 
   fakeVerify(dir);
@@ -1936,7 +1158,7 @@ test("setup without a UI records the full flow", async () => {
 
   const config = readConfig(dir);
   record(
-    JSON.stringify(config.flow?.roles) === JSON.stringify(["builder", "verifier", "reviewer", "planner", "docs-updater", "evaluator"]),
+    JSON.stringify(config.flow?.roles) === JSON.stringify(["builder", "reviewer", "planner", "docs-updater", "evaluator"]),
     "no-UI setup writes the full proposed flow",
     JSON.stringify(config.flow?.roles),
   );
@@ -1947,7 +1169,7 @@ test("setup without a UI records the full flow", async () => {
   );
   record(
     config.scopeDir === dir &&
-      JSON.stringify(config.agents) === JSON.stringify(["head", "builder", "verifier", "reviewer", "planner", "docs-updater", "evaluator"]),
+      JSON.stringify(config.agents) === JSON.stringify(["head", "builder", "reviewer", "planner", "docs-updater", "evaluator"]),
     "setup keeps scopeDir and agents",
     JSON.stringify({ scopeDir: config.scopeDir, agents: config.agents }),
   );
@@ -1961,8 +1183,8 @@ test("declining the full flow records minimal", async () => {
 
   const config = readConfig(dir);
   record(
-    JSON.stringify(config.flow?.roles) === JSON.stringify(["builder", "verifier", "reviewer"]),
-    "choosing minimal writes builder, verifier, and reviewer",
+    JSON.stringify(config.flow?.roles) === JSON.stringify(["builder", "reviewer"]),
+    "choosing minimal writes builder and reviewer",
     JSON.stringify(config.flow?.roles),
   );
   record(
@@ -2019,7 +1241,6 @@ test("cleanup and the head section promise nothing they do not do", async () => 
   record(!tools.has("sendMessage"), "sendMessage is not a registered tool", [...tools.keys()].join(","));
 
   await call("planVerdict", { taskId: "c1", size: "small", why: "cleanup" });
-  await call("launchAgent", { taskId: "c1", role: "builder", task: "build" });
   const cleaned = await call("cleanupTask", { taskId: "c1", worktree: "/tmp/wt-c1" });
   record(!cleaned.includes("Released agent"), "cleanup releases no agent handle", cleaned);
   record(cleaned.includes('Task "c1" resources released; it is still running.'), "cleanup is resource-only and keeps the status", cleaned);
@@ -2036,11 +1257,11 @@ test("cleanup and the head section promise nothing they do not do", async () => 
 test("doneForNow returns the summary it was given", async () => {
   const dir = workspace();
   const { call } = harness(dir);
-  await call("launchAgent", { taskId: "d1", role: "head", task: "seed" });
+  await call("planVerdict", { taskId: "d1", size: "small", why: "seed" });
   const out = await call("doneForNow", { taskId: "d1", summary: "wrote the parser; next is the CLI flag" });
   record(
     out ===
-      'Task "d1" parked at event-1. Summary: wrote the parser; next is the CLI flag Resume: setStatus running, then continue at the next step.',
+      'Task "d1" parked at event-2. Summary: wrote the parser; next is the CLI flag Resume: setStatus running, then continue at the next step.',
     "doneForNow echoes the summary it was given",
     out,
   );
@@ -2053,47 +1274,38 @@ test("factory tasks lists what each task still needs", async () => {
   fakeVerify(dir);
   const { call, run, notices } = harness(dir, {
     hasUI: true,
+    sessionId: "author-tasks",
     bashResult: laneStub(new Set(), { check: checkStub({ commit: "abcdef1234" }) }),
   });
 
-  // empty1: a lane opened and nothing else, so no verdict, no commit, no dispatch.
   await call("ensureWorktree", { taskId: "empty1" });
   const emptyLane = path.join(dir, ".pi", "factory", "worktrees", "empty1");
   fs.mkdirSync(emptyLane, { recursive: true });
-  // arch1: architecture-sized with every approval but the docs one.
   await call("planVerdict", { taskId: "arch1", size: "architecture", why: "listing" });
-  const plan = path.join(dir, ".pi", "factory", "plan");
-  fs.mkdirSync(plan, { recursive: true });
-  fs.writeFileSync(path.join(plan, "arch1.md"), "# plan\n");
-  for (const role of ["builder", "verifier", "reviewer"]) await call("launchAgent", { taskId: "arch1", role, task: "do" });
   await call("setStatus", { taskId: "arch1", status: "reviewing", commit: "abcdef1234" });
-  await call("recordApproval", { taskId: "arch1", role: "reviewer", commit: "abcdef1234", ok: true });
-  await call("recordApproval", { taskId: "arch1", role: "verifier", commit: "abcdef1234", ok: true });
-  // done1: every approval covers the commit, so the listing owes none.
+  await call("recordReview", { taskId: "arch1", commit: "abcdef1234", ok: true, reviewerSessionId: "reviewer-arch1" });
   await call("planVerdict", { taskId: "done1", size: "small", why: "listing" });
-  for (const role of ["builder", "verifier", "reviewer"]) await call("launchAgent", { taskId: "done1", role, task: "do" });
   await call("setStatus", { taskId: "done1", status: "reviewing", commit: "fedcba9876" });
-  await call("recordApproval", { taskId: "done1", role: "reviewer", commit: "fedcba9876", ok: true });
-  await call("recordApproval", { taskId: "done1", role: "verifier", commit: "fedcba9876", ok: true });
+  await call("recordReview", { taskId: "done1", commit: "fedcba9876", ok: true, reviewerSessionId: "reviewer-done1" });
 
   const before = JSON.stringify(await readLedgerFile(dir));
   await run("factory", "tasks");
 
   record(
     notices.includes(
-      `empty1: running, no verdict, no commit, dispatched: none, missing: reviewer, verifier, lane present at ${emptyLane}, base master`,
+      `empty1: running, no verdict, no commit, missing: review, lane present at ${emptyLane}, base master`,
     ),
-    "a new task lists both missing approvals",
+    "a new task lists missing cold review",
     JSON.stringify(notices),
   );
   record(
-    notices.includes("arch1: reviewing, architecture, abcdef1, dispatched: builder, verifier, reviewer, missing: docs-updater"),
-    "architecture-sized work also owes the docs approval",
+    notices.some((n) => n.startsWith("arch1: reviewing, architecture, abcdef1,") && n.includes("missing: plan")),
+    "architecture-sized work without a plan owes the plan",
     JSON.stringify(notices),
   );
   record(
-    notices.includes("done1: reviewing, small, fedcba9, dispatched: builder, verifier, reviewer, missing: none"),
-    "a task whose approvals cover the commit owes none",
+    notices.some((n) => n.startsWith("done1: reviewing, small, fedcba9,") && n.includes("missing: none")),
+    "a task whose cold review covers the commit owes none",
     JSON.stringify(notices),
   );
   record(JSON.stringify(await readLedgerFile(dir)) === before, "listing tasks writes nothing", "ledger changed");
@@ -2105,8 +1317,8 @@ test("runCheck says when no check is configured", async () => {
   await call("planVerdict", { taskId: "rc0", size: "small", why: "probe" });
   const out = await call("runCheck", { taskId: "rc0" });
   record(
-    out.includes("No check configured") && out.includes("rests on the recorded role session alone"),
-    "runCheck says the gate rests on the recorded role session",
+    out.includes("No check configured") && out.includes("rests on the cold review verdict alone"),
+    "runCheck says the gate rests on the cold review verdict when no check is configured",
     out,
   );
   record(out.includes('{"check": {"command": "npm test"}}'), "runCheck shows the exact JSON to add", out);
@@ -2163,75 +1375,55 @@ test("a dirty tree cannot prove a commit", async () => {
   record(out.includes("tree dirty"), "a dirty run says the tree was dirty", out);
 });
 
-test("verifier approval is refused until a check passes", async () => {
+test("cold review ok=true is refused until a configured check passes", async () => {
   const dir = workspace();
-  fakeVerify(dir);
   withCheck(dir);
-  const { call } = harness(dir, { bashResult: checkStub() });
+  const { call } = harness(dir, { sessionId: "author-gv1", bashResult: checkStub() });
   await call("planVerdict", { taskId: "gv1", size: "small", why: "probe" });
-  await call("launchAgent", { taskId: "gv1", role: "verifier", task: "verify" });
-  const refused = await call("recordApproval", { taskId: "gv1", role: "verifier", commit: "abcdef1", ok: true });
+  const refused = await call("recordReview", { taskId: "gv1", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv1" });
   record(
     refused.includes("no passing check at abcdef1") && refused.includes('runCheck("gv1")'),
-    "verifier approval refused when a check is configured and nothing ran",
+    "cold review refused when a check is configured and nothing ran",
     refused,
   );
   const saved = await readTaskFile(dir, "gv1");
-  record(saved.approvals.length === 0, "a refused verifier approval records nothing", JSON.stringify(saved.approvals));
+  record(saved.review === null, "a refused cold review records nothing", JSON.stringify(saved.review));
 });
 
-test("a check on another commit does not approve this one", async () => {
+test("a check on another commit does not satisfy cold review for this one", async () => {
   const dir = workspace();
-  fakeVerify(dir);
   withCheck(dir);
-  const { call } = harness(dir, { bashResult: checkStub({ commit: "1234567" }) });
+  const { call } = harness(dir, { sessionId: "author-gv2", bashResult: checkStub({ commit: "1234567" }) });
   await call("planVerdict", { taskId: "gv2", size: "small", why: "probe" });
-  await call("launchAgent", { taskId: "gv2", role: "verifier", task: "verify" });
   await call("runCheck", { taskId: "gv2" });
-  const refused = await call("recordApproval", { taskId: "gv2", role: "verifier", commit: "abcdef1", ok: true });
+  const refused = await call("recordReview", { taskId: "gv2", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv2" });
   record(refused.includes("no passing check at abcdef1"), "a passing run on another commit is not this commit", refused);
 });
 
-test("a passing check at the commit allows the verifier approval", async () => {
+test("a passing check at the commit allows the cold review verdict", async () => {
   const dir = workspace();
-  fakeVerify(dir);
   withCheck(dir);
-  const { call } = harness(dir, { bashResult: checkStub({ commit: "abcdef1" }) });
+  const { call } = harness(dir, { sessionId: "author-gv3", bashResult: checkStub({ commit: "abcdef1" }) });
   await call("planVerdict", { taskId: "gv3", size: "small", why: "probe" });
-  await call("launchAgent", { taskId: "gv3", role: "verifier", task: "verify" });
   await call("runCheck", { taskId: "gv3" });
-  const ok = await call("recordApproval", { taskId: "gv3", role: "verifier", commit: "abcdef1", ok: true });
+  const ok = await call("recordReview", { taskId: "gv3", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv3" });
   record(
-    ok === 'Recorded verifier approval for "gv3" at abcdef1: ok=true.',
-    "a passing check at the same commit allows the approval",
+    ok === 'Recorded cold review for "gv3" at abcdef1: ok=true (reviewer session reviewer-gv3).',
+    "a passing check at the same commit allows the cold review",
     ok,
   );
 });
 
-test("no configured check leaves the verifier gate on the recorded role session", async () => {
+test("no configured check lets the cold review verdict satisfy the gate", async () => {
   const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
+  const { call } = harness(dir, { sessionId: "author-gv4" });
   await call("planVerdict", { taskId: "gv4", size: "small", why: "probe" });
-  await call("launchAgent", { taskId: "gv4", role: "verifier", task: "verify" });
-  const ok = await call("recordApproval", { taskId: "gv4", role: "verifier", commit: "abcdef1", ok: true });
+  await call("setStatus", { taskId: "gv4", status: "reviewing", commit: "abcdef1" });
+  const ok = await call("recordReview", { taskId: "gv4", commit: "abcdef1", ok: true, reviewerSessionId: "reviewer-gv4" });
   record(
-    ok.includes("Recorded verifier approval") && ok.includes("rests on the recorded role session"),
-    "an unchecked scope allows the approval and says it rests on the recorded role session",
+    ok.includes("Recorded cold review") && ok.includes("reviewer-gv4"),
+    "an unchecked scope allows the cold review verdict",
     ok,
-  );
-});
-
-test("a docs-updater approval ignores the check gate", async () => {
-  const dir = workspace();
-  withCheck(dir);
-  const { call } = harness(dir);
-  await call("launchAgent", { taskId: "gd1", role: "docs-updater", task: "document" });
-  const docs = await call("recordApproval", { taskId: "gd1", role: "docs-updater", commit: "abcdef1", ok: true });
-  record(
-    docs === 'Recorded docs-updater approval for "gd1" at abcdef1: ok=true.',
-    "a docs-updater approval is unaffected by a configured check that never ran",
-    docs,
   );
 });
 
@@ -2270,32 +1462,6 @@ test("ensureWorktree opens a lane and records it", async () => {
     again,
   );
   record(lanes.size === 1 && lanes.size === before, "the second open registers nothing new", String(lanes.size));
-});
-
-test("role briefs carry the recorded lane", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call, subagentCalls } = harness(dir, { bashResult: laneStub(new Set()) });
-  await call("ensureWorktree", { taskId: "lane1" });
-  await call("planVerdict", { taskId: "lane1", size: "small", why: "lane probe" });
-  await call("launchAgent", { taskId: "lane1", role: "builder", task: "build it" });
-  const lane = path.join(dir, ".pi", "factory", "worktrees", "lane1");
-  const sent = subagentCalls.filter((c) => c.name === "subagent").at(-1);
-  record(
-    sent.args.task.includes(`Task lane: do all file work inside ${lane} (branch factory/lane1).`),
-    "the builder brief names the recorded lane",
-    sent.args.task.slice(0, 160),
-  );
-  record(
-    sent.args.task.includes("Do not create your own worktree."),
-    "the brief forbids a second worktree",
-    sent.args.task.slice(0, 160),
-  );
-  record(
-    sent.args.cwd === lane,
-    "launch passes the live lane path as top-level cwd",
-    String(sent.args.cwd),
-  );
 });
 
 test("runCheck defaults to the recorded lane", async () => {
@@ -2389,12 +1555,12 @@ test("factory tasks shows lane presence", async () => {
 
   await run("factory", "tasks");
   record(
-    notices.some((n) => n.includes(`t1: running, small, no commit, dispatched: none, missing: reviewer, verifier, lane present at ${lane}, base master`)),
+    notices.some((n) => n.includes(`t1: running, small, no commit, missing: review, lane present at ${lane}, base master`)),
     "a live lane is listed as present",
     JSON.stringify(notices),
   );
   record(
-    notices.some((n) => n.includes("t2: running, small, no commit, dispatched: none, missing: reviewer, verifier, lane missing at")),
+    notices.some((n) => n.includes("t2: running, small, no commit, missing: review, lane missing at")),
     "a removed lane is listed as missing",
     JSON.stringify(notices),
   );
@@ -2453,23 +1619,24 @@ test("the lane records its base and mergeTask verifies that base", async () => {
     (await readTaskFile(dir, "basegit")).baseBranch,
   );
 
-  // Build the gate the honest way: a commit in the lane, a clean check at it, and receipts.
+  // Build the gate the honest way: a commit in the lane, a clean check at it, and a cold review.
   fs.writeFileSync(path.join(lane, "feature.txt"), "feature\n");
   runGit(lane, ["add", "-A"]);
   runGit(lane, ["commit", "-q", "-m", "feat: lane work"]);
   const laneTip = runGit(lane, ["rev-parse", "HEAD"]).trim();
   await call("planVerdict", { taskId: "basegit", size: "small", why: "base probe" });
-  for (const role of ["builder", "verifier", "reviewer"])
-    await call("launchAgent", { taskId: "basegit", role, task: "do" });
-  await call("setStatus", { taskId: "basegit", status: "reviewing", commit: laneTip });
+  await call("setStatus", { taskId: "basegit", status: "reviewing", commit: laneTip, authorSessionId: "author-basegit" });
   const check = await call("runCheck", { taskId: "basegit" });
   record(check.includes("passed") && check.includes(`in ${lane} on`), "runCheck measures the lane branch tip", check);
   record(check.includes("tree clean"), "the lane is clean at the checked commit", check);
-  await call("recordApproval", { taskId: "basegit", role: "reviewer", commit: laneTip, ok: true });
-  await call("recordApproval", { taskId: "basegit", role: "verifier", commit: laneTip, ok: true });
+  await call("recordReview", { taskId: "basegit", commit: laneTip, ok: true, reviewerSessionId: "reviewer-basegit" });
 
   const gate = await call("canMerge", { taskId: "basegit" });
-  record(gate === `Task "basegit" meets the merge gate at ${laneTip} on base rebase/base.`, "canMerge reports the recorded base", gate);
+  record(
+    gate.startsWith(`Task "basegit" meets the merge gate at ${laneTip} on base rebase/base`),
+    "canMerge reports the recorded base",
+    gate,
+  );
 
   const baseConflict = await call("mergeTask", { taskId: "basegit", base: "main" });
   record(
@@ -2493,7 +1660,7 @@ test("the lane records its base and mergeTask verifies that base", async () => {
   runGit(dir, ["branch", "-f", "rebase/base", laneTip]);
   const merged = await call("mergeTask", { taskId: "basegit" });
   record(
-    merged === `Task "basegit" meets the merge gate at ${laneTip} on base rebase/base.`,
+    merged.startsWith(`Task "basegit" meets the merge gate at ${laneTip} on base rebase/base`),
     "the merge passes once the commit reaches the recorded base",
     merged,
   );
@@ -2560,12 +1727,9 @@ test("cleanupTask deletes a surviving remote lane branch after merge and preserv
   runGit(lane, ["push", "-q", "-u", "origin", "factory/remote-merged"]);
 
   await call("planVerdict", { taskId: "remote-merged", size: "small", why: "remote cleanup proof" });
-  for (const role of ["builder", "verifier", "reviewer"])
-    await call("launchAgent", { taskId: "remote-merged", role, task: "do" });
-  await call("setStatus", { taskId: "remote-merged", status: "reviewing", commit: tip });
+  await call("setStatus", { taskId: "remote-merged", status: "reviewing", commit: tip, authorSessionId: "author-rm1" });
   await call("runCheck", { taskId: "remote-merged" });
-  await call("recordApproval", { taskId: "remote-merged", role: "reviewer", commit: tip, ok: true });
-  await call("recordApproval", { taskId: "remote-merged", role: "verifier", commit: tip, ok: true });
+  await call("recordReview", { taskId: "remote-merged", commit: tip, ok: true, reviewerSessionId: "reviewer-rm1" });
 
   // Simulate an external merge (e.g. human merges PR on GitHub or `gh pr merge` without --delete-branch).
   runGit(root, ["clone", "-q", bare, merger]);
@@ -2603,12 +1767,9 @@ test("cleanupTask deletes a surviving remote lane branch after merge and preserv
   const tip2 = runGit(lane2, ["rev-parse", "HEAD"]).trim();
   runGit(lane2, ["push", "-q", "-u", "origin", "factory/remote-gone"]);
   await call("planVerdict", { taskId: "remote-gone", size: "small", why: "already deleted remote" });
-  for (const role of ["builder", "verifier", "reviewer"])
-    await call("launchAgent", { taskId: "remote-gone", role, task: "do" });
-  await call("setStatus", { taskId: "remote-gone", status: "reviewing", commit: tip2 });
+  await call("setStatus", { taskId: "remote-gone", status: "reviewing", commit: tip2, authorSessionId: "author-rm2" });
   await call("runCheck", { taskId: "remote-gone" });
-  await call("recordApproval", { taskId: "remote-gone", role: "reviewer", commit: tip2, ok: true });
-  await call("recordApproval", { taskId: "remote-gone", role: "verifier", commit: tip2, ok: true });
+  await call("recordReview", { taskId: "remote-gone", commit: tip2, ok: true, reviewerSessionId: "reviewer-rm2" });
   runGit(merger, ["fetch", "-q", "origin"]);
   runGit(merger, ["merge", "--no-ff", "-q", "origin/factory/remote-gone", "-m", "Merge PR #2"]);
   runGit(merger, ["push", "-q", "origin", "main"]);
@@ -3188,44 +2349,6 @@ test("a lane whose parent path is blocked is reported as not created", async () 
   record(!fs.existsSync(lane), "no lane directory exists after the refused create", String(fs.existsSync(lane)));
 });
 
-test("a nested-spawn failure still records the role session", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  withCheck(dir);
-  const { call, subagentCalls } = harness(dir, { bashResult: checkStub({ commit: "abcdef1" }), subagentFails: true });
-  await call("planVerdict", { taskId: "lat1", size: "small", why: "handoff probe" });
-  const first = await call("launchAgent", { taskId: "lat1", role: "builder", task: "build" });
-  record(first.includes("Dispatch RECORDED for builder"), "builder session survives a nested-spawn failure", first.slice(0, 200));
-  const attempts = subagentCalls.filter((c) => c.name === "subagent").length;
-  const second = await call("launchAgent", { taskId: "lat1", role: "verifier", task: "verify" });
-  record(second.includes("Dispatch RECORDED for verifier"), "second launch records its own role session", second.slice(0, 80));
-  record(second.includes("directly with the subagent tool"), "second launch still hands off a direct launch", second.slice(0, 120));
-  record(
-    subagentCalls.filter((c) => c.name === "subagent").length === attempts,
-    "the handed-off launch never retries the nested path",
-    String(subagentCalls.length),
-  );
-  const recorded = await readTaskFile(dir, "lat1");
-  record(
-    recorded.sessions.length === 2 &&
-      recorded.sessions.map((session) => session.role).join(",") === "builder,verifier" &&
-      recorded.sessions.every((session) => session.launch === "handoff"),
-    "both roles have their own session, each marked as handed off",
-    JSON.stringify(recorded.sessions),
-  );
-  await call("setStatus", { taskId: "lat1", status: "reviewing", commit: "abcdef1" });
-  await call("launchAgent", { taskId: "lat1", role: "reviewer", task: "review" });
-  await call("runCheck", { taskId: "lat1" });
-  const ok = await call("recordApproval", { taskId: "lat1", role: "verifier", commit: "abcdef1", ok: true });
-  record(ok === 'Recorded verifier approval for "lat1" at abcdef1: ok=true.', "verifier approval accepted after a handed-off launch and passing check", ok);
-  const settled = await waitForRoleSession(dir, "lat1", "verifier");
-  record(
-    settled?.status === "terminal" && settled.state?.outcome?.result?.ok === true,
-    "the verifier approval settled its role session",
-    JSON.stringify(settled?.state?.outcome),
-  );
-});
-
 test("a refused lane opening does not freeze the base the lane records", async () => {
   const dir = workspace();
   const lanes = new Set();
@@ -3263,7 +2386,6 @@ test("cleanupTask is resource-only and keeps the status", async () => {
   fakeVerify(dir);
   const { call } = harness(dir, { bashResult: laneStub(lanes) });
   await call("planVerdict", { taskId: "rclean1", size: "small", why: "cleanup probe" });
-  await call("launchAgent", { taskId: "rclean1", role: "builder", task: "build" });
   await call("ensureWorktree", { taskId: "rclean1" });
   const lane = path.join(dir, ".pi", "factory", "worktrees", "rclean1");
   await call("setStatus", { taskId: "rclean1", status: "reviewing", commit: "abcdef1" });
@@ -3272,52 +2394,12 @@ test("cleanupTask is resource-only and keeps the status", async () => {
   record(after.status === "reviewing", "cleanup leaves a reviewing task reviewing", after.status);
   record(!lanes.has(lane), "the lane is still removed", [...lanes].join(",") || "(no lanes)");
   record(out.includes("resources released; it is still reviewing."), "cleanup note names the surviving status", out);
-  const builder = await readRoleSession(dir, "rclean1", "builder");
-  record(
-    builder?.status === "sleeping",
-    "cleanup leaves a live session alone on a non-terminal task",
-    JSON.stringify({ status: builder?.status, outcome: builder?.state?.outcome }),
-  );
 });
 
-test("cleanup closes a live role session left on a terminal task", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
-  await call("planVerdict", { taskId: "cs1", size: "small", why: "stray session" });
-  await call("launchAgent", { taskId: "cs1", role: "reviewer", task: "review" });
-  // A status settled outside mergeTask leaves its session live; cleanup owes it a close.
-  await durableOf(mod).updateTask(dir, "cs1", (t) => {
-    t.status = "merged";
-    t.commit = "abcdef1";
-  });
-  const out = await call("cleanupTask", { taskId: "cs1" });
-  const session = await waitForRoleSession(dir, "cs1", "reviewer");
-  record(out.includes("Closed 1 live role session on the terminal task."), "cleanup reports the session it closed", out);
-  record(
-    session?.status === "terminal" &&
-      session.state?.outcome?.status === "completed" &&
-      session.state?.outcome?.result?.role === "reviewer" &&
-      session.state?.outcome?.result?.commit === null &&
-      session.state?.outcome?.result?.ok === null,
-    "the stray session is closed without a verdict it never rendered",
-    JSON.stringify(session?.state?.outcome),
-  );
-  // A close is not a verdict: the session cleanup closed cannot be replayed as an approval for
-  // work the role never judged. This is the receipt rule the whole merge gate rests on.
-  const replay = await call("recordApproval", { taskId: "cs1", role: "reviewer", commit: "abcdef1", ok: true });
-  record(replay.includes("ok=none"), "the closed session cannot back an approval", replay);
-  const recorded = await readTaskFile(dir, "cs1");
-  record(recorded.status === "merged", "cleanup keeps the terminal status it found", recorded.status);
-});
-
-test("short and full SHAs canonicalise to the same commit across setStatus, runCheck, recordApproval, and canMerge", async () => {
-  // Direction 1 (the observed live failure): setStatus with short SHA, runCheck in lane,
-  // recordApproval with short SHA (and reviewer with full SHA), canMerge accepts.
+test("short and full SHAs canonicalise to the same commit across setStatus, runCheck, recordReview, and canMerge", async () => {
   const dir = gitLaneRepo();
-  fakeVerify(dir);
   withCheck(dir, "test -f README.md");
-  const { call } = harness(dir, { bashResult: realBash(dir) });
+  const { call } = harness(dir, { bashResult: realBash(dir), sessionId: "author-sha1" });
   await call("ensureWorktree", { taskId: "sha1" });
   const lane = path.join(dir, ".pi", "factory", "worktrees", "sha1");
   fs.writeFileSync(path.join(lane, "work.txt"), "one\n");
@@ -3327,11 +2409,8 @@ test("short and full SHAs canonicalise to the same commit across setStatus, runC
   const shortSha7 = fullSha.slice(0, 7);
 
   await call("planVerdict", { taskId: "sha1", size: "small", why: "sha canonicalisation" });
-  for (const role of ["builder", "verifier", "reviewer"])
-    await call("launchAgent", { taskId: "sha1", role, task: "do" });
-
   const statusOut = await call("setStatus", { taskId: "sha1", status: "verifying", commit: shortSha7 });
-  record(statusOut.includes('is now verifying'), "setStatus accepts short SHA in lane", statusOut);
+  record(statusOut.includes("is now verifying"), "setStatus accepts short SHA in lane", statusOut);
   const afterStatus = await readTaskFile(dir, "sha1");
   record(afterStatus.commit === fullSha, "setStatus stores canonical full SHA for short input", afterStatus.commit);
 
@@ -3344,27 +2423,21 @@ test("short and full SHAs canonicalise to the same commit across setStatus, runC
   const afterCheck = await readTaskFile(dir, "sha1");
   record(afterCheck.check?.commit === fullSha, "runCheck stores canonical full SHA", afterCheck.check?.commit);
 
-  const verOut = await call("recordApproval", { taskId: "sha1", role: "verifier", commit: shortSha7, ok: true });
+  const revOut = await call("recordReview", { taskId: "sha1", commit: shortSha7, ok: true, reviewerSessionId: "reviewer-sha1" });
   record(
-    verOut === `Recorded verifier approval for "sha1" at ${fullSha}: ok=true.`,
-    "recordApproval accepts short SHA against runCheck's canonical SHA and prints canonical SHA",
-    verOut,
-  );
-  const revOut = await call("recordApproval", { taskId: "sha1", role: "reviewer", commit: fullSha, ok: true });
-  record(
-    revOut === `Recorded reviewer approval for "sha1" at ${fullSha}: ok=true.`,
-    "recordApproval accepts full SHA and prints canonical SHA",
+    revOut === `Recorded cold review for "sha1" at ${fullSha}: ok=true (reviewer session reviewer-sha1).`,
+    "recordReview accepts short SHA against runCheck's canonical SHA and prints canonical SHA",
     revOut,
   );
 
   const gate1 = await call("canMerge", { taskId: "sha1" });
   record(
-    gate1 === `Task "sha1" meets the merge gate at ${fullSha} on base main.`,
-    "canMerge accepts when setStatus used short SHA and approvals mixed short/full",
+    gate1.startsWith(`Task "sha1" meets the merge gate at ${fullSha} on base main`),
+    "canMerge accepts when setStatus and recordReview mixed short/full SHAs",
     gate1,
   );
 
-  // Direction 2 (reverse): setStatus with full SHA, recordApproval with short SHA for both roles.
+  // Direction 2 (reverse): setStatus with full SHA, recordReview with short SHA.
   await call("ensureWorktree", { taskId: "sha2" });
   const lane2 = path.join(dir, ".pi", "factory", "worktrees", "sha2");
   fs.writeFileSync(path.join(lane2, "work2.txt"), "two\n");
@@ -3374,27 +2447,22 @@ test("short and full SHAs canonicalise to the same commit across setStatus, runC
   const shortSha2 = fullSha2.slice(0, 7);
 
   await call("planVerdict", { taskId: "sha2", size: "small", why: "sha reverse canonicalisation" });
-  for (const role of ["builder", "verifier", "reviewer"])
-    await call("launchAgent", { taskId: "sha2", role, task: "do" });
-
   await call("setStatus", { taskId: "sha2", status: "verifying", commit: fullSha2 });
   await call("runCheck", { taskId: "sha2" });
-  const rev2 = await call("recordApproval", { taskId: "sha2", role: "reviewer", commit: shortSha2, ok: true });
-  const ver2 = await call("recordApproval", { taskId: "sha2", role: "verifier", commit: shortSha2, ok: true });
+  const rev2 = await call("recordReview", { taskId: "sha2", commit: shortSha2, ok: true, reviewerSessionId: "reviewer-sha2" });
   record(
-    rev2 === `Recorded reviewer approval for "sha2" at ${fullSha2}: ok=true.` &&
-      ver2 === `Recorded verifier approval for "sha2" at ${fullSha2}: ok=true.`,
-    "reverse direction: approvals recorded with short SHA canonicalise to full SHA",
-    JSON.stringify({ rev2, ver2 }),
+    rev2 === `Recorded cold review for "sha2" at ${fullSha2}: ok=true (reviewer session reviewer-sha2).`,
+    "reverse direction: recordReview with short SHA canonicalises to full SHA",
+    rev2,
   );
   const gate2 = await call("canMerge", { taskId: "sha2" });
   record(
-    gate2 === `Task "sha2" meets the merge gate at ${fullSha2} on base main.`,
-    "reverse direction: canMerge accepts full setStatus + short recordApproval",
+    gate2.startsWith(`Task "sha2" meets the merge gate at ${fullSha2} on base main`),
+    "reverse direction: canMerge accepts full setStatus + short recordReview",
     gate2,
   );
 
-  // Bogus / unknown SHA refusal cases: setStatus and recordApproval both refuse cleanly.
+  // Bogus / unknown SHA refusal cases: setStatus and recordReview both refuse cleanly.
   const bogus = "deadbeef";
   const badStatus = await call("setStatus", { taskId: "sha2", status: "reviewing", commit: bogus });
   record(
@@ -3405,163 +2473,44 @@ test("short and full SHAs canonicalise to the same commit across setStatus, runC
   const afterBadStatus = await readTaskFile(dir, "sha2");
   record(afterBadStatus.commit === fullSha2, "refused bogus setStatus leaves canonical commit intact", afterBadStatus.commit);
 
-  await call("launchAgent", { taskId: "sha2", role: "reviewer", task: "re-review" });
-  const badApproval = await call("recordApproval", { taskId: "sha2", role: "reviewer", commit: bogus, ok: true });
+  const badReview = await call("recordReview", { taskId: "sha2", commit: bogus, ok: true, reviewerSessionId: "reviewer-sha2" });
   record(
-    badApproval.startsWith("Refused:") && badApproval.includes(`commit "${bogus}"`),
-    "recordApproval refuses an unknown SHA cleanly instead of storing a bogus string",
-    badApproval,
+    badReview.startsWith("Refused:") && badReview.includes(`commit "${bogus}"`),
+    "recordReview refuses an unknown SHA cleanly instead of storing a bogus string",
+    badReview,
   );
-  const nonHexApproval = await call("recordApproval", { taskId: "sha2", role: "reviewer", commit: "not-a-sha!", ok: true });
+  const nonHexReview = await call("recordReview", { taskId: "sha2", commit: "not-a-sha!", ok: true, reviewerSessionId: "reviewer-sha2" });
   record(
-    nonHexApproval.startsWith("Refused:"),
-    "recordApproval refuses a malformed SHA cleanly",
-    nonHexApproval,
+    nonHexReview.startsWith("Refused:"),
+    "recordReview refuses a malformed SHA cleanly",
+    nonHexReview,
   );
 });
 
-test("canMerge refusals name the repair call and dispatched roles", async () => {
+test("canMerge refusals name the repair call", async () => {
   const dir = workspace();
-  fakeVerify(dir);
-  const { call } = harness(dir);
+  const { call } = harness(dir, { sessionId: "author-rep1" });
   await call("planVerdict", { taskId: "rep1", size: "small", why: "repair probe" });
-  await call("launchAgent", { taskId: "rep1", role: "builder", task: "build" });
   await call("setStatus", { taskId: "rep1", status: "reviewing", commit: "abcdef1" });
   const gate = await call("canMerge", { taskId: "rep1" });
-  record(gate.includes("(dispatched: builder)"), "refusal names the dispatched roles", gate);
-  record(gate.includes('Next: launchAgent("rep1","reviewer")'), "refusal names the repair launch", gate);
-  record(gate.includes('recordApproval("rep1","reviewer",abcdef1,true)'), "refusal names the repair approval with the commit", gate);
+  record(gate.includes("lacks a cold review verdict at abcdef1"), "refusal names the missing cold review", gate);
+  record(gate.includes('recordReview("rep1",abcdef1,true,<reviewerSessionId>)'), "refusal names the repair call with the commit", gate);
 });
 
-test("verifier launch carries the verification skill path", async () => {
+test("head section names the verification skill path and skill directory when present", async () => {
   const dir = workspace();
   fakeVerify(dir);
-  const { call, subagentCalls } = harness(dir);
-  await call("planVerdict", { taskId: "vs1", size: "small", why: "probe" });
+  fs.mkdirSync(path.join(dir, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".pi", "factory.json"), JSON.stringify({ scopeDir: dir, mode: "on" }));
+  const { run, emit } = harness(dir);
+  await run("factory");
+  const on = { systemPromptOptions: { sections: {} } };
+  await emit("before_agent_start", on);
+  const section = String(on.systemPromptOptions.sections.factory ?? "");
   const skillDir = path.join(dir, ".pi", "skills", "verify-app");
   const skillPath = path.join(skillDir, "SKILL.md");
-  await call("launchAgent", { taskId: "vs1", role: "verifier", task: "verify it" });
-  const verifierSent = subagentCalls.filter((c) => c.name === "subagent").at(-1).args.task;
-  record(verifierSent.includes(`Verification skill: ${skillPath}.`), "verifier brief includes the skill path", verifierSent.slice(0, 200));
-  record(
-    verifierSent.includes(`Resolve skill-relative paths such as features/*.md against the skill directory (${skillDir}), never against the task lane.`),
-    "verifier brief resolves skill-relative paths against the skill directory, not the lane",
-    verifierSent.slice(0, 400),
-  );
-  record(verifierSent.includes("A passing configured check is not verification by itself."), "verifier brief says a passing check is not verification", verifierSent.slice(-200));
-  await call("launchAgent", { taskId: "vs1", role: "builder", task: "build it" });
-  const builderSent = subagentCalls.filter((c) => c.name === "subagent").at(-1).args.task;
-  record(!builderSent.includes("Verification skill:"), "builder brief carries no verification skill line", builderSent.slice(0, 200));
-});
-
-test("verifier running in a real gitignored lane resolves skill feature files via the briefed skill directory", async () => {
-  const repo = tempGitRepo();
-  fs.writeFileSync(path.join(repo, ".gitignore"), ".pi/\n");
-  runGit(repo, ["add", ".gitignore"]);
-  runGit(repo, ["commit", "-q", "-m", "chore(app): ignore .pi"]);
-
-  // Task zero writes SKILL.md and features/gate.md in the gitignored main checkout.
-  const skillDir = path.join(repo, ".pi", "skills", "verify-app");
-  const featureRel = path.join("features", "gate.md");
-  fs.mkdirSync(path.join(skillDir, "features"), { recursive: true });
-  fs.writeFileSync(
-    path.join(skillDir, "SKILL.md"),
-    "---\nname: verify-app\ndescription: verify app\n---\nSee `features/gate.md`.\n",
-  );
-  fs.writeFileSync(path.join(skillDir, featureRel), "# Gate feature\nrun check\n");
-
-  const { call, subagentCalls } = harness(repo, { bashResult: realBash(repo) });
-  await call("planVerdict", { taskId: "vfeat1", size: "small", why: "feature resolution check" });
-  await call("ensureWorktree", { taskId: "vfeat1" });
-  await call("launchAgent", { taskId: "vfeat1", role: "verifier", task: "verify feature" });
-
-  const launch = subagentCalls.filter((c) => c.name === "subagent").at(-1).args;
-  const laneCwd = launch.cwd;
-  record(
-    Boolean(laneCwd) && fs.existsSync(laneCwd) && laneCwd !== repo,
-    "verifier runs with cwd set to the live lane worktree",
-    String(laneCwd),
-  );
-  // Pre-fix failure mode: resolving features/gate.md against the lane cwd does not exist because .pi/ is gitignored.
-  const laneRelative = path.resolve(laneCwd, featureRel);
-  const laneDotPi = path.join(laneCwd, ".pi", "skills", "verify-app", featureRel);
-  record(
-    !fs.existsSync(laneRelative) && !fs.existsSync(laneDotPi),
-    "feature file is absent from the lane worktree (gitignored .pi/)",
-    `${laneRelative} / ${laneDotPi}`,
-  );
-  // Documented resolution: extract the briefed skill directory and resolve features/gate.md against it.
-  const match = launch.task.match(/against the skill directory \(([^)]+)\)/);
-  const briefedSkillDir = match?.[1] ?? "";
-  record(briefedSkillDir === skillDir, "verifier brief names the exact skill directory", briefedSkillDir);
-  const resolvedFeature = path.resolve(briefedSkillDir, featureRel);
-  record(
-    fs.existsSync(resolvedFeature) && fs.readFileSync(resolvedFeature, "utf8").includes("# Gate feature"),
-    "verifier in lane reads features/gate.md via the briefed skill directory",
-    resolvedFeature,
-  );
-});
-
-test("builder launch carries the commit protocol path and its skill list", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call, subagentCalls } = harness(dir);
-  await call("planVerdict", { taskId: "cs1", size: "small", why: "probe" });
-  await call("launchAgent", { taskId: "cs1", role: "builder", task: "build it" });
-  const sent = subagentCalls.filter((c) => c.name === "subagent").at(-1);
-  record(sent.args.task.includes("Commit protocol:"), "builder brief carries the commit protocol line", sent.args.task.slice(0, 300));
-  record(sent.args.task.includes("skills/commit-protocol/SKILL.md"), "builder brief carries the protocol path", sent.args.task.slice(0, 300));
-  record(
-    JSON.stringify(sent.args.options?.skill) === JSON.stringify(["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"]) &&
-      !("skill" in sent.args),
-    "builder launch passes its exact skill list under options.skill",
-    JSON.stringify({ options: sent.args.options, topLevelSkill: sent.args.skill }),
-  );
-});
-
-test("verifier launch carries no commit protocol and no catalog skills", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call, subagentCalls } = harness(dir);
-  await call("planVerdict", { taskId: "vs2", size: "small", why: "probe" });
-  await call("launchAgent", { taskId: "vs2", role: "verifier", task: "verify it" });
-  const sent = subagentCalls.filter((c) => c.name === "subagent").at(-1);
-  record(!sent.args.task.includes("Commit protocol:"), "verifier brief carries no protocol line", sent.args.task.slice(0, 300));
-  record(sent.args.options?.skill === false && !("skill" in sent.args), "verifier launch passes options.skill false", JSON.stringify({ options: sent.args.options, topLevelSkill: sent.args.skill }));
-});
-
-test("every launch passes an explicit skill plan, never true or omitted", async () => {
-  const dir = workspace();
-  fakeVerify(dir);
-  const { call, subagentCalls } = harness(dir);
-  await call("planVerdict", { taskId: "all1", size: "small", why: "probe" });
-  const expected = {
-    builder: ["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"],
-    verifier: false,
-    reviewer: false,
-    planner: false,
-    "docs-updater": false,
-    evaluator: false,
-    head: ["maintain-factory", "addressing-blockers", "create-verification"],
-  };
-  for (const role of Object.keys(expected)) {
-    await call("launchAgent", { taskId: "all1", role, task: "do the thing" });
-  }
-  const launches = subagentCalls.filter((c) => c.name === "subagent");
-  record(launches.length === Object.keys(expected).length, "every role was launched once", String(launches.length));
-  const bad = launches.filter(
-    (c) =>
-      "skill" in c.args ||
-      !c.args.options ||
-      !("skill" in c.args.options) ||
-      c.args.options.skill === true ||
-      (Array.isArray(c.args.options.skill) && c.args.options.skill.includes("*")),
-  );
-  record(bad.length === 0, "no launch passes top-level skill, omits options.skill, passes true, or uses a wildcard", JSON.stringify(bad.map((c) => ({ skill: c.args.skill, options: c.args.options }))));
-  const mismatched = launches.filter(
-    (c, i) => JSON.stringify(c.args.options?.skill) !== JSON.stringify(Object.values(expected)[i]),
-  );
-  record(mismatched.length === 0, "each launch passes exactly its role's skill plan under options.skill", JSON.stringify(mismatched.map((c) => c.args.options?.skill)));
+  record(section.includes(skillPath), "head section includes the verification skill path", section.slice(0, 400));
+  record(section.includes(skillDir), "head section names the skill directory for skill-relative files", section.slice(0, 400));
 });
 
 test("every granted builder skill is referenced in the builder brief", () => {
@@ -4915,7 +3864,7 @@ test("check-commits.sh defaults the repo argument to the cwd", async () => {
   record(res.stdout.includes("range clean: no commits in range"), "the cwd-default run measures the repo", res.stdout);
 });
 
-test("missing pi-subagents prerequisite is caught at setup and launchAgent", async () => {
+test("missing pi-subagents prerequisite is caught at setup", async () => {
   const dir = workspace();
   fakeRepo(dir);
   const logs = await withLogs(async () => {
@@ -4926,14 +3875,12 @@ test("missing pi-subagents prerequisite is caught at setup and launchAgent", asy
   record(text.includes("pi install npm:pi-subagents"), "setup names the exact pi-subagents install command when missing", text);
   record(!fs.existsSync(path.join(dir, ".pi", "factory.json")), "setup does not write factory.json when pi-subagents is missing", String(fs.existsSync(path.join(dir, ".pi", "factory.json"))));
 
-  // With subagent present, setup succeeds normally.
   const okLogs = await withLogs(async () => {
     const { run } = harness(dir, { hostTools: ["read", "bash", "subagent"] });
     await run("setup-factory");
   });
   record(fs.existsSync(path.join(dir, ".pi", "factory.json")), "setup succeeds once subagent tool is present", okLogs.join("\n"));
 
-  // Update mode flags missing pi-subagents in "Still needs a human".
   const updLogs = await withLogs(async () => {
     const { run } = harness(dir, { hostTools: ["read", "bash"] });
     await run("setup-factory");
@@ -4941,109 +3888,6 @@ test("missing pi-subagents prerequisite is caught at setup and launchAgent", asy
   const updText = updLogs.join("\n");
   record(updText.includes("pi install npm:pi-subagents"), "update mode flags missing pi-subagents", updText);
   record(updText.includes("Still needs a human:") && updText.includes("pi-subagents"), "update mode lists missing pi-subagents as needing a human", updText);
-
-  // launchAgent refuses cleanly when subagent is absent from host tools, without opening a role session.
-  const dir2 = workspace();
-  fakeVerify(dir2);
-  const { call: callMissing } = harness(dir2, { hostTools: ["read", "bash"] });
-  await callMissing("planVerdict", { taskId: "sub1", size: "small", why: "prereq test" });
-  const refused = await callMissing("launchAgent", { taskId: "sub1", role: "builder", task: "build" });
-  record(refused.includes("Refused:") && refused.includes("pi install npm:pi-subagents"), "launchAgent refuses with the install command when subagent is missing", refused);
-  record(!refused.includes("directly with the subagent tool"), "launchAgent does not tell the head to call a missing subagent tool", refused);
-  const taskAfter = await readTaskFile(dir2, "sub1");
-  record((taskAfter.sessions ?? []).length === 0, "refused missing-prerequisite launch opens no role session", JSON.stringify(taskAfter.sessions));
-
-  // Even when a host does not expose getAllTools, a raw "Tool subagent not found" error becomes actionable.
-  const dir3 = workspace();
-  fakeVerify(dir3);
-  const { call: callRaw } = harness(dir3, { subagentError: "Tool subagent not found" });
-  await callRaw("planVerdict", { taskId: "sub2", size: "small", why: "raw error test" });
-  const rawOut = await callRaw("launchAgent", { taskId: "sub2", role: "builder", task: "build" });
-  record(rawOut.includes("pi install npm:pi-subagents"), "raw Tool subagent not found turns into install guidance", rawOut);
-  record(!rawOut.includes("directly with the subagent tool"), "raw Tool subagent not found never tells the head to call the missing tool", rawOut);
-});
-
-test("model-only subagent tool falls through to direct-launch handoff and latches", async () => {
-  // Real Pi with pi-subagents installed: `subagent` is present in pi.getAllTools() with
-  // exposure "model-only", so ctx.executeTool("subagent", ...) fails with "Tool subagent not found".
-  // launchAgent must NOT misreport pi-subagents as missing: it must latch childLaunchFails and
-  // return the direct-launch handoff with role brief, lane path, commit protocol, verifier skill, and skill scoping.
-  const dir = workspace();
-  fakeVerify(dir);
-  const lanes = new Set();
-  const { call, subagentCalls } = harness(dir, {
-    hostTools: ["read", "bash", "subagent"],
-    subagentError: "Tool subagent not found",
-    bashResult: laneStub(lanes),
-  });
-  await call("planVerdict", { taskId: "mo1", size: "small", why: "model-only handoff probe" });
-  await call("ensureWorktree", { taskId: "mo1" });
-  const lanePath = path.join(dir, ".pi", "factory", "worktrees", "mo1");
-
-  const first = await call("launchAgent", { taskId: "mo1", role: "builder", task: "implement feature" });
-  record(
-    !/Missing prerequisite: the "subagent" tool is not installed/i.test(first),
-    "model-only Tool subagent not found does not falsely claim pi-subagents is missing",
-    first.slice(0, 240),
-  );
-  record(
-    first.includes("Nested launch unavailable") && first.includes("directly with the subagent tool"),
-    "model-only error falls through to nested-unavailable direct-launch handoff",
-    first.slice(0, 240),
-  );
-  record(first.includes("# Builder") && first.includes("Assignment: implement feature"), "handoff carries the composed builder role brief", first.slice(-200));
-  record(first.includes(lanePath), "handoff carries the recorded lane path", first.slice(0, 400));
-  record(first.includes(`cwd=${JSON.stringify(lanePath)}`), "handoff instructs cwd set to the live lane", first.slice(0, 300));
-  record(
-    first.includes('options={"skill":["reuse-first","model-the-domain","diagnose-fix","prototype-variants"]}'),
-    "handoff instructs options.skill matching pi-subagents 0.90.0 schema",
-    first.slice(0, 300),
-  );
-  record(first.includes("skills/commit-protocol/SKILL.md"), "handoff carries the commit protocol path", first.slice(0, 500));
-
-  // Second launch in the same scope must latch (no second nested executeTool("subagent") attempt)
-  // and deliver the verifier skill path in its handoff.
-  const attemptsAfterFirst = subagentCalls.filter((c) => c.name === "subagent").length;
-  const second = await call("launchAgent", { taskId: "mo1", role: "verifier", task: "verify feature" });
-  record(
-    subagentCalls.filter((c) => c.name === "subagent").length === attemptsAfterFirst,
-    "model-only failure latches childLaunchFails so subsequent launches skip nested executeTool",
-    `before=${attemptsAfterFirst} after=${subagentCalls.filter((c) => c.name === "subagent").length}`,
-  );
-  record(
-    !/Missing prerequisite/i.test(second) && second.includes("directly with the subagent tool"),
-    "second launch after latch returns direct-launch handoff without false missing error",
-    second.slice(0, 240),
-  );
-  const verifySkillPath = path.join(dir, ".pi", "skills", "verify-app", "SKILL.md");
-  record(
-    second.includes(`Verification skill: ${verifySkillPath}.`),
-    "latched verifier handoff carries the verification skill path",
-    second.slice(0, 500),
-  );
-
-  // Same guarantee when executeTool throws instead of returning isError.
-  const dirThrow = workspace();
-  fakeVerify(dirThrow);
-  const { call: callThrow, subagentCalls: throwCalls } = harness(dirThrow, {
-    hostTools: ["read", "bash", "subagent"],
-    subagentError: "Tool subagent not found",
-    subagentThrows: true,
-  });
-  await callThrow("planVerdict", { taskId: "mo2", size: "small", why: "model-only throw probe" });
-  const thrown = await callThrow("launchAgent", { taskId: "mo2", role: "reviewer", task: "review feature" });
-  record(
-    !/Missing prerequisite/i.test(thrown) && thrown.includes("directly with the subagent tool") && thrown.includes("# Reviewer"),
-    "thrown model-only Tool subagent not found also hands off with role brief",
-    thrown.slice(0, 240),
-  );
-  const throwAttempts = throwCalls.filter((c) => c.name === "subagent").length;
-  await callThrow("launchAgent", { taskId: "mo2", role: "builder", task: "build after throw" });
-  record(
-    throwCalls.filter((c) => c.name === "subagent").length === throwAttempts,
-    "thrown model-only failure also latches childLaunchFails",
-    `before=${throwAttempts} after=${throwCalls.filter((c) => c.name === "subagent").length}`,
-  );
 });
 
 // D2: `.pi/` is ignored through `.git/info/exclude`, never the tracked `.gitignore`, so setup

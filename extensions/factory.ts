@@ -7,30 +7,19 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
   DurableUnavailableError,
-  ROLE_TASK_KIND,
   closeStores,
-  createRoleSession,
   eventTail,
-  markRoleSessionLaunch,
   readLedger,
-  readSession,
-  newestSessionForRole,
   readTask,
   resolveScopeDir,
   storePath,
-  taskRoles,
-  unsettledReceiptNote,
   updateTask,
-  waitForSessionTerminal,
-  type LedgerApproval as Approval,
   type LedgerCheck as CheckRun,
-  type LedgerSession,
+  type LedgerReview as ReviewVerdict,
   type LedgerSnapshot,
   type LedgerTask as Task,
-  type SessionSnapshot,
 } from "./durable/index.ts";
 
-type ApprovalRole = "reviewer" | "verifier" | "docs-updater";
 type HumanFormat = "yes_no" | "choice" | "free_text";
 type HumanRequest = {
   question: string;
@@ -61,7 +50,6 @@ const CONFIG_REL = ".pi/factory.json";
 const PLAN_REL = ".pi/factory/plan";
 const TASK_ZERO_REL = ".pi/factory/task-zero.md";
 const MODE_ENTRY = "factory-mode";
-const DEFAULT_SUBAGENT = "delegate";
 const SUBAGENT_INSTALL_CMD = "pi install npm:pi-subagents";
 
 // Detect whether the host Pi session has the `subagent` tool registered (from pi-subagents).
@@ -87,20 +75,6 @@ function subagentMissingMessage(): string {
   return `Missing prerequisite: the "subagent" tool is not installed in this Pi session (comes from pi-subagents). Install it with:\n  ${SUBAGENT_INSTALL_CMD}\nthen restart Pi and re-run.`;
 }
 
-// Per-role skill scoping: a child sees only the skills its role needs. launchAgent passes an
-// explicit list (or false for none) on every launch, so no child inherits the session's shared
-// catalog. The commit protocol is role-private, so it is delivered by path in the brief instead
-// of package.json pi.skills registration, which would publish it into the shared catalog.
-type RoleSkillPlan = { skills: string[] | false; protocol: boolean };
-const ROLE_SKILLS: Record<string, RoleSkillPlan> = {
-  builder: { skills: ["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"], protocol: true },
-  head: { skills: ["maintain-factory", "addressing-blockers", "create-verification"], protocol: true },
-  verifier: { skills: false, protocol: false },
-  reviewer: { skills: false, protocol: false },
-  planner: { skills: false, protocol: false },
-  "docs-updater": { skills: false, protocol: false },
-  evaluator: { skills: false, protocol: false },
-};
 const PROTOCOL_SKILL_REL = "skills/commit-protocol/SKILL.md";
 
 function standardCommitSkillPath(): string {
@@ -112,11 +86,7 @@ function commitProtocolPath(): string {
   return fileURLToPath(new URL(`../${PROTOCOL_SKILL_REL}`, import.meta.url));
 }
 const DEACTIVATING = [/^stop factory$/i, /^factory off$/i, /^exit factory$/i, /^factory stop$/i];
-const CORE_ROLES = ["builder", "verifier", "reviewer"];
-// The approval's settle signal lands in the same commit, so the scheduler usually transitions the
-// session before the next line; the timeout branch is therefore not reachable deterministically
-// through the tool, which is why the note it writes is a tested pure function instead.
-const APPROVAL_WAIT_MS = 2000;
+const CORE_ROLES = ["builder", "reviewer"];
 const CODE_EXTS = new Set([".ts", ".tsx", ".js", ".jsx", ".py", ".swift", ".go", ".rs", ".rb", ".java", ".kt", ".c", ".cpp", ".cs", ".vue", ".svelte"]);
 const SCAN_SKIP = new Set([".git", ".pi", "node_modules", "dist", "build", "vendor", "Pods"]);
 
@@ -133,18 +103,6 @@ function planExists(cwd: string, taskId: string): boolean {
   }
 }
 
-// Pi packages have no manifest key for agents, so a role's brief travels with the task instead of
-// relying on a registered agent named after the role. Override with { "subagent": "worker" }.
-function subagentName(cwd: string): string {
-  try {
-    const cfg = JSON.parse(fs.readFileSync(configPath(cwd), "utf-8"));
-    const name = typeof cfg?.subagent === "string" ? cfg.subagent.trim() : "";
-    return name || DEFAULT_SUBAGENT;
-  } catch {
-    return DEFAULT_SUBAGENT;
-  }
-}
-
 function roleBrief(role: string): string {
   const safe = role.toLowerCase().replace(/[^a-z0-9-]/g, "");
   if (!safe) return "";
@@ -153,6 +111,48 @@ function roleBrief(role: string): string {
     return raw.replace(/^---[\s\S]*?---\s*/, "").trim();
   } catch {
     return "";
+  }
+}
+
+/**
+ * Current Pi session identity from ctx.sessionManager, used to enforce cold-review separation:
+ * the session that records a cold review verdict must be a distinct context from the author
+ * session that built or recorded the candidate commit.
+ */
+function currentSessionId(ctx: any): string | null {
+  try {
+    const id = ctx?.sessionManager?.getSessionId?.();
+    if (typeof id === "string" && id.trim()) return id.trim();
+  } catch {
+    // ignore unreadable session manager
+  }
+  try {
+    const headerId = ctx?.sessionManager?.getHeader?.()?.id;
+    if (typeof headerId === "string" && headerId.trim()) return headerId.trim();
+  } catch {
+    // ignore unreadable session header
+  }
+  if (typeof ctx?.sessionId === "string" && ctx.sessionId.trim()) return ctx.sessionId.trim();
+  return null;
+}
+
+/**
+ * Author session identity from git commit metadata (optional trailer `Factory-Author-Session: <id>`)
+ * when a worker committed from a separate Pi session and included the trailer, or null if absent.
+ */
+async function commitAuthorSession(ctx: any, commit: string | null, task?: Task | null): Promise<string | null> {
+  if (!commit || !ctx?.executeTool) return null;
+  const dir = safeQuote(commitResolveDir(ctx, task));
+  const sha = safeQuote(commit);
+  const command = `git -C '${dir}' show -s --format=%B '${sha}' 2>/dev/null`;
+  try {
+    const outcome = await ctx.executeTool("bash", { command });
+    if (outcome?.isError) return null;
+    const text = toolText(outcome);
+    const match = /^Factory-Author-Session:\s*(\S+)\s*$/im.exec(text);
+    return match ? match[1].trim() : null;
+  } catch {
+    return null;
   }
 }
 
@@ -601,8 +601,6 @@ function agreedRoles(config: string): string[] {
   return [...CORE_ROLES];
 }
 
-// shortcut: this record is per process, so a stale entry costs one honest message rather than a wrong artifact; make it durable only if a host ever reports launch capability directly.
-const childLaunchFails = new Set<string>();
 // Human requests are session-scoped conversation, not task state: they are re-derived by asking
 // again, so they stay in memory and never touch the ledger.
 const humanRequests = new Map<string, Record<string, HumanRequest>>();
@@ -947,123 +945,77 @@ function hasVerificationSkill(scopeDir: string): boolean {
   return verificationSkillPath(scopeDir) !== null;
 }
 
-/** A role session's verdict as the gate reads it: live, terminal with a receipt, or blocked. */
-type SessionVerdict =
-  | { state: "live"; label: string }
-  | { state: "terminal"; label: string; result: { role?: string; commit?: string | null; ok?: boolean | null } | null }
-  | { state: "blocked"; label: string };
-
-function classifySession(session: SessionSnapshot): SessionVerdict {
-  const status = session.status ?? "missing";
-  const outcome = session.outcome;
-  if (status === "terminal" || status === "completing") {
-    if (!outcome) return { state: "blocked", label: `${status} without an outcome` };
-    if (outcome.status === "completed" && status === "terminal")
-      return { state: "terminal", label: "terminal", result: outcome.result ?? null };
-    if (outcome.status === "aborted")
-      return { state: "blocked", label: `aborted${outcome.reason ? ` (${outcome.reason})` : ""}` };
-    if (outcome.status === "failed")
-      return { state: "blocked", label: `failed (${outcome.error?.message ?? "no message"})` };
-    if (outcome.status === "faulted")
-      return { state: "blocked", label: `faulted (${outcome.error?.message ?? "no message"})` };
-    if (outcome.status === "orphaned")
-      return { state: "blocked", label: `orphaned (${outcome.reason ?? "no definition"})` };
-    return { state: "blocked", label: `${status} (${outcome.status})` };
-  }
-  if (session.abortRequested) return { state: "blocked", label: "abort-marked" };
-  return { state: "live", label: status };
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v.trim().length > 0;
 }
 
 /**
- * The stored verdict as a refusal detail. The role is printed too: a receipt that backs a
- * different role must name that cause instead of echoing the approval's own commit and ok.
+ * Resolve the author session id for a task commit: explicit recorded authorSessionId, commit
+ * trailer `Factory-Author-Session: <id>`, or (when neither was recorded yet) the caller's own
+ * session id if available.
  */
-function describeSessionResult(result: { role?: string; commit?: string | null; ok?: boolean | null } | null): string {
-  if (!result) return "no stored verdict";
-  return `role ${result.role ?? "unknown"}, commit ${result.commit ?? "none"}, ok=${result.ok === null || result.ok === undefined ? "none" : result.ok}`;
-}
-
-type ReceiptCheck = { ok: true } | { ok: false; detail: string };
-
-/**
- * An approval is evidence only through the role session it names: the session must belong to the
- * gated task and role, be terminal, and have recorded exactly this role, commit, and ok. A bare
- * approval from before durable sessions has no sessionTaskId and therefore never passes, and a
- * receipt borrowed from another task's session is refused by task, not by its own verdict.
- */
-async function approvalReceipt(
-  scopeDir: string,
-  taskId: string,
-  role: ApprovalRole,
-  approval: Approval,
-  anchorTaskId: number | null,
-  newestSessionTaskId: number | null,
+async function resolveAuthorSessions(
+  task: Task,
+  taskCommit: string,
   ctx?: any,
-  task?: Task | null,
-  canonicalApprovalCommit?: string,
-): Promise<ReceiptCheck> {
-  const approvalCommit = canonicalApprovalCommit ?? approval.commit;
-  if (typeof approval.sessionTaskId !== "number")
-    return { ok: false, detail: `has a ${role} approval at ${approvalCommit} with no role session receipt` };
-  const session = await readSession(scopeDir, approval.sessionTaskId);
-  if (!session)
+): Promise<Set<string>> {
+  const authors = new Set<string>();
+  if (isNonEmptyString(task.authorSessionId)) authors.add(task.authorSessionId.trim());
+  const trailerAuthor = await commitAuthorSession(ctx, taskCommit, task);
+  if (trailerAuthor) authors.add(trailerAuthor);
+  return authors;
+}
+
+/**
+ * Cold-review gate check. A review verdict satisfies the merge gate only when:
+ * 1. A review verdict exists with ok === true on the exact candidate commit;
+ * 2. It carries a non-empty `reviewerSessionId` proving a fresh reviewer context issued it;
+ * 3. `reviewerSessionId` is strictly different from the author session (both the task's recorded
+ *    `authorSessionId` and any `Factory-Author-Session` trailer on the commit);
+ * 4. If `authorSessionId` was never recorded and no commit trailer names one, `canMerge` refuses
+ *    when the reviewer session matches the calling session (fail-closed against self-approval).
+ */
+async function checkColdReview(
+  task: Task,
+  taskCommit: string,
+  ctx?: any,
+): Promise<{ ok: true; review: ReviewVerdict } | { ok: false; detail: string }> {
+  const review = task.review;
+  if (!review)
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} is missing`,
+      detail: `lacks a cold review verdict at ${taskCommit}`,
     };
-  // The record kind is the first thing that can disqualify a receipt: a durable task of another
-  // kind (a factory.task anchor, for one) is not a role session, whatever its input says.
-  if (session.kind !== ROLE_TASK_KIND)
+  if (!review.ok)
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} is a ${session.kind ?? "kindless"} record, not a ${ROLE_TASK_KIND} session`,
+      detail: `has a failing cold review verdict (ok=false) at ${review.commit}`,
     };
-  // The session's own creation-time input is the link to the task: the approval's self-report is
-  // not evidence that the session belongs here.
-  const sessionTask = session.input?.taskId ?? null;
-  if (sessionTask !== taskId)
+  const reviewCommit = (await canonicaliseStoredCommit(ctx, review.commit, task)) ?? review.commit;
+  if (reviewCommit !== taskCommit)
     return {
       ok: false,
-      detail:
-        sessionTask === null
-          ? `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} records no task input, so it cannot back an approval for "${taskId}"`
-          : `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} belongs to task "${sessionTask}", not "${taskId}"`,
+      detail: `cold review verdict is stale at ${reviewCommit} vs ${taskCommit}`,
     };
-  const sessionRole = session.input?.role ?? null;
-  if (sessionRole !== role)
+  const reviewerSession = isNonEmptyString(review.reviewerSessionId) ? review.reviewerSessionId.trim() : "";
+  if (!reviewerSession)
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} is a ${sessionRole ?? "different"}-role session, not ${role}`,
+      detail: `cold review verdict at ${taskCommit} has no reviewerSessionId`,
     };
-  // The owner is the anchor the session was created under; when both sides record one, it must be
-  // this task's anchor too, so a session moved between anchors is not a receipt.
-  if (session.owner !== null && anchorTaskId !== null && session.owner !== anchorTaskId)
+  const authorSessions = await resolveAuthorSessions(task, taskCommit, ctx);
+  if (authorSessions.has(reviewerSession))
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} was opened under anchor ${session.owner}, not this task's anchor ${anchorTaskId}`,
+      detail: `cold review verdict at ${taskCommit} came from the author session (${reviewerSession}); review must come from a fresh context that did not author the commit`,
     };
-  // recordApproval closes the newest session for a role, so that session holds the role's last
-  // word. An approval naming an older one is superseded: a later run that never recorded a
-  // verdict (a rejection the head did not relay, an aborted run) must not be outvoted by it.
-  if (newestSessionTaskId !== approval.sessionTaskId)
+  const callerSession = currentSessionId(ctx);
+  if (authorSessions.size === 0 && callerSession && callerSession === reviewerSession)
     return {
       ok: false,
-      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} is not the newest ${role} session (${newestSessionTaskId ?? "none"}); a later role run holds the last word`,
+      detail: `cold review verdict at ${taskCommit} matches the current session (${reviewerSession}) with no separate author session recorded; review must come from a fresh context that did not author the commit`,
     };
-  const verdict = classifySession(session);
-  if (verdict.state !== "terminal")
-    return {
-      ok: false,
-      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} is ${verdict.label}`,
-    };
-  const result = verdict.result;
-  const resultCommit = result?.commit ? await canonicaliseStoredCommit(ctx, result.commit, task) : null;
-  if (!result || result.role !== role || resultCommit !== approvalCommit || result.ok !== true)
-    return {
-      ok: false,
-      detail: `has a ${role} approval at ${approvalCommit} whose role session ${approval.sessionTaskId} recorded ${describeSessionResult(result ? { ...result, commit: resultCommit } : result)}`,
-    };
-  return { ok: true };
+  return { ok: true, review };
 }
 
 async function canMerge(
@@ -1072,143 +1024,66 @@ async function canMerge(
   scopeDir: string,
   ctx?: any,
 ): Promise<{ ok: boolean; reason: string; commit?: string | null }> {
-  // The label is the old latch's wording, derived now from the durable role sessions.
-  const roles = task ? taskRoles(task) : [];
-  const disp = `(dispatched: ${roles.length ? roles.join(", ") : "none"})`;
-  if (!task) return { ok: false, reason: `Unknown task "${taskId}" ${disp}. Next: ensureWorktree("${taskId}"), then planVerdict("${taskId}","small"|"architecture",why).` };
-  if (task.status === "paused") return { ok: false, reason: `Task "${taskId}" is paused ${disp}. Next: setStatus("${taskId}","running"), then canMerge("${taskId}").` };
+  if (!task)
+    return {
+      ok: false,
+      reason: `Unknown task "${taskId}". Next: ensureWorktree("${taskId}"), then planVerdict("${taskId}","small"|"architecture",why).`,
+    };
+  if (task.status === "paused")
+    return { ok: false, reason: `Task "${taskId}" is paused. Next: setStatus("${taskId}","running"), then canMerge("${taskId}").` };
   if (task.status === "abandoned")
-    return { ok: false, reason: `Task "${taskId}" was abandoned ${disp}. Terminal. Next: open a new task.` };
-  if (task.status === "merged") return { ok: false, reason: `Task "${taskId}" already merged ${disp}. Terminal. Next: open a new task.` };
-  if (!task.commit) return { ok: false, reason: `Task "${taskId}" has no commit ${disp}. Next: setStatus("${taskId}","reviewing",<lane-commit>), then canMerge("${taskId}").` };
+    return { ok: false, reason: `Task "${taskId}" was abandoned. Terminal. Next: open a new task.` };
+  if (task.status === "merged")
+    return { ok: false, reason: `Task "${taskId}" already merged. Terminal. Next: open a new task.` };
+  if (!task.commit)
+    return { ok: false, reason: `Task "${taskId}" has no commit. Next: setStatus("${taskId}","reviewing",<lane-commit>), then canMerge("${taskId}").` };
   const taskCommit = await canonicaliseStoredCommit(ctx, task.commit, task);
-  if (!taskCommit) return { ok: false, reason: `Task "${taskId}" has no commit ${disp}. Next: setStatus("${taskId}","reviewing",<lane-commit>), then canMerge("${taskId}").` };
+  if (!taskCommit)
+    return { ok: false, reason: `Task "${taskId}" has no commit. Next: setStatus("${taskId}","reviewing",<lane-commit>), then canMerge("${taskId}").` };
   if (!task.size)
     return {
       ok: false,
-      reason: `Task "${taskId}" has no size verdict ${disp}. Next: planVerdict("${taskId}","small"|"architecture",why).`,
+      reason: `Task "${taskId}" has no size verdict. Next: planVerdict("${taskId}","small"|"architecture",why).`,
     };
-  if (!roles.includes("builder"))
-    return { ok: false, reason: `Task "${taskId}" never dispatched a builder ${disp}. Next: launchAgent("${taskId}","builder").` };
-  if (task.size === "architecture") {
-    if (!planExists(scopeDir, taskId))
-      return {
-        ok: false,
-        reason: `Task "${taskId}" is architecture-sized and has no plan at ${path.join(PLAN_REL, `${safeTaskId(taskId)}.md`)} ${disp}. Next: launchAgent("${taskId}","planner").`,
-      };
-    const docs = task.approvals.find((a) => a.role === "docs-updater" && a.ok);
-    if (!docs)
-      return {
-        ok: false,
-        reason: `Task "${taskId}" lacks docs-updater approval for the architecture-sized change ${disp}. Next: launchAgent("${taskId}","docs-updater"), then recordApproval("${taskId}","docs-updater",${taskCommit},true).`,
-      };
-    const docsCommit = (await canonicaliseStoredCommit(ctx, docs.commit, task)) ?? docs.commit;
-    if (docsCommit !== taskCommit)
-      return { ok: false, reason: `Task "${taskId}" docs approval is stale at ${docsCommit} vs ${taskCommit} ${disp}. Next: recordApproval("${taskId}","docs-updater",${taskCommit},true).` };
-    const docsReceipt = await approvalReceipt(
-      scopeDir,
-      taskId,
-      "docs-updater",
-      docs,
-      task.anchorTaskId,
-      newestSessionForRole(task, "docs-updater")?.taskId ?? null,
-      ctx,
-      task,
-      docsCommit,
-    );
-    if (!docsReceipt.ok)
-      return {
-        ok: false,
-        reason: `Task "${taskId}" ${docsReceipt.detail} ${disp}. Next: launchAgent("${taskId}","docs-updater"), then recordApproval("${taskId}","docs-updater",${taskCommit},true).`,
-      };
-  }
-  const review = task.approvals.find((a) => a.role === "reviewer" && a.ok);
-  if (!review) return { ok: false, reason: `Task "${taskId}" lacks reviewer approval ${disp}. Next: launchAgent("${taskId}","reviewer"), then recordApproval("${taskId}","reviewer",${taskCommit},true).` };
-  const reviewCommit = (await canonicaliseStoredCommit(ctx, review.commit, task)) ?? review.commit;
-  if (reviewCommit !== taskCommit)
-    return { ok: false, reason: `Task "${taskId}" reviewer approval is stale at ${reviewCommit} vs ${taskCommit} ${disp}. Next: recordApproval("${taskId}","reviewer",${taskCommit},true).` };
-  const reviewReceipt = await approvalReceipt(
-    scopeDir,
-    taskId,
-    "reviewer",
-    review,
-    task.anchorTaskId,
-    newestSessionForRole(task, "reviewer")?.taskId ?? null,
-    ctx,
-    task,
-    reviewCommit,
-  );
-  if (!reviewReceipt.ok)
+  if (task.size === "architecture" && !planExists(scopeDir, taskId))
     return {
       ok: false,
-      reason: `Task "${taskId}" ${reviewReceipt.detail} ${disp}. Next: launchAgent("${taskId}","reviewer"), then recordApproval("${taskId}","reviewer",${taskCommit},true).`,
-    };
-  const verify = task.approvals.find((a) => a.role === "verifier" && a.ok);
-  if (!verify) return { ok: false, reason: `Task "${taskId}" lacks verifier approval ${disp}. Next: launchAgent("${taskId}","verifier"), then runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${taskCommit},true).` };
-  const verifyCommit = (await canonicaliseStoredCommit(ctx, verify.commit, task)) ?? verify.commit;
-  if (verifyCommit !== taskCommit)
-    return { ok: false, reason: `Task "${taskId}" verifier approval is stale at ${verifyCommit} vs ${taskCommit} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${taskCommit},true).` };
-  const verifyReceipt = await approvalReceipt(
-    scopeDir,
-    taskId,
-    "verifier",
-    verify,
-    task.anchorTaskId,
-    newestSessionForRole(task, "verifier")?.taskId ?? null,
-    ctx,
-    task,
-    verifyCommit,
-  );
-  if (!verifyReceipt.ok)
-    return {
-      ok: false,
-      reason: `Task "${taskId}" ${verifyReceipt.detail} ${disp}. Next: launchAgent("${taskId}","verifier"), then recordApproval("${taskId}","verifier",${taskCommit},true).`,
+      reason: `Task "${taskId}" is architecture-sized and has no plan at ${path.join(PLAN_REL, `${safeTaskId(taskId)}.md`)}. Next: dispatch a fresh planner subagent to write that plan.`,
     };
   const checkCommit = task.check?.commit ? await canonicaliseStoredCommit(ctx, task.check.commit, task) : null;
   const gap = checkRequirement(task, scopeDir, taskCommit, checkCommit);
   if (gap)
     return {
       ok: false,
-      reason: `Task "${taskId}" has ${gap} ${disp}. Next: runCheck("${taskId}"), then recordApproval("${taskId}","verifier",${taskCommit},true).`,
+      reason: `Task "${taskId}" has ${gap}. Next: runCheck("${taskId}"), then obtain a cold review at ${taskCommit}.`,
+    };
+  const coldReview = await checkColdReview(task, taskCommit, ctx);
+  if (!coldReview.ok)
+    return {
+      ok: false,
+      reason: `Task "${taskId}" ${coldReview.detail}. Next: dispatch a fresh cold reviewer subagent (different session from author) to review ${taskCommit} and call recordReview("${taskId}",${taskCommit},true,<reviewerSessionId>).`,
     };
   if (task.blocker)
-    return { ok: false, reason: `Task "${taskId}" has an unresolved blocker ${disp}. Next: resolve it, then canMerge("${taskId}").` };
+    return { ok: false, reason: `Task "${taskId}" has an unresolved blocker. Next: resolve it, then canMerge("${taskId}").` };
   return {
     ok: true,
     commit: taskCommit,
-    reason: `Task "${taskId}" meets the merge gate at ${taskCommit}${task.baseBranch ? ` on base ${task.baseBranch}` : ""}.`,
+    reason: `Task "${taskId}" meets the merge gate at ${taskCommit}${task.baseBranch ? ` on base ${task.baseBranch}` : ""} (cold review by session ${coldReview.review.reviewerSessionId}).`,
   };
 }
 
-async function missingApprovals(taskId: string, task: Task, scopeDir: string, ctx?: any): Promise<string[]> {
-  const roles: ApprovalRole[] = ["reviewer", "verifier"];
-  if (task.size === "architecture") roles.push("docs-updater");
+async function missingRequirements(taskId: string, task: Task, scopeDir: string, ctx?: any): Promise<string[]> {
   const missing: string[] = [];
   const taskCommit = await canonicaliseStoredCommit(ctx, task.commit, task);
-  // The listing has to agree with the gate, so it applies the same receipt rule to each role:
-  // a bare approval or a session that is missing or disagrees counts as missing.
-  for (const role of roles) {
-    const approval = task.approvals.find((a) => a.role === role && a.ok);
-    const approvalCommit = approval ? (await canonicaliseStoredCommit(ctx, approval.commit, task)) ?? approval.commit : null;
-    if (!approval || !taskCommit || approvalCommit !== taskCommit) {
-      missing.push(role);
-      continue;
-    }
-    const receipt = await approvalReceipt(
-      scopeDir,
-      taskId,
-      role,
-      approval,
-      task.anchorTaskId,
-      newestSessionForRole(task, role)?.taskId ?? null,
-      ctx,
-      task,
-      approvalCommit,
-    );
-    if (!receipt.ok) missing.push(role);
-  }
+  if (task.size === "architecture" && !planExists(scopeDir, taskId)) missing.push("plan");
   const checkCommit = task.check?.commit ? await canonicaliseStoredCommit(ctx, task.check.commit, task) : null;
   if (checkRequirement(task, scopeDir, taskCommit, checkCommit)) missing.push("check");
+  if (!taskCommit) {
+    missing.push("review");
+  } else {
+    const coldReview = await checkColdReview(task, taskCommit, ctx);
+    if (!coldReview.ok) missing.push("review");
+  }
   return missing;
 }
 
@@ -1322,23 +1197,24 @@ async function canonicaliseStoredCommit(
 }
 
 function headSection(scopeDir: string, config: string, taskZero: string): string {
+  const verifySkill = verificationSkillPath(scopeDir);
   return [
     roleBrief("head"),
     `You are running inside factory mode for ${scopeDir}.`,
     `Factory config: ${config}`,
     `Agreed roles for this repo: ${agreedRoles(config).join(", ")}. Optional roles are opted in for consequential requests; the human can override per request.`,
-    `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work: builders and verifiers are refused until that verdict is recorded. Then dispatch each role with launchAgent. A role's approval only counts after you dispatched that role.`,
-    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. launchAgent opens one durable role session per call and returns the child launch; a failed spawn does not close the session; call it once per gated role, then issue the child launch it returns; builder and verifier are refused until a verify skill exists under <scope>/.pi/skills/verify-*/SKILL.md and a verdict is recorded. setStatus(taskId, status) moves lifecycle; merged only comes from mergeTask. recordApproval(taskId, role, commit, ok) records a reviewer, verifier, or docs-updater approval on an exact commit, and is refused for a role you never launched. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): launchAgent briefs carry that path and runCheck defaults to it, so never run git worktree add yourself and rarely pass cwd. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only (format yes_no | choice | free_text, malformed answers retried up to 3 times). doneForNow(taskId, summary) parks a task with a done/next summary. When this repo has a check, a verifier approval needs a passing check at that exact commit, run in the task's recorded lane (runCheck's default).`,
-    `Skill scoping. launchAgent passes each role an explicit skill list and no child inherits the session's shared catalog: builder gets reuse-first, model-the-domain, diagnose-fix, prototype-variants; head gets maintain-factory, addressing-blockers, create-verification; verifier, reviewer, planner, docs-updater, and evaluator get none. When a handoff asks you to issue the child launch yourself, pass exactly the skill value it gives you - never skill:true, never omit it. Catalog isolation is the guarantee: a role-private skill delivered by path never enters the shared skill list, so a child receives it only when a brief names it. It is not a filesystem boundary: a child with read or bash can still find and open the file, from a briefed path or by searching the checkout. Do not claim stronger isolation.`,
-    `Commit protocol: ${commitProtocolPath()}. Read it before any commit. It adds the recorded factory identity (the guard compares git config and every commit against the identity in .pi/factory.json), the per-workspace scope set (commitScopes in that same config, defaulting to factory, docs, agents, skills), the local hook, and the pre-merge range check to the conventional-commit standards (also documented in ${standardCommitSkillPath()} if installed). Builders get this same path in their launch brief.`,
+    `Head rules. You dispatch; you do not implement, you do not verify, and you do not review your own task. Call planVerdict(taskId, "small" | "architecture", why) before any build work, open the lane with ensureWorktree(taskId), then dispatch workers and cold reviewers directly with Pi's native subagent tool (agent="delegate", async=false, cwd=<lane>, options={ skill: ... }).`,
+    `Mechanics. Use the factory tools. planVerdict(taskId, size, why) records the intake verdict and nothing else sets a size. ensureWorktree(taskId) opens the task's lane at .pi/factory/worktrees/<taskId> from the base branch and records it on the task (one per task): pass that lane path as cwd to subagent and runCheck defaults to it, so never run git worktree add yourself. setStatus(taskId, status, commit?, authorSessionId?) moves lifecycle and records the commit/author session; merged only comes from mergeTask. runCheck(taskId) runs this repo's configured check in one bash call and records the commit, exit code, and whether the tree was clean. recordReview(taskId, commit, ok, reviewerSessionId?, summary?) records a cold review verdict on an exact commit and refuses any verdict from the author's session. canMerge(taskId) checks the merge gate. mergeTask(taskId) merges only when the gate passes. cleanupTask(taskId) with no path removes the recorded lane. requestHuman(taskId, question, context, urgency, format) asks the human about true blockers and one-way doors only. doneForNow(taskId, summary) parks a task with a done/next summary.`,
+    `Direct subagent dispatch. Pass agent="delegate", async=false, cwd=<lane>, and explicit options.skill (never skill:true, never omitted): workers get ["reuse-first", "model-the-domain", "diagnose-fix", "prototype-variants"] plus the commit protocol path below; cold reviewers get options={ skill: false } plus the project verification skill path below when present.`,
+    `Commit protocol: ${commitProtocolPath()}. Read it before any commit. It adds the recorded factory identity (the guard compares git config and every commit against the identity in .pi/factory.json), the per-workspace scope set (commitScopes in that same config, defaulting to factory, docs, agents, skills), the local hook, and the pre-merge range check to the conventional-commit standards (also documented in ${standardCommitSkillPath()} if installed). Pass this path in worker briefs.`,
     `Code tasks open PRs and merge with gh without routine permission prompts.`,
-    `Merge gate. Review approval is the minimum. Flows with verification require both reviewer and verifier approvals, and architecture-sized work also needs a docs-updater approval. Record each with recordApproval. Each approval must cover the exact commit merged. New commits invalidate stale approvals. Merge with mergeTask, which refuses while the gate fails. Never report success while required approvals are missing or failures stand.`,
+    `Merge gate. A passing runCheck at the exact commit (when a check is configured) and a cold review verdict (recordReview) from a fresh reviewer session distinct from the author session are required. Architecture-sized work also needs a per-task plan at ${PLAN_REL}/<taskId>.md. New commits invalidate stale checks and reviews. Merge with mergeTask, which refuses while the gate fails. Never report success while required checks or cold review are missing or failures stand.`,
     `Pause sets status paused and blocks merge, leaving work alone. Stop means setStatus(taskId,"abandoned") first, then cleanup: release worktrees, preserve work still needed, surface incomplete work. Never report completion falsely.`,
-    hasVerificationSkill(scopeDir)
-      ? `Verification skill present. Pass its path to the verifier; the head does not verify.`
+    verifySkill
+      ? `Verification skill present at ${verifySkill}. Pass its path (and its skill directory ${path.dirname(verifySkill)} for skill-relative files) to the cold reviewer; the head does not verify.`
       : `Task zero. No verification skill exists yet. Generate one with the create-verification skill and prove it on one feature before doing anything else.`,
     taskZero,
-    `Planning. Record the verdict with planVerdict(taskId, "small" | "architecture", why) before any build work. An architecture verdict means launch the planner role with launchAgent and a bounded brief, do not dispatch builders, and do not substitute your own plan: the planner interviews the human then writes the plan for that one task at ${PLAN_REL}/<taskId>.md, and builders stay refused until that exact file exists. A small verdict dispatches directly.`,
+    `Planning. Record the verdict with planVerdict(taskId, "small" | "architecture", why) before any build work. An architecture verdict requires a per-task plan at ${PLAN_REL}/<taskId>.md before merging. A small verdict dispatches directly.`,
   ]
     .filter((line) => line.trim())
     .join("\n");
@@ -1463,16 +1339,16 @@ export default function factory(pi: ExtensionAPI): void {
       const task = await readTask(ctx.cwd, params.taskId);
       if (task && (task.status === "paused" || task.status === "abandoned"))
         return textResult(`Refused: task "${params.taskId}" is ${task.status}.`, { taskId: params.taskId });
-      // Only a downgrade is refused. Raising small to architecture tightens the gate (a plan and a
-      // docs approval become required), and refusing it would freeze a task at the smaller rules
-      // after the work turned out to be a redesign.
+      // Only a downgrade is refused once a commit or lane work has started. Raising small to
+      // architecture tightens the gate (a plan becomes required), and refusing it would freeze a
+      // task at the smaller rules after the work turned out to be a redesign.
       if (
         task?.size === "architecture" &&
         params.size === "small" &&
-        taskRoles(task).some((role) => role === "builder" || role === "verifier")
+        (task.commit || task.lane?.state === "live")
       )
         return textResult(
-          `Refused: "${params.taskId}" already dispatched a builder under a "${task.size}" verdict. A verdict cannot shrink after build work starts.`,
+          `Refused: "${params.taskId}" already started work under a "${task.size}" verdict. A verdict cannot shrink after build work starts.`,
           { taskId: params.taskId, size: task.size },
         );
       const result = await updateTask(
@@ -1488,192 +1364,6 @@ export default function factory(pi: ExtensionAPI): void {
         `Recorded size verdict "${params.size}" for "${params.taskId}" at event-${result.eventCount}: ${params.why}`,
         { taskId: params.taskId, size: params.size },
       );
-    },
-  }));
-
-  pi.registerTool(durableTool({
-    name: "launchAgent",
-    label: "Launch agent",
-    description:
-      "Launch a factory agent for a task via Pi subagent spawning. Roles: head, builder, verifier, reviewer.",
-    parameters: Type.Object({
-      taskId: Type.String({ minLength: 1, description: "Factory task id" }),
-      role: Type.String({ minLength: 1, description: "Agent role to launch" }),
-      task: Type.String({ minLength: 1, description: "Work description for the agent" }),
-    }),
-    async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
-      const current = await readTask(ctx.cwd, params.taskId);
-      if (current && (current.status === "paused" || current.status === "abandoned"))
-        return textResult(`Refused: task "${params.taskId}" is ${current.status}.`, { taskId: params.taskId });
-      // A merged task's anchor is terminal, and a terminal task cannot own new work. Refuse before
-      // opening a session rather than fail the commit with a raw owner error.
-      if (current?.status === "merged")
-        return textResult(
-          `Refused: task "${params.taskId}" is merged. Its factory task is terminal, so it cannot own a new role session. Next: open a new task.`,
-          { taskId: params.taskId, role: params.role },
-        );
-      if ((params.role === "builder" || params.role === "verifier") && !hasVerificationSkill(ctx.cwd))
-        return textResult(
-          `Refused: no verification skill for ${ctx.cwd}. Generate one with the create-verification skill first. Expected ${path.join(ctx.cwd, ".pi", "skills")}/verify-*/SKILL.md.`,
-          { taskId: params.taskId, role: params.role },
-        );
-      if ((params.role === "builder" || params.role === "verifier") && !current?.size)
-        return textResult(
-          `Refused: task "${params.taskId}" has no size verdict. Call planVerdict(taskId, "small" | "architecture", why) first.`,
-          { taskId: params.taskId, role: params.role },
-        );
-      if (params.role === "builder" && current?.size === "architecture" && !planExists(ctx.cwd, params.taskId))
-        return textResult(
-          `Refused: this request is architecture-sized and has no plan for "${params.taskId}". Launch the planner first. Expected ${planPath(ctx.cwd, params.taskId)}.`,
-          { taskId: params.taskId, role: params.role },
-        );
-      const subagentDetected = detectSubagentTool(pi);
-      if (subagentDetected === false)
-        return textResult(
-          `Refused: ${subagentMissingMessage()} No role session was opened for ${params.role} on "${params.taskId}".`,
-          { taskId: params.taskId, role: params.role, missingPrerequisite: "pi-subagents" },
-        );
-      // One durable role session per call, opened before the spawn attempt: a failed spawn still
-      // leaves the role legally dispatched, and every call keeps its own session (no dedupe).
-      const knownHandoff = childLaunchFails.has(resolveScopeDir(ctx.cwd));
-      let session: LedgerSession;
-      let recorded: Task;
-      try {
-        const created = await createRoleSession(
-          ctx.cwd,
-          params.taskId,
-          params.role,
-          current?.lane?.path ?? null,
-          knownHandoff ? "handoff" : "attempting",
-        );
-        session = created.session;
-        recorded = created.task;
-      } catch (error) {
-        if (error instanceof DurableUnavailableError) throw error;
-        const message = error instanceof Error ? error.message : String(error);
-        // Only the ownership refusal this tool can explain becomes a terminal-task refusal;
-        // any other failure is a real error and must not be dressed up as a closed task.
-        if (!/^Task owner \d+ (is |does not exist)/.test(message)) throw error;
-        return textResult(
-          `Refused: no role session could be opened for ${params.role} on "${params.taskId}" (${message}). A terminal or closed factory task cannot take new work; the launch was not dispatched.`,
-          { taskId: params.taskId, role: params.role },
-        );
-      }
-      const roles = taskRoles(recorded);
-      // Delivery mode is bookkeeping on the already-durable session; a failed note never fails the launch.
-      const markLaunch = async (launch: "nested" | "handoff") => {
-        if (session.launch === launch) return;
-        try {
-          await markRoleSessionLaunch(ctx.cwd, params.taskId, session.taskId, launch);
-          session.launch = launch;
-        } catch {
-          // the session exists; only the delivery label is missing
-        }
-      };
-      const agentName = subagentName(ctx.cwd);
-      const brief = roleBrief(params.role);
-      const plan = ROLE_SKILLS[params.role] ?? { skills: false, protocol: false };
-      const skillValue = plan.skills;
-      // The lane travels with the brief, so a role never invents its own worktree. A recorded
-      // lane that is not live says so: the worker must not treat a missing tree as its lane.
-      const lane = recorded.lane
-        ? `Task lane: do all file work inside ${recorded.lane.path} (branch ${recorded.lane.branch}). Do not create your own worktree.${
-            recorded.lane.state === "live"
-              ? ""
-              : ` This lane is recorded ${recorded.lane.state}; call ensureWorktree("${params.taskId}") before file work and do not open your own tree.`
-          }\n\n`
-        : "";
-      const verifierSkill = params.role === "verifier" ? verificationSkillPath(ctx.cwd) : null;
-      const verifierSkillDir = verifierSkill ? path.dirname(verifierSkill) : null;
-      const verifierLine = verifierSkill
-        ? `Verification skill: ${verifierSkill}. Read it and follow its Launch, Doctor, Drive, Evidence, and Cleanup steps against this task. Resolve skill-relative paths such as features/*.md against the skill directory (${verifierSkillDir}), never against the task lane. A passing configured check is not verification by itself.\n\n`
-        : "";
-      const protocolLine = plan.protocol
-        ? `Commit protocol: ${commitProtocolPath()}. Read it before any commit; the tracked commit-msg hook and the pre-merge range check enforce it.\n\n`
-        : "";
-      const skillLine = Array.isArray(plan.skills)
-        ? `Skills available to you: ${plan.skills.join(", ")}.\n\n`
-        : `Skills available to you: none; work from this brief and any skill delivered by path.\n\n`;
-      const composed = brief
-        ? `${lane}${protocolLine}${verifierLine}${skillLine}${brief}\n\n---\n\nAssignment: ${params.task}`
-        : `${lane}${protocolLine}${verifierLine}${skillLine}${params.task}`;
-      const missing = brief ? "" : ` (no role brief found for ${params.role})`;
-      const liveLanePath = recorded.lane?.state === "live" ? recorded.lane.path : null;
-      const cwdInstruction = liveLanePath ? `, cwd=${JSON.stringify(liveLanePath)}` : "";
-      const optionsInstruction = `options=${JSON.stringify({ skill: skillValue })}`;
-      const handoff = `Launch ${params.role}${missing} directly with the subagent tool: agent="${agentName}", async=false${cwdInstruction}, ${optionsInstruction}, and this exact task text:\n\n${composed}`;
-      const subagentParams: {
-        agent: string;
-        task: string;
-        async: false;
-        cwd?: string;
-        options: { skill: string[] | false };
-      } = {
-        agent: agentName,
-        task: composed,
-        async: false,
-        options: { skill: skillValue },
-      };
-      if (liveLanePath) subagentParams.cwd = liveLanePath;
-      const details = {
-        taskId: params.taskId,
-        role: params.role,
-        dispatched: roles,
-        session: { role: session.role, taskId: session.taskId },
-        directLaunch: subagentParams,
-      };
-      // A child already failed in this process for this scope: retrying spends turns on a known wall.
-      if (knownHandoff) {
-        await markLaunch("handoff");
-        return textResult(`Nested spawn path unavailable in this process. Dispatch RECORDED for ${params.role}: the durable role session is open, so approvals from this role are legal now. Do not retry the nested path; issue the direct launch below. ${handoff}`, details);
-      }
-      try {
-        // Foreground: the head needs the verdict in hand, and background children are a host
-        // capability that can be missing. A blocked launch reports the raw result instead of nothing.
-        const outcome = await ctx.executeTool("subagent", subagentParams);
-        if (outcome?.isError) {
-          const reason = toolText(outcome) || "no message";
-          // Only treat "Tool subagent not found" as a missing prerequisite when the tool was NOT
-          // detected in the host session. When detectSubagentTool(pi) returned true, pi-subagents
-          // is installed with exposure "model-only", so Pi hides `subagent` from nested executeTool
-          // calls with that exact error — fall through to the direct-launch handoff instead.
-          if (subagentDetected !== true && /Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
-            await markLaunch("handoff");
-            return textResult(
-              `${subagentMissingMessage()} (Raw error: ${reason}). Dispatch RECORDED for ${params.role}, but do not try to call the missing subagent tool until pi-subagents is installed.`,
-              { ...details, missingPrerequisite: "pi-subagents" },
-            );
-          }
-          // pi-subagents registers `subagent` with exposure "model-only" on purpose: a nested call
-          // would hide the child's progress and drop its `terminate`. So a tool cannot launch a child
-          // here, and the handoff below is the design rather than a workaround. The head issues the
-          // exact launch itself.
-          childLaunchFails.add(resolveScopeDir(ctx.cwd));
-          await markLaunch("handoff");
-          return textResult(
-            `Nested launch unavailable (${reason}). Dispatch RECORDED for ${params.role}: the durable role session is open, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`,
-            details,
-          );
-        }
-        await markLaunch("nested");
-        const out = toolText(outcome) || "no text result";
-        return textResult(`Launched ${params.role} via ${agentName}${missing} for "${params.taskId}": ${out}`, {
-          taskId: params.taskId,
-          role: params.role,
-        });
-      } catch (e: any) {
-        const reason = e?.message ?? "no message";
-        if (subagentDetected !== true && /Tool\s+subagent\s+not\s+found|subagent.*not found/i.test(reason)) {
-          await markLaunch("handoff");
-          return textResult(
-            `${subagentMissingMessage()} (Raw error: ${reason}). Dispatch RECORDED for ${params.role}, but do not try to call the missing subagent tool until pi-subagents is installed.`,
-            { ...details, missingPrerequisite: "pi-subagents" },
-          );
-        }
-        childLaunchFails.add(resolveScopeDir(ctx.cwd));
-        await markLaunch("handoff");
-        return textResult(`Nested launch unavailable (${reason}). Dispatch RECORDED for ${params.role}: the durable role session is open, so approvals from this role are legal now. Call launchAgent once for each gated role even when the spawn fails. ${handoff}`, details);
-      }
     },
   }));
 
@@ -1938,6 +1628,9 @@ export default function factory(pi: ExtensionAPI): void {
         { description: "New task status" },
       ),
       commit: Type.Optional(Type.String({ minLength: 1, description: "Branch tip commit" })),
+      authorSessionId: Type.Optional(
+        Type.String({ minLength: 1, description: "Session id that authored this commit (defaults to caller session or commit trailer)" }),
+      ),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const task = await readTask(ctx.cwd, params.taskId);
@@ -1958,12 +1651,17 @@ export default function factory(pi: ExtensionAPI): void {
             { taskId: params.taskId, commit: task.commit },
           );
       }
+      const explicitAuthor = typeof params.authorSessionId === "string" && params.authorSessionId.trim() ? params.authorSessionId.trim() : null;
+      const trailerAuthor = resolvedCommit ? await commitAuthorSession(ctx, resolvedCommit, task) : null;
+      const callerSession = currentSessionId(ctx);
+      const nextAuthorSession = explicitAuthor ?? trailerAuthor ?? (resolvedCommit ? callerSession : null);
       const result = await updateTask(
         ctx.cwd,
         params.taskId,
         (t) => {
           t.status = params.status;
           if (resolvedCommit) t.commit = resolvedCommit;
+          if (nextAuthorSession) t.authorSessionId = nextAuthorSession;
           if (params.status === "abandoned") t.blocker = null;
         },
         {
@@ -1997,7 +1695,7 @@ export default function factory(pi: ExtensionAPI): void {
     name: "canMerge",
     label: "Check merge gate",
     description:
-      "Check whether a task may merge. Review approval is the minimum; verified flows need both approvals on the exact commit.",
+      "Check whether a task may merge. Requires a passing check (when configured) and a cold review verdict from a fresh context that did not author the commit.",
     parameters: Type.Object({ taskId: Type.String({ minLength: 1, description: "Factory task id" }) }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const gate = await canMerge(params.taskId, await readTask(ctx.cwd, params.taskId), ctx.cwd, ctx);
@@ -2024,7 +1722,7 @@ export default function factory(pi: ExtensionAPI): void {
       const command = checkCommand(ctx.cwd);
       if (!command)
         return textResult(
-          `No check configured for ${ctx.cwd}. The verifier gate therefore rests on the recorded role session alone. Add {"check": {"command": "npm test"}} to ${configPath(ctx.cwd)} to require a passing check at the approved commit.`,
+          `No check configured for ${ctx.cwd}. The merge gate therefore rests on the cold review verdict alone. Add {"check": {"command": "npm test"}} to ${configPath(ctx.cwd)} to require a passing check at the reviewed commit.`,
           { taskId: params.taskId, configured: false },
         );
       const lane = task.lane;
@@ -2128,17 +1826,18 @@ export default function factory(pi: ExtensionAPI): void {
   }));
 
   pi.registerTool(durableTool({
-    name: "recordApproval",
-    label: "Record approval",
+    name: "recordReview",
+    label: "Record cold review",
     description:
-      "Record a reviewer, verifier, or docs approval for a task on an exact commit. Refused for any role that was never dispatched. Replaces the prior approval from that role.",
+      "Record a cold review verdict for a task on an exact commit. The verdict must come from a fresh reviewer session distinct from the session that authored the commit.",
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Factory task id" }),
-      role: Type.Union([Type.Literal("reviewer"), Type.Literal("verifier"), Type.Literal("docs-updater")], {
-        description: "Approving role",
-      }),
-      commit: Type.String({ minLength: 1, description: "Exact commit approved" }),
-      ok: Type.Boolean({ description: "Whether the role approves" }),
+      commit: Type.String({ minLength: 1, description: "Exact commit reviewed" }),
+      ok: Type.Boolean({ description: "Whether the cold review approves the commit" }),
+      reviewerSessionId: Type.Optional(
+        Type.String({ minLength: 1, description: "Session id of the fresh reviewer context (defaults to caller session id)" }),
+      ),
+      summary: Type.Optional(Type.String({ description: "Short verdict summary covering Standards, Spec, and Verification" })),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const task = await readTask(ctx.cwd, params.taskId);
@@ -2149,93 +1848,66 @@ export default function factory(pi: ExtensionAPI): void {
         return textResult(`Refused: "${params.commit}" is not a git commit (7 to 40 hex characters).`, {
           taskId: params.taskId,
         });
-      // Resolve to the canonical full commit SHA so short and full SHAs never disagree across
-      // setStatus, runCheck, recordApproval, and canMerge, and unknown SHAs are refused up front.
       const canonicalCommit = await resolveCommit(ctx, params.commit, task);
       if (!canonicalCommit)
         return textResult(
           `Refused: commit "${params.commit}" does not exist in this repository. Nothing recorded for "${params.taskId}".`,
-          { taskId: params.taskId, role: params.role },
+          { taskId: params.taskId },
         );
-      // Anti-self-review gate: an approval only counts from a role the head actually launched.
-      // The newest session is the one this approval closes; a terminal one keeps its receipt.
-      const newest = newestSessionForRole(task, params.role);
-      if (!newest)
+      const reviewerSession =
+        (typeof params.reviewerSessionId === "string" && params.reviewerSessionId.trim()) ||
+        currentSessionId(ctx);
+      if (!reviewerSession)
         return textResult(
-          `Refused: role "${params.role}" was never dispatched for task "${params.taskId}". Dispatch it with launchAgent before approving its work.`,
-          { taskId: params.taskId, role: params.role },
+          `Refused: cold review requires a reviewerSessionId proving which fresh context reviewed ${canonicalCommit}.`,
+          { taskId: params.taskId, commit: canonicalCommit },
         );
-      const repair = `Next: launchAgent("${params.taskId}","${params.role}"), then recordApproval("${params.taskId}","${params.role}",${canonicalCommit},${params.ok}).`;
-      const session = await readSession(ctx.cwd, newest.taskId);
-      if (!session)
+      const authorSessions = await resolveAuthorSessions(task, canonicalCommit, ctx);
+      if (authorSessions.has(reviewerSession))
         return textResult(
-          `Refused: the newest ${params.role} session ${newest.taskId} for task "${params.taskId}" has no durable record, so it cannot back an approval. ${repair}`,
-          { taskId: params.taskId, role: params.role },
+          `Refused: reviewerSessionId "${reviewerSession}" matches the author session for "${params.taskId}" at ${canonicalCommit}. Review must come from a fresh context that did not author the commit.`,
+          { taskId: params.taskId, commit: canonicalCommit, reviewerSessionId: reviewerSession },
         );
-      // A record of another kind is not a role session: name the kind instead of judging it as if
-      // it were a role that recorded nothing.
-      if (session.kind !== ROLE_TASK_KIND)
+      const callerSession = currentSessionId(ctx);
+      if (authorSessions.size === 0 && callerSession && callerSession === reviewerSession)
         return textResult(
-          `Refused: the newest ${params.role} session ${newest.taskId} for task "${params.taskId}" is a ${session.kind ?? "kindless"} record, not a ${ROLE_TASK_KIND} session, so it cannot produce an approval. ${repair}`,
-          { taskId: params.taskId, role: params.role },
+          `Refused: reviewerSessionId "${reviewerSession}" matches the current session with no separate author session recorded for "${params.taskId}" at ${canonicalCommit}. Review must come from a fresh context that did not author the commit.`,
+          { taskId: params.taskId, commit: canonicalCommit, reviewerSessionId: reviewerSession },
         );
-      const verdict = classifySession(session);
-      if (verdict.state === "blocked")
-        return textResult(
-          `Refused: the newest ${params.role} session ${newest.taskId} for task "${params.taskId}" is ${verdict.label}, so it cannot produce an approval. A relaunch is required. ${repair}`,
-          { taskId: params.taskId, role: params.role },
-        );
-      if (verdict.state === "terminal") {
-        const result = verdict.result;
-        const resultCommit = result?.commit ? await canonicaliseStoredCommit(ctx, result.commit, task) : null;
-        if (!result || result.role !== params.role || resultCommit !== canonicalCommit || result.ok !== params.ok)
-          return textResult(
-            `Refused: the newest ${params.role} session ${newest.taskId} for task "${params.taskId}" already recorded ${describeSessionResult(result ? { ...result, commit: resultCommit } : result)}. A session's verdict cannot change; a different commit or ok needs a new role run. ${repair}`,
-            { taskId: params.taskId, role: params.role },
-          );
-      }
-      // The merge gate's input is the approval itself: a self-reported verifier green is not proof
-      // when this scope names a check, so require the check to have passed on the approved commit.
       const configuredCheck = checkCommand(ctx.cwd);
-      if (params.role === "verifier" && params.ok === true) {
+      if (params.ok === true && configuredCheck) {
         const checkCommit = task.check?.commit ? await canonicaliseStoredCommit(ctx, task.check.commit, task) : null;
         const gap = checkRequirement(task, ctx.cwd, canonicalCommit, checkCommit);
         if (gap)
           return textResult(
-            `Refused: ${ctx.cwd} configures check "${configuredCheck}" and task "${params.taskId}" has ${gap}. Run runCheck("${params.taskId}") in the tree where ${canonicalCommit} is checked out (runCheck defaults to the recorded lane), then record the approval.`,
-            { taskId: params.taskId, role: params.role, commit: canonicalCommit },
+            `Refused: ${ctx.cwd} configures check "${configuredCheck}" and task "${params.taskId}" has ${gap}. Run runCheck("${params.taskId}") in the tree where ${canonicalCommit} is checked out (runCheck defaults to the recorded lane), then record the review.`,
+            { taskId: params.taskId, commit: canonicalCommit },
           );
       }
+      const review: ReviewVerdict = {
+        commit: canonicalCommit,
+        ok: params.ok,
+        reviewerSessionId: reviewerSession,
+        at: new Date().toISOString(),
+        ...(typeof params.summary === "string" && params.summary.trim() ? { summary: params.summary.trim().slice(0, 500) } : {}),
+      };
       await updateTask(
         ctx.cwd,
         params.taskId,
         (t) => {
-          t.approvals = t.approvals.filter((a) => a.role !== params.role);
-          // The session id is the receipt: the merge gate re-reads that session's terminal result
-          // instead of trusting this self-reported approval.
-          t.approvals.push({ role: params.role, commit: canonicalCommit, ok: params.ok, sessionTaskId: newest.taskId });
+          t.review = review;
         },
-        // A live session settles in this same commit; a terminal one already holds its matching
-        // verdict and is left alone (an idempotent re-record adds no signal).
-        verdict.state === "live"
-          ? { settleSession: { taskId: newest.taskId, value: { role: params.role, close: "completed", commit: canonicalCommit, ok: params.ok } } }
-          : {},
+        {
+          event: {
+            kind: params.ok ? "review-pass" : "review-fail",
+            commit: canonicalCommit,
+            note: `reviewerSession=${reviewerSession}`,
+          },
+        },
       );
-      // The next call in a real flow is usually the gate, so wait for the receipt this commit
-      // just produced instead of leaving the caller to race the scheduler. A wait that times out
-      // still leaves the approval recorded and the gate fail-closed, and says so in the result.
-      let receiptNote = "";
-      if (verdict.state === "live") {
-        const settled = await waitForSessionTerminal(ctx.cwd, newest.taskId, APPROVAL_WAIT_MS);
-        receiptNote = unsettledReceiptNote(settled, APPROVAL_WAIT_MS);
-      }
-      const sessionNote =
-        params.role === "verifier" && params.ok === true && !configuredCheck
-          ? ` This approval rests on the recorded role session because no check is configured for this scope.`
-          : "";
       return textResult(
-        `Recorded ${params.role} approval for "${params.taskId}" at ${canonicalCommit}: ok=${params.ok}.${sessionNote}${receiptNote ? ` ${receiptNote}` : ""}`,
-        { taskId: params.taskId, role: params.role, commit: canonicalCommit, ok: params.ok },
+        `Recorded cold review for "${params.taskId}" at ${canonicalCommit}: ok=${params.ok} (reviewer session ${reviewerSession}).`,
+        { taskId: params.taskId, commit: canonicalCommit, ok: params.ok, reviewerSessionId: reviewerSession },
       );
     },
   }));
@@ -2378,58 +2050,32 @@ export default function factory(pi: ExtensionAPI): void {
             : `Task "${params.taskId}" merged. Resources were not released.`,
         );
       else notes.push(`Unknown task "${params.taskId}".`);
-      // A terminal task normally closed its sessions when it settled, but one that is still live
-      // here is closed in the cleanup commit; a non-terminal task's sessions are left alone. The
-      // close carries no verdict: cleanup releases resources, and only recordApproval records a
-      // role's commit and ok, so a closed session cannot back an approval.
-      const straySessions: { taskId: number; value: { role: string; close: "completed" | "aborted"; commit?: string; ok?: boolean; reason?: string } }[] = [];
-      if (task && (task.status === "merged" || task.status === "abandoned")) {
-        for (const session of task.sessions) {
-          const record = await readSession(ctx.cwd, session.taskId);
-          if (!record || classifySession(record).state !== "live") continue;
-          straySessions.push({
-            taskId: session.taskId,
-            value:
-              task.status === "merged"
-                ? { role: session.role, close: "completed" }
-                : { role: session.role, close: "aborted", reason: "task abandoned" },
-          });
-        }
-      }
       // The ledger keeps the lane record with the truth: removed only once the path is gone, dead
       // (incomplete) when it survived removal. The recorded lane still points at the path, so a
       // later runCheck refuses instead of silently measuring the scope dir.
-      if (task && (target || straySessions.length)) {
-        let event: { kind: string; commit?: string | null; note: string } | undefined;
-        if (target) {
-          event = released
-            ? {
-                kind: "cleanup",
-                commit: task.commit,
-                note: `lane=${target} tip=${tip ?? "unknown"}${wasPresent ? "" : " already-gone"}`,
-              }
-            : {
-                kind: "cleanup",
-                commit: task.commit,
-                note: `incomplete lane=${target} tip=${tip ?? "unknown"}: ${removal.split("\n").slice(-2).join(" ").slice(0, 200)}`,
-              };
-        }
+      if (task && target) {
+        const event = released
+          ? {
+              kind: "cleanup",
+              commit: task.commit,
+              note: `lane=${target} tip=${tip ?? "unknown"}${wasPresent ? "" : " already-gone"}`,
+            }
+          : {
+              kind: "cleanup",
+              commit: task.commit,
+              note: `incomplete lane=${target} tip=${tip ?? "unknown"}: ${removal.split("\n").slice(-2).join(" ").slice(0, 200)}`,
+            };
         await updateTask(
           ctx.cwd,
           params.taskId,
           (t) => {
-            if (!target || !t.lane || t.lane.path !== target) return;
+            if (!t.lane || t.lane.path !== target) return;
             t.lane = { ...t.lane, state: released ? "removed" : "dead", tip, at: new Date().toISOString() };
           },
-          {
-            ...(event ? { event } : {}),
-            ...(straySessions.length ? { settleSession: straySessions } : {}),
-          },
+          { event },
         );
-        if (straySessions.length)
-          notes.push(`Closed ${straySessions.length} live role session${straySessions.length === 1 ? "" : "s"} on the terminal task.`);
       }
-      return textResult(notes.join(" "), { taskId: params.taskId, lane: target, removed, closedSessions: straySessions.length });
+      return textResult(notes.join(" "), { taskId: params.taskId, lane: target, removed });
     },
   }));
 
@@ -2590,12 +2236,15 @@ export default function factory(pi: ExtensionAPI): void {
             }
           }
           const base = t.baseBranch ? `, base ${t.baseBranch}` : "";
+          const reviewTag = t.review
+            ? `, review ${t.review.ok ? "ok" : "fail"}@${t.review.commit.slice(0, 7)} (${t.review.reviewerSessionId})`
+            : "";
           emit(
             ctx,
-            `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}, dispatched: ${taskRoles(t).length ? taskRoles(t).join(", ") : "none"}, ${
+            `${id}: ${t.status}, ${t.size ?? "no verdict"}, ${t.commit ? t.commit.slice(0, 7) : "no commit"}${reviewTag}, ${
               t.status === "merged" || t.status === "abandoned"
                 ? "closed"
-                : `missing: ${(await missingApprovals(id, t, ctx.cwd, ctx)).join(", ") || "none"}`
+                : `missing: ${(await missingRequirements(id, t, ctx.cwd, ctx)).join(", ") || "none"}`
             }${lane}${base}`,
           );
         }
@@ -2802,8 +2451,8 @@ async function createFactory(
   emit(
     ctx,
     facts.check
-      ? `Check recorded: ${facts.check}. A verifier approval now needs a passing runCheck at that exact commit.`
-      : `No check found (no scripts/prove.sh, no package.json test script), so the verifier gate stays on the recorded role session.`,
+      ? `Check recorded: ${facts.check}. The merge gate now requires a passing runCheck at the reviewed commit.`
+      : `No check found (no scripts/prove.sh, no package.json test script), so the merge gate rests on the cold review verdict.`,
   );
   if (facts.check && rangeWiring) {
     if (rangeWiring.action === "appended" || rangeWiring.action === "replaced")
