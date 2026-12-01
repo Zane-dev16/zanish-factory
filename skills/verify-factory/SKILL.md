@@ -142,12 +142,13 @@ deterministic handler.
   fallback (`No factory found in this directory.` / `Run /setup-factory to create one.`).
 - Status/tasks: run `/factory status` and `/factory tasks`. Never run bare `/factory` inside a
   configured workspace unless you intend to toggle mode off.
-- Setup: `/setup-factory` writes `.pi/factory.json`, adds `.pi/` to `.gitignore`, wires
-  `core.hooksPath`, records identity and `commitScopes`, and sends the task-zero brief with
-  `triggerTurn: true`. Running `/setup-factory` a second time **updates the existing factory in
-  place** (repairing hooks, `.gitignore`, identity, `commitScopes`, and check) rather than
-  refusing. Drive setup via the harness or an isolated temp repo, not as an unisolated smoke
-  test in a live workspace.
+- Setup: `/setup-factory` writes `.pi/factory.json`, adds `.pi/` to `.git/info/exclude`
+  (leaving the tracked `.gitignore` untouched and `git status` clean), wires `core.hooksPath`,
+  records the effective git identity (local falling back to global) and `commitScopes`, and
+  sends the task-zero brief with `triggerTurn: true`. Running `/setup-factory` a second time
+  **updates the existing factory in place** (repairing hooks, the `.git/info/exclude` entry,
+  identity, `commitScopes`, and check) rather than refusing. Drive setup via the harness or an
+  isolated temp repo, not as an unisolated smoke test in a live workspace.
 
 ### Rung 2 — Targeted checks (~5–30 s)
 

@@ -165,8 +165,8 @@ function configPath(cwd: string): string {
   return path.join(cwd, CONFIG_REL);
 }
 
-// The recorded identity is read from the repo's git config once at setup time; the commit
-// guard later compares git config and every commit against that one recorded value.
+// Repo-local config only: used for settings that must describe this repo (core.hooksPath),
+// never for the identity a commit will carry.
 function gitConfigValue(cwd: string, key: string): string {
   try {
     return execFileSync("git", ["-C", cwd, "config", "--local", key], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -175,9 +175,23 @@ function gitConfigValue(cwd: string, key: string): string {
   }
 }
 
+// Effective config (local, falling back to global/system) is exactly what a commit in this
+// repo would carry and what scripts/commit-guard.mjs reads. Outside a git work tree `git
+// config` would still surface the host's global identity, so a non-git directory reads nothing.
+function gitEffectiveConfigValue(cwd: string, key: string): string {
+  if (!isGitRepo(cwd)) return "";
+  try {
+    return execFileSync("git", ["-C", cwd, "config", key], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  } catch {
+    return "";
+  }
+}
+
+// The recorded identity is read from the repo's effective git config once at setup time; the
+// commit guard later compares git config and every commit against that one recorded value.
 function recordedIdentity(cwd: string): { name: string; email: string } | null {
-  const name = gitConfigValue(cwd, "user.name");
-  const email = gitConfigValue(cwd, "user.email");
+  const name = gitEffectiveConfigValue(cwd, "user.name");
+  const email = gitEffectiveConfigValue(cwd, "user.email");
   return name && email ? { name, email } : null;
 }
 
@@ -2615,10 +2629,47 @@ export default function factory(pi: ExtensionAPI): void {
 }
 
 /**
- * Ensure `.pi/` is ignored in the target git repository's `.gitignore`, so factory state
- * (config, durable sqlite ledger, plans, worktrees, verification skills, evidence) cannot be
- * accidentally committed via `git add -A`. Never modifies `.gitignore` when `.pi` or `.pi/`
- * is already ignored there.
+ * The rule that already ignores `.pi/`, across the tracked `.gitignore`, the shared
+ * `.git/info/exclude`, and any global excludes file; `check-ignore` works before `.pi/` exists.
+ * Returns the matching source (absolute when possible) or null when no rule matches.
+ * @param {string} toplevel @returns {string | null}
+ */
+function ignoredByRule(toplevel: string): string | null {
+  let out: string;
+  try {
+    out = execFileSync("git", ["-C", toplevel, "check-ignore", "-v", "--", ".pi/"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    return null; // exit 1 (not ignored) or a git error: no matching rule to report
+  }
+  const rule = (out.split(/\r?\n/)[0] ?? "").split("\t")[0] ?? "";
+  const m = /^(.*?):(\d+):(.*)$/.exec(rule);
+  if (!m) return null;
+  const source = path.isAbsolute(m[1]) ? m[1] : path.resolve(toplevel, m[1]);
+  return `${source}:${m[2]}:${m[3]}`;
+}
+
+/**
+ * The shared gitdir's exclude file, before or inside a linked worktree. Older git versions
+ * return a path relative to scopeDir, so relative output is resolved there.
+ * @param {string} scopeDir @returns {string}
+ */
+function gitExcludePath(scopeDir: string): string {
+  const out = execFileSync("git", ["-C", scopeDir, "rev-parse", "--git-path", "info/exclude"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  return path.isAbsolute(out) ? out : path.resolve(scopeDir, out);
+}
+
+/**
+ * Ensure `.pi/` is ignored for the target git repository via `.git/info/exclude` (shared with
+ * linked worktrees), so factory state (config, durable sqlite ledger, plans, worktrees,
+ * verification skills, evidence) cannot be accidentally committed via `git add -A` while the
+ * tracked `.gitignore` and the working tree stay clean. When git already ignores `.pi/` through
+ * any rule (tracked `.gitignore`, exclude file, global excludes), nothing is written.
  * @param {string} scopeDir @returns {GitignoreOutcome}
  */
 function ensurePiGitignored(scopeDir: string): GitignoreOutcome {
@@ -2631,20 +2682,32 @@ function ensurePiGitignored(scopeDir: string): GitignoreOutcome {
   } catch {
     return { status: "skipped", reason: "not a git repo" };
   }
-  const gitignorePath = path.join(toplevel, ".gitignore");
+  const existingRule = ignoredByRule(toplevel);
+  if (existingRule) return { status: "present", reason: existingRule };
+  let excludePath: string;
+  try {
+    excludePath = gitExcludePath(scopeDir);
+  } catch (e: any) {
+    return { status: "skipped", reason: `cannot resolve .git/info/exclude (${e?.message ?? "git error"})` };
+  }
   let existing = "";
   try {
-    existing = fs.readFileSync(gitignorePath, "utf8");
+    existing = fs.readFileSync(excludePath, "utf8");
   } catch (e: any) {
-    if (e?.code !== "ENOENT") return { status: "skipped", reason: `unreadable .gitignore (${e?.message ?? "error"})` };
+    if (e?.code !== "ENOENT") return { status: "skipped", reason: `unreadable .git/info/exclude (${e?.message ?? "error"})` };
   }
   const lines = existing.split(/\r?\n/).map((line) => line.trim());
   if (lines.some((line) => line === ".pi" || line === ".pi/" || line === "/.pi" || line === "/.pi/")) {
-    return { status: "present", reason: gitignorePath };
+    return { status: "present", reason: excludePath };
   }
   const sep = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-  fs.writeFileSync(gitignorePath, `${existing}${sep}.pi/\n`);
-  return { status: "added", reason: gitignorePath };
+  try {
+    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+    fs.writeFileSync(excludePath, `${existing}${sep}.pi/\n`);
+  } catch (e: any) {
+    return { status: "skipped", reason: `cannot write ${excludePath} (${e?.message ?? "error"})` };
+  }
+  return { status: "added", reason: excludePath };
 }
 
 /**
@@ -2674,7 +2737,7 @@ async function createFactory(
   } else {
     emit(
       ctx,
-      'No identity recorded: set git config user.name "..." and git config user.email "..." in this repo, then re-run /setup-factory to record it.',
+      'No identity recorded: set git config user.name "..." and git config user.email "..." (local or global), then re-run /setup-factory to record it.',
     );
   }
 
@@ -2824,45 +2887,45 @@ async function updateFactory(
   const recordedName = typeof config?.identity?.name === "string" ? config.identity.name.trim() : "";
   const recordedEmail = typeof config?.identity?.email === "string" ? config.identity.email.trim() : "";
   const recordedComplete = recordedName !== "" && recordedEmail !== "";
-  const localName = gitConfigValue(scopeDir, "user.name");
-  const localEmail = gitConfigValue(scopeDir, "user.email");
-  const localComplete = localName !== "" && localEmail !== "";
+  const gitName = gitEffectiveConfigValue(scopeDir, "user.name");
+  const gitEmail = gitEffectiveConfigValue(scopeDir, "user.email");
+  const gitComplete = gitName !== "" && gitEmail !== "";
   if (recordedComplete) {
-    if (localComplete && (localName !== recordedName || localEmail !== recordedEmail)) {
+    if (gitComplete && (gitName !== recordedName || gitEmail !== recordedEmail)) {
       let replace = false;
       if (ctx.hasUI) {
         const yes = await ctx.ui.confirm(
-          `Replace the recorded identity ${recordedName} <${recordedEmail}> with git config ${localName} <${localEmail}>?`,
+          `Replace the recorded identity ${recordedName} <${recordedEmail}> with git config ${gitName} <${gitEmail}>?`,
           "The recorded identity is what the commit guard checks every commit against, so a replacement changes what commits must carry.",
         );
         replace = yes === true;
       }
       if (replace) {
-        config.identity = { name: localName, email: localEmail };
+        config.identity = { name: gitName, email: gitEmail };
         changed.push("identity");
-        emit(ctx, `Identity: ${localName} <${localEmail}> (replaced the recorded value after confirmation)`);
+        emit(ctx, `Identity: ${gitName} <${gitEmail}> (replaced the recorded value after confirmation)`);
       } else {
         unchanged.push("identity");
         emit(ctx, `Identity: ${recordedName} <${recordedEmail}> (unchanged)`);
         human.push(
-          `git config identity ${localName} <${localEmail}> differs from the recorded identity; the recorded value was kept. Re-run /setup-factory and confirm to replace it, or align git config.`,
+          `git config identity ${gitName} <${gitEmail}> differs from the recorded identity; the recorded value was kept. Re-run /setup-factory and confirm to replace it, or align git config.`,
         );
       }
     } else {
       unchanged.push("identity");
       emit(ctx, `Identity: ${recordedName} <${recordedEmail}> (unchanged)`);
-      if (!localComplete)
-        human.push("git config user.name/email are missing; set them and re-run /setup-factory if the recorded identity should change.");
+      if (!gitComplete)
+        human.push("no git identity is set (local, global, or system); set it and re-run /setup-factory if the recorded identity should change.");
     }
-  } else if (localComplete) {
-    config.identity = { name: localName, email: localEmail };
+  } else if (gitComplete) {
+    config.identity = { name: gitName, email: gitEmail };
     changed.push("identity");
-    emit(ctx, `Identity: ${localName} <${localEmail}>`);
+    emit(ctx, `Identity: ${gitName} <${gitEmail}>`);
   } else {
     unchanged.push("identity");
     emit(
       ctx,
-      'No identity recorded: set git config user.name "..." and git config user.email "..." in this repo, then re-run /setup-factory to record it.',
+      'No identity recorded: set git config user.name "..." and git config user.email "..." (local or global), then re-run /setup-factory to record it.',
     );
     human.push("no identity is recorded and git config has none; set both, then re-run /setup-factory.");
   }
