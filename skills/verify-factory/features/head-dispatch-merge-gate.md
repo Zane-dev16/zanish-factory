@@ -40,7 +40,7 @@ Preconditions:
 
 - Configured factory (`.pi/factory.json` present).
 - Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including the behavioral
-  tool gate of 578+ passing cases; 3 clean-clone skips on an unconfigured clone).
+  tool gate of 629+ passing cases; 3 clean-clone skips on an unconfigured clone).
 
 - **Dispatch.** Send the request as a normal message. The head prompt contains scope dir, config
   JSON, agreed roles, and the mechanics paragraph.
@@ -74,8 +74,10 @@ Preconditions:
 - `gh` needs auth and a clean gate; do not merge on a red `verify-factory.sh`.
 - A child that cannot spawn via nested `executeTool` prints the direct-launch handoff and exact
   brief text. That is the launch path working, not failing.
-- Short vs full SHA mismatch: `runCheck` stores the full 40-char SHA from `git rev-parse HEAD`
-  (while printing the 7-char prefix), whereas `setStatus`, `recordApproval`, and `canMerge`
-  compare commit strings literally. Passing a 7-char short SHA causes `has no passing check at
-  <short>` and `approval is stale at <full> vs <short>` loops; use the full 40-char SHA until
-  the engine canonicalizes commit SHAs.
+- Short vs full SHA canonicalization: `setStatus`, `runCheck`, `recordApproval`, and `canMerge`
+  canonicalize short commit SHAs to full 40-char SHAs via `git rev-parse`, so passing a 7-char
+  short SHA on `setStatus`/`recordApproval` matches `runCheck`'s full SHA without stale-approval
+  loops.
+- Same-turn batching race: do not batch `canMerge` in the same parallel tool-call turn as the
+  final `recordApproval`; `canMerge` can execute before the approval commit lands and return a
+  transient "lacks approval" refusal until called in the next turn.

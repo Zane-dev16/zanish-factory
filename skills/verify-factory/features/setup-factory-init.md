@@ -49,6 +49,14 @@ Preconditions:
 
 ## Gotchas
 
+- Identity detection reads **repo-local** git config (`git config --local user.name` /
+  `user.email`), not global `~/.gitconfig`. On a fresh clone with only global git identity set,
+  `/setup-factory` reports `No identity recorded: set git config user.name "..." and git config
+  user.email "..." in this repo, then re-run /setup-factory to record it.` and omits `identity`
+  from `.pi/factory.json` until local git config is set and `/setup-factory` is re-run.
+- `.gitignore` modification: when `.pi/` is not already ignored in the target repo,
+  `/setup-factory` appends `.pi/` to tracked `.gitignore`, leaving `M .gitignore` in the working
+  tree until committed or ignored locally.
 - Running `/setup-factory` twice does NOT refuse: it updates the existing factory in place
   (repairing hooks, `.gitignore`, identity, `commitScopes`, and check without touching existing
   roles/tasks). Delete `.pi` or use a fresh temp dir when testing fresh creation.

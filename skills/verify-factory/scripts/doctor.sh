@@ -36,7 +36,7 @@ if [ -f "$VERIFY" ]; then
   GATE_OUT="$(bash "$VERIFY" 2>&1)"
   GATE_RC=$?
   printf '%s\n' "$GATE_OUT" | grep -E '^(FAIL|XFAIL|SKIP):' || true
-  printf '%s\n' "$GATE_OUT" | tail -n 5
+  printf '%s\n' "$GATE_OUT" | grep -vE '^(FAIL|XFAIL|SKIP):' | tail -n 5
   if [ "$GATE_RC" -eq 0 ]; then
     echo "ok: verify script passed"
   else

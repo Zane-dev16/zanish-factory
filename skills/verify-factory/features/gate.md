@@ -9,7 +9,7 @@ bash script that checks every invariant and exits 0 only when nothing failed. It
 - model-only subagent handoff regression check:
   `skills/verify-factory/scripts/check-model-only-handoff.mjs` (runs in the gate and fails
   hard on any regression after commit `8acc6e0`);
-- the behavioral tool gate: `scripts/verify-tools.mjs` (see `tool-harness.md`, 595+ assertions).
+- the behavioral tool gate: `scripts/verify-tools.mjs` (see `tool-harness.md`, 629+ assertions).
 
 There is no `npm test` and no `node --test` suite. This script is the suite.
 

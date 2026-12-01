@@ -30,7 +30,7 @@ Preconditions:
   `skills/verify-factory/scripts/doctor.sh` prints
   `warn: fixture repo unreachable (offline or no auth); skipping live check` when unavailable,
   and the live part is then `verified-unreachable`, not failing.
-- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including 578+ behavioral
+- Gate green: `bash scripts/verify-factory.sh` exits 0 with `0 failed` (including 629+ behavioral
   cases; 3 clean-clone skips on an unconfigured clone).
 
 - **Clone.** Run `gh repo clone Zane-dev16/factory-verify-fixture` (SSH) into a temp dir, then
@@ -48,8 +48,12 @@ Preconditions:
 - **Merge.** Perform the merge into the base branch, then call `mergeTask(taskId)`. It refuses
   while the commit is not on the base branch and returns `meets the merge gate at <sha>` once it
   is.
+- **Cleanup.** Call `cleanupTask(taskId)` with no path. Confirm `git worktree list` drops the
+  lane, `git branch -a` drops `factory/<id>` and `remotes/origin/factory/<id>`, and
+  `git ls-remote origin` no longer lists `refs/heads/factory/<id>`.
 - **Proof.** Save clone log, the repo's own test output, `git worktree list`, `/factory tasks`,
-  `gh pr status`, and gate output under `.pi/factory/verify/<UTC-stamp>/real-repo-fixture/`.
+  `gh pr status`, `git ls-remote origin`, and gate output under
+  `.pi/factory/verify/<UTC-stamp>/real-repo-fixture/`.
 
 ## Gotchas
 

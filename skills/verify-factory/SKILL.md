@@ -114,9 +114,9 @@ from this skill directory). Read-only preflight that checks:
 
 - `node` version, current `HEAD` and branch, and `extensions/factory.ts` present;
 - `core.hooksPath` and `node scripts/commit-guard.mjs --hooks` status;
-- `bash scripts/verify-factory.sh` result (on a wired configured workspace: 158+ static checks
-  and 578+ behavioral cases; on an unconfigured clean clone: 3 honest clean-clone `SKIP` lines
-  plus the full behavioral suite);
+- `bash scripts/verify-factory.sh` result (on a wired configured workspace: 162+ static checks
+  and 629+ behavioral cases; on an unconfigured clean clone: 3 honest clean-clone `SKIP` lines
+  plus the full static + behavioral suite);
 - `git worktree list` for stray worktrees;
 - optional `gh` auth and `Zane-dev16/factory-verify-fixture` visibility (warn-only:
   `warn: fixture repo unreachable` means the live round trip is unavailable, not that the
@@ -193,7 +193,8 @@ check, and `scripts/verify-tools.mjs`. Serialize runs because the shell script w
   architecture work, and a passing `runCheck` when a check is configured).
 - **Verifier dispatch:** `launchAgent` for role `verifier` prepends `Verification skill: <path>.
   Read it and follow its Launch, Doctor, Drive, Evidence, and Cleanup steps against this task.
-  A passing configured check is not verification by itself.`
+  Resolve skill-relative paths such as features/*.md against the skill directory (<skill-dir>),
+  never against the task lane. A passing configured check is not verification by itself.`
 - **Live TUI:** `herdr pane split`, `herdr agent start --kind pi`, `herdr agent prompt`,
   `herdr agent wait`, `herdr agent read` (or `herdr pane read`).
 - **Known-good baseline:** archive `HEAD` into a temp enclosing repo with `.pi/factory.json`,
@@ -238,8 +239,9 @@ Report feature ID and entry point with each artifact, and confirm evidence survi
 ## Cleanup
 
 - Kill only what you started; never kill by process name. Close any herdr panes you opened.
-- Call `cleanupTask(taskId)` to remove a recorded lane; use `git worktree remove <path> --force`
-  only for a lane you created by hand in a simulation. Never remove another task's lane.
+- Call `cleanupTask(taskId)` to remove a recorded lane (and for merged tasks, delete surviving
+  local and `origin` remote lane branches); use `git worktree remove <path> --force` only for a
+  lane you created by hand in a simulation. Never remove another task's lane.
 - Delete temp dirs you created (`/tmp/factory-baseline`, `/tmp/factory-verify-*`,
   `/tmp/pi-verify-*`, `.pi-lens-probe-home/`, and any artifact dirs `verify-tools.mjs` left on
   failure).
