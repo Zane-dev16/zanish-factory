@@ -60,9 +60,7 @@ pi install "$PWD"          # add -l to install for one project only
 
 ### Verify the installation
 
-Do **not** rely on `/factory status` alone — it reports the configured path without opening
-SQLite and exits `0` even if `npm install` was skipped. Prove both package registration and the
-durable store:
+Prove both package registration and the durable store:
 
 ```bash
 pi list                    # lists npm:pi-subagents and your zanish-factory path
@@ -74,17 +72,24 @@ rm -rf "$d"
 # Expected (stdout, exit 0): {"task":null,"events":[]}
 ```
 
-Inside a configured project (after `/setup-factory`), run `/factory tasks` to prove the live
-extension opens the durable store (on current `main`, `/factory tasks` fails if the store cannot
-open; note the `2>&1` because Pi prints slash-command output to **stderr** in `-p` mode):
+Inside any project directory, run `/factory status` to prove the live extension opens the
+durable SQLite store — `/factory status` opens the ledger and exits non-zero in `-p` mode if
+`@earendil-works/pi-durable` is missing or broken (note the `2>&1` because Pi prints
+slash-command output to **stderr** in `-p` mode). Inside a configured project (after
+`/setup-factory`), `/factory tasks` reads the store and lists active tasks (printing any store
+error without setting a non-zero exit code):
 
 ```bash
+pi -p --no-session "/factory status" 2>&1
+# Expected (stderr, exit 0): Factory mode off for <cwd>. Durable store: <cwd>/.pi/factory/durable/factory.sqlite.
+# If @earendil-works/pi-durable is missing (exit 1): Durable store unavailable: @earendil-works/pi-durable is not installed...
+
+# After /setup-factory, inspect the task list:
 pi -p --no-session "/factory tasks" 2>&1
 # Expected (stderr): No factory tasks yet. Durable store: <cwd>/.pi/factory/durable/factory.sqlite.
-# If @earendil-works/pi-durable is missing: Durable store unavailable: @earendil-works/pi-durable is not installed...
 ```
 
-*(Non-zero exit on a broken store from `/factory tasks` requires the current `main`.)*
+*(Non-zero exit on a broken store from `/factory status` requires the current `main`.)*
 
 ## 3. Setup a project
 
@@ -136,6 +141,9 @@ pi -p "/setup-factory" 2>&1
 #   Task zero underway. The head generates the verification skill at <repo>/.pi/skills/verify-*/SKILL.md before anything else.
 
 # 2. Prove the durable store opens for this project
+pi -p --no-session "/factory status" 2>&1
+# Expected (stderr, exit 0):
+#   Factory mode on for <repo>. Durable store: <repo>/.pi/factory/durable/factory.sqlite.
 pi -p --no-session "/factory tasks" 2>&1
 # Expected (stderr):
 #   No factory tasks yet. Durable store: <repo>/.pi/factory/durable/factory.sqlite.
@@ -180,14 +188,14 @@ pi install "$PWD"
 pi list
 d=$(mktemp -d) && node scripts/durable-probe.mjs read "$d" && rm -rf "$d"
 
-# 3. Run the deterministic engine gate (clean clone: 164 static + 600 behavioral assertions, 3 clean-clone SKIPs)
+# 3. Run the deterministic engine gate (all static and behavioral assertions pass; 3 clean-clone SKIPs on an unconfigured clone)
 bash scripts/verify-factory.sh
 
 # 4. Set up your target git repo (ensure git identity is set first)
 cd /path/to/your-repo
 git config user.name && git config user.email
 pi -p "/setup-factory" 2>&1
-pi -p --no-session "/factory tasks" 2>&1
+pi -p --no-session "/factory status" 2>&1
 pi -p -c "Continue with task zero."
 ```
 
@@ -201,7 +209,7 @@ bash scripts/verify-factory.sh
 
 This runs the static contract checks, commit-guard checks (skipping workspace-only hook/range
 checks on an unconfigured clone), and the full deterministic behavioral tool suite
-(`node scripts/verify-tools.mjs`, 600 assertions against temp repos).
+(`node scripts/verify-tools.mjs`; all assertions pass against temp repos).
 
 For a full preflight (runtime, hooks, gate, worktrees, and optional live fixture check) or
 per-feature verification recipes, use the verification skill shipped in this repo at
@@ -217,7 +225,7 @@ Once task zero has generated `.pi/skills/verify-<app>/SKILL.md`, factory mode is
 (toggle anytime with `/factory off` or `/factory on`; avoid bare `/factory` when it is already
 on). Send a normal message describing the change you want. The head records a size verdict,
 opens a lane under `.pi/factory/worktrees/<taskId>`, dispatches a worker and a cold reviewer
-directly via native `subagent` (`agent="delegate"`, `cwd=<lane>`, explicit `skill: false`), runs
+directly via native `subagent` (`agent="delegate"`, `cwd=<lane>`), runs
 the configured check, and merges only when the gate passes.
 
 Inspect task state and lanes anytime with:
@@ -233,7 +241,7 @@ pi -p --no-session "/factory status" 2>&1
 | Symptom | Cause & fix |
 | --- | --- |
 | `Missing prerequisite: the "subagent" tool is not installed` | Run `pi install npm:pi-subagents`, restart Pi, and re-run `/setup-factory`. |
-| `Durable store unavailable: @earendil-works/pi-durable is not installed` | Run `npm install` inside your `zanish-factory` checkout (or `npm install @earendil-works/pi-durable@1.6.0`), then re-check with `node scripts/durable-probe.mjs read "$(mktemp -d)"` or `pi -p --no-session "/factory tasks" 2>&1`. |
+| `Durable store unavailable: @earendil-works/pi-durable is not installed` | Run `npm install` inside your `zanish-factory` checkout (or `npm install @earendil-works/pi-durable@1.6.0`), then re-check with `node scripts/durable-probe.mjs read "$(mktemp -d)"` or `pi -p --no-session "/factory status" 2>&1`. |
 | `/setup-factory` fails on missing identity / `No identity recorded` | Run `git config user.name "..." && git config user.email "..."` in the project repo, confirm with `git config user.name && git config user.email`, then re-run `/setup-factory`. |
 | Merge pauses with `requestHuman` about no git remote / `gh` | Your repo has no GitHub remote or `gh` is unauthenticated. Reply in the same session (`pi -p -c "..."` in print mode) to authorize a local merge into your base branch, or add a GitHub remote and run `gh auth login`. |
 | Slash command in `pi -p` prints nothing when piped | Pi writes slash-command output to **stderr** in print mode; append `2>&1`. |
