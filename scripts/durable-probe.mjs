@@ -40,17 +40,19 @@ if (command === "write") {
     scopeDir,
     taskId,
     (task) => {
-      task.status = "reviewing";
-      task.size = "small";
-      task.why = "durable probe";
-      task.commit = commit;
-      // Deliberately the pre-session approval shape: these rows have no session receipt, so the
-      // probe proves the store survives a crash without claiming the merge gate would accept them.
-      task.approvals = [
-        { role: "reviewer", commit, ok: true },
-        { role: "verifier", commit, ok: true },
-      ];
-      task.check = check;
+    task.status = "reviewing";
+    task.size = "small";
+    task.why = "durable probe";
+    task.commit = commit;
+    task.authorSessionId = "probe-author-session";
+    task.review = {
+      commit,
+      ok: true,
+      reviewerSessionId: "probe-reviewer-session",
+      at: new Date().toISOString(),
+      summary: "probe cold review",
+    };
+    task.check = check;
     },
     { event: { kind: "reviewing", commit } },
   );
@@ -62,16 +64,8 @@ if (command === "write") {
 if (command === "read") {
   const task = await durable.readTask(scopeDir, taskId);
   const ledger = await durable.readLedger(scopeDir);
-  // Role sessions are separate durable tasks; read them too, so a second process proves the
-  // worker records, not just the ids the ledger copied.
-  const store = await durable.storeFor(scopeDir);
-  const sessions = [];
-  for (const session of task?.sessions ?? []) {
-    const record = await store.harness.getTask(session.taskId, store.runtime.context);
-    sessions.push({ ...session, kind: record?.kind, status: record?.state?.status, state: record?.state });
-  }
   process.stdout.write(
-    `${JSON.stringify({ task, events: ledger.events.filter((event) => event.taskId === taskId), sessions })}\n`,
+    `${JSON.stringify({ task, events: ledger.events.filter((event) => event.taskId === taskId) })}\n`,
   );
   await durable.closeStores();
   process.exit(0);

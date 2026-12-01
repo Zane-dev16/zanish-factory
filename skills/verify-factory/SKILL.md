@@ -1,28 +1,23 @@
 ---
 name: verify-factory
-description: Drive and verify the zanish-factory Pi package — its extension commands/tools (/factory, /setup-factory, head dispatch, lanes, merge gate), the shell gate, the commit guard, and the model-only subagent handoff check. Use when proving setup, dispatch, merge gate, cleanup, or any change to extensions/factory.ts, agents/, skills/, or scripts/.
+description: Drive and verify the zanish-factory Pi package — its extension commands/tools (/factory, /setup-factory, direct subagent dispatch, lanes, cold-review merge gate), the shell gate, and the commit guard. Use when proving setup, dispatch, merge gate, cleanup, or any change to extensions/factory.ts, agents/, skills/, or scripts/.
 ---
 
 # Verify zanish-factory
 
 zanish-factory is a Pi package, not a web app. The surface is the Pi extension at
 `extensions/factory.ts` (registered by `package.json` → `pi.extensions`), which adds the
-`/factory` and `/setup-factory` commands and the factory tools (`planVerdict`, `launchAgent`,
-`ensureWorktree`, `runCheck`, `recordApproval`, `canMerge`, `mergeTask`, `cleanupTask`,
-`requestHuman`, `doneForNow`, `setStatus`). There is no server, port, or browser UI. Config is
-cwd-scoped at `.pi/factory.json`, and task state lives in `.pi/factory/durable/factory.sqlite`.
+`/factory` and `/setup-factory` commands and the factory tools (`planVerdict`, `ensureWorktree`,
+`runCheck`, `recordReview`, `canMerge`, `mergeTask`, `cleanupTask`, `requestHuman`, `doneForNow`,
+`setStatus`). There is no server, port, or browser UI. Config is cwd-scoped at `.pi/factory.json`,
+and task state lives in `.pi/factory/durable/factory.sqlite`.
 
 What proves it works:
 
 - `scripts/verify-factory.sh` — the whole gate: static contract checks, commit-guard checks,
-  the model-only subagent handoff regression check, and the behavioral tool gate. Exit 0 only
-  when nothing failed.
+  and the behavioral tool gate. Exit 0 only when nothing failed.
 - `scripts/verify-tools.mjs` — deterministic dummy-repo E2E: imports the real extension with a
   stub `ctx` and calls the real tool handlers. ~1 min. No model in the loop.
-- `skills/verify-factory/scripts/check-model-only-handoff.mjs` — regression check proving
-  `launchAgent` emits a direct-launch handoff matching `pi-subagents` 0.90.0 (`options={"skill":...}`,
-  `cwd`, commit protocol, and role brief — and never misreports `pi-subagents` as missing) when
-  `subagent` is registered with `exposure: "model-only"`.
 - `skills/verify-factory/scripts/doctor.sh` — read-only preflight across extension, gate,
   hooks, worktrees, and optional fixture repo reachability.
 - `scripts/check-commits.sh [repo]` — hook wiring plus `base..HEAD` range re-validation.
@@ -152,15 +147,6 @@ deterministic handler.
 
 ### Rung 2 — Targeted checks (~5–30 s)
 
-- Model-only subagent handoff regression check:
-  ```bash
-  node skills/verify-factory/scripts/check-model-only-handoff.mjs
-  ```
-  Proves that when `pi-subagents` IS registered (`pi.getAllTools()` contains `subagent`) and
-  nested `ctx.executeTool("subagent", ...)` fails with Pi's `"Tool subagent not found"`
-  (because `subagent` is `exposure: "model-only"`), `launchAgent` returns a direct-launch
-  handoff with the composed role brief and explicit `skill=...` value instead of falsely
-  claiming `pi-subagents` is missing.
 - Behavioral tool harness:
   ```bash
   node scripts/verify-tools.mjs
@@ -175,27 +161,26 @@ deterministic handler.
 bash scripts/verify-factory.sh
 ```
 
-Runs static contract checks, commit-guard checks, the model-only subagent handoff regression
-check, and `scripts/verify-tools.mjs`. Serialize runs because the shell script writes fixed
-`/tmp/factory-*.log` paths; `verify-tools.mjs` itself is parallel-safe (`mkdtemp` per case).
+Runs static contract checks, commit-guard checks, and `scripts/verify-tools.mjs`. Serialize runs
+because the shell script writes fixed `/tmp/factory-*.log` paths; `verify-tools.mjs` itself is
+parallel-safe (`mkdtemp` per case).
 
 ### Rung 4 — Live flows & known-good baseline
 
 - **Head dispatch:** send a request as a normal message after `/factory` turns mode on
   (`/factory` takes no request argument). Head prompt injects scope dir, config JSON, agreed
-  roles, and tool mechanics.
+  roles, direct native `subagent` dispatch (`agent="delegate"`, `cwd=<lane>`, explicit
+  `options.skill`), and tool mechanics.
 - **Lanes:** `ensureWorktree(taskId)` opens `.pi/factory/worktrees/<taskId>` on branch
   `factory/<taskId>`. Confirm with `git worktree list` and `/factory tasks` (`lane present at
-  ...`, `lane missing at ...`, or `lane removed at ...` plus `dispatched: ...`).
-- **Merge gate:** `canMerge` blocks paused/abandoned/merged, missing size verdict, undispatched
-  builder, unresolved blocker, stale approvals, and any approval gap on the exact commit.
-  Refusals carry `(dispatched: <roles|none>)` plus a `Next: ...` repair call. Reviewer and
-  verifier approvals are always required (plus docs-updater and a per-task plan for
-  architecture work, and a passing `runCheck` when a check is configured).
-- **Verifier dispatch:** `launchAgent` for role `verifier` prepends `Verification skill: <path>.
-  Read it and follow its Launch, Doctor, Drive, Evidence, and Cleanup steps against this task.
-  Resolve skill-relative paths such as features/*.md against the skill directory (<skill-dir>),
-  never against the task lane. A passing configured check is not verification by itself.`
+  ...`, `lane missing at ...`, or `lane removed at ...`).
+- **Merge gate:** `canMerge` blocks paused/abandoned/merged, missing size verdict, missing
+  per-task plan on `architecture`, missing/stale/failing `runCheck`, unresolved blocker, and
+  missing, stale, failing, or author-session `recordReview` verdicts on the exact commit.
+- **Cold reviewer dispatch:** pass `.pi/skills/verify-<app>/SKILL.md` (and its skill directory,
+  the parent of `SKILL.md`, for skill-relative files like `features/*.md`) to the fresh cold
+  reviewer subagent (`options={ skill: false }`). The cold reviewer runs verification + Standards
+  + Spec and records its verdict with `recordReview`.
 - **Live TUI:** `herdr pane split`, `herdr agent start --kind pi`, `herdr agent prompt`,
   `herdr agent wait`, `herdr agent read` (or `herdr pane read`).
 - **Known-good baseline:** archive `HEAD` into a temp enclosing repo with `.pi/factory.json`,
@@ -211,8 +196,8 @@ Per-feature drive recipes and end states live in `features/`:
 - `features/factory-mode.md` — `/factory`, durable task state, lanes, approvals, and merge gate.
 - `features/setup-factory-init.md` — `/setup-factory` scan, config write, update-in-place mode.
 - `features/factory-fallback.md` — no-config two-line pointer vs `/factory status`.
-- `features/head-dispatch-merge-gate.md` — head prompt, `launchAgent` handoff, lanes, `canMerge`,
-  and `mergeTask`.
+- `features/head-dispatch-merge-gate.md` — head prompt, direct subagent dispatch, lanes,
+  `canMerge`, and `mergeTask`.
 - `features/pause-stop-cleanup.md` — pause vs stop (`abandoned`) vs `cleanupTask`.
 - `features/real-repo-fixture.md` — live round trip on `Zane-dev16/factory-verify-fixture`.
 
@@ -254,7 +239,3 @@ Report feature ID and entry point with each artifact, and confirm evidence survi
 ## Helpers
 
 - `scripts/doctor.sh` — read-only preflight. Run: `bash skills/verify-factory/scripts/doctor.sh`.
-- `scripts/check-model-only-handoff.mjs` — regression check proving `launchAgent` hands off a
-  direct launch (and does not falsely claim `pi-subagents` is missing) when `subagent` is
-  registered as `model-only`. Run:
-  `node skills/verify-factory/scripts/check-model-only-handoff.mjs [package-root]`.

@@ -69,7 +69,7 @@ async function loadRuntime(): Promise<DurableRuntime> {
     const durableModule = durable as any;
     const definitions = defineFactoryDefinitions(durableModule);
     const registry = durableModule.createRegistry();
-    registry.install({ name: "factory", tasks: [definitions.task, definitions.role] });
+    registry.install({ name: "factory", tasks: [definitions.task] });
     return {
       durable: durableModule,
       sqlite: sqlite as any,
