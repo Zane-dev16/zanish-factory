@@ -3100,6 +3100,23 @@ test("the commit protocol is not registered in pi.skills", () => {
   record(skills.length >= 1, "pi.skills still registers the shared role skills", String(skills.length));
 });
 
+test("peerDependencies name only the three host-provided packages", () => {
+  const pkg = readJson(new URL("../package.json", import.meta.url));
+  const peers = Object.keys(pkg?.peerDependencies ?? {}).sort();
+  record(
+    JSON.stringify(peers) === JSON.stringify(["@earendil-works/pi-ai", "@earendil-works/pi-coding-agent", "typebox"]),
+    "peerDependencies list the three host-provided packages",
+    JSON.stringify(peers),
+  );
+  record(!peers.includes("@earendil-works/pi-agent-core"), "pi-agent-core is not a peer dependency", JSON.stringify(peers));
+  record(!peers.includes("@earendil-works/pi-tui"), "pi-tui is not a peer dependency", JSON.stringify(peers));
+  record(
+    pkg?.dependencies?.["@earendil-works/pi-durable"] === "1.6.0",
+    "pi-durable stays the one declared runtime dependency",
+    JSON.stringify(pkg?.dependencies),
+  );
+});
+
 // Guard fixtures: real temp git repos checked by the real guard. Identity in these repos is
 // the recorded factory identity: git config and the seeded .pi/factory.json carry the same
 // neutral test identity, so any other config or commit identity is a plain mismatch.
