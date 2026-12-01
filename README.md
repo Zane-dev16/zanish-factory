@@ -114,3 +114,7 @@ Inspect task state and lanes anytime with:
 
 For engine internals — authority split, durable task state, lane recovery, `commitScopes`, version
 pin, and acceptance evidence — see [`docs/durable.md`](docs/durable.md).
+
+## Licence
+
+MIT. See [`LICENSE`](LICENSE).

@@ -2,6 +2,7 @@
   "name": "zanish-factory",
   "version": "0.1.0",
   "description": "Autonomous software workspace operated through Pi.",
+  "license": "MIT",
   "type": "module",
   "pi": {
     "extensions": ["./extensions/factory.ts"],
