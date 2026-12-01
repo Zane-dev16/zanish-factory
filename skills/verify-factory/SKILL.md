@@ -169,8 +169,8 @@ parallel-safe (`mkdtemp` per case).
 
 - **Head dispatch:** send a request as a normal message after `/factory` turns mode on
   (`/factory` takes no request argument). Head prompt injects scope dir, config JSON, agreed
-  roles, direct native `subagent` dispatch (`agent="delegate"`, `cwd=<lane>`, explicit
-  `options.skill`), and tool mechanics.
+  roles, direct native `subagent` dispatch (`agent="delegate"`, `cwd=<lane>`), and tool
+  mechanics.
 - **Lanes:** `ensureWorktree(taskId)` opens `.pi/factory/worktrees/<taskId>` on branch
   `factory/<taskId>`. Confirm with `git worktree list` and `/factory tasks` (`lane present at
   ...`, `lane missing at ...`, or `lane removed at ...`).
@@ -181,7 +181,7 @@ parallel-safe (`mkdtemp` per case).
   passing never covers the other.
 - **Cold reviewer dispatch:** pass `.pi/skills/verify-<app>/SKILL.md` (and its skill directory,
   the parent of `SKILL.md`, for skill-relative files like `features/*.md`) to the fresh cold
-  reviewer subagent (`options={ skill: false }`). Because `pi-subagents`'s `delegate` agent uses
+  reviewer subagent. Because `pi-subagents`'s `delegate` agent uses
   a built-in tool allowlist (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`,
   `contact_supervisor`) without factory extension tools, the reviewer brief instructs the child to
   return one final message with separate `### STANDARDS` (findings citing `file:line`), `### SPEC`

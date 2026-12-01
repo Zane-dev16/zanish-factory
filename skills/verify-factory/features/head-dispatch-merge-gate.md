@@ -6,7 +6,7 @@ mechanics) and merges only through the `canMerge` gate into `mergeTask`.
 ## Sub-features
 
 - `head-prompt` injects scope directory, config JSON, agreed roles, direct native `subagent`
-  dispatch (`agent="delegate"`, `cwd=<lane>`, explicit `options.skill`), and tool mechanics
+  dispatch (`agent="delegate"`, `cwd=<lane>`), and tool mechanics
   (`planVerdict`, `setStatus`, `recordReview`, `runCheck`, `ensureWorktree`, `canMerge`,
   `mergeTask`, `cleanupTask`, `requestHuman`, `doneForNow`). `sendMessage` is not a tool.
 - `head-launch` dispatches workers and cold reviewers directly via native Pi `subagent`. One
@@ -51,7 +51,7 @@ Preconditions:
 
 - **Dispatch.** Send the request as a normal message. The head prompt contains scope dir, config
   JSON, agreed roles, direct native `subagent` dispatch (`agent="delegate"`, `async=false`,
-  `cwd=<lane>`, explicit `options.skill`), and the mechanics paragraph.
+  `cwd=<lane>`), and the mechanics paragraph.
 - **Lane.** Call `ensureWorktree(taskId)`. Expect
   `Lane created for "<id>" at <scope>/.pi/factory/worktrees/<id> from <base> on branch factory/<id> (tip <sha>, event-N). Work there; runCheck defaults to it.`
   Then `git worktree list` shows the lane and `/factory tasks` shows `lane present at ...`.
