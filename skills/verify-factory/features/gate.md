@@ -14,7 +14,6 @@ There is no `npm test` and no `node --test` suite. This script is the suite.
 
 ```bash
 bash scripts/verify-factory.sh
-# scripts/verify.sh execs the same script
 ```
 
 The factory runs the same command as the configured check (`check.command` in

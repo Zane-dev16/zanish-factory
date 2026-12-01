@@ -159,6 +159,7 @@ has "$DURABLE_INDEX" 'taskEventCount' && ok "the event bookmark is counted from 
 
 has "$ROOT/agents/head.md" 'one-way door' && ok "head one-way-door pause present" || no "head one-way-door pause present"
 [ ! -e "$ROOT/agents/evaluator.md" ] && ok "agents/evaluator.md is deleted" || no "agents/evaluator.md is deleted"
+[ ! -e "$ROOT/scripts/verify.sh" ] && ok "scripts/verify.sh alias is deleted" || no "scripts/verify.sh alias is deleted"
 
 has "$EXT" 'requestHuman' && ok "requestHuman tool present" || no "requestHuman tool present"
 has "$EXT" 'doneForNow' && ok "doneForNow tool present" || no "doneForNow tool present"
