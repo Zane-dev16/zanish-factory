@@ -1958,7 +1958,7 @@ export default function factory(pi: ExtensionAPI): void {
         (specParam && !isNonEmptyString(specParam.findings))
       )
         return textResult(
-          `Refused: cold review axes require non-empty findings/evidence: cite file:line for standards, the requirement for spec, or state clean with evidence. Nothing recorded for "${params.taskId}".`,
+          `Refused: approving cold review requires non-empty findings/evidence for both standards and spec. Nothing recorded for "${params.taskId}".`,
           refusalDetails,
         );
       const standards: ReviewAxis | null = standardsParam
