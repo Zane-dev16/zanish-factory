@@ -14,10 +14,15 @@ EXT="$ROOT/extensions/factory.ts"
 [ -f "$ROOT/package.json" ] && ok "package.json exists" || no "package.json exists"
 [ -f "$EXT" ] && ok "extensions/factory.ts exists" || no "extensions/factory.ts exists"
 
-for f in agents/head.md agents/builder.md agents/reviewer.md skills/maintain-factory/SKILL.md skills/addressing-blockers/SKILL.md; do
+for f in agents/head.md agents/builder.md agents/reviewer.md skills/addressing-blockers/SKILL.md; do
   [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
 done
 [ ! -f "$ROOT/agents/verifier.md" ] && ok "agents/verifier.md folded into agents/reviewer.md" || no "agents/verifier.md folded into agents/reviewer.md"
+
+# Dead catalog skills deleted in Wave 2 Cut 1 must stay deleted.
+for f in skills/reuse-first skills/model-the-domain skills/diagnose-fix skills/prototype-variants skills/garden skills/build-the-lever skills/retro skills/maintain-factory; do
+  [ ! -e "$ROOT/$f" ] && ok "$f is deleted" || no "$f is deleted"
+done
 
 has "$EXT" 'registerCommand("factory"' && ok "/factory registered" || no "/factory registered"
 has "$EXT" 'before_agent_start' && ok "mode injects via before_agent_start" || no "mode injects via before_agent_start"
@@ -101,12 +106,11 @@ has "$EXT" 'async function resolveCommit' && ok "setStatus and recordReview reso
 has "$EXT" 'planExists(scopeDir, taskId)' && ok "the plan gate is per task, not per repo" || no "the plan gate is per task, not per repo"
 has "$ROOT/agents/planner.md" '.pi/factory/plan/<taskId>.md' && ok "planner is told the exact plan path" || no "planner is told the exact plan path"
 
-for f in skills/reuse-first/SKILL.md skills/create-verification/SKILL.md; do
+for f in skills/create-verification/SKILL.md; do
   [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
 done
 
 has "$ROOT/agents/builder.md" 'Run and observe' && ok "builder run notes present" || no "builder run notes present"
-has "$ROOT/agents/builder.md" 'reuse-first' && ok "builder reuse-first pointer present" || no "builder reuse-first pointer present"
 
 for f in agents/head.md agents/builder.md agents/reviewer.md; do
   has "$ROOT/$f" 'path:line' && ok "$f small-context pointer" || no "$f small-context pointer"
@@ -120,12 +124,6 @@ done
 has "$ROOT/skills/create-verification/SKILL.md" 'parent of `SKILL.md`' && ok "create-verification resolves skill-relative paths against the skill directory" || no "create-verification resolves skill-relative paths against the skill directory"
 has "$ROOT/agents/head.md" 'parent of `SKILL.md`' && ok "head documents skill-directory path resolution for cold reviewers" || no "head documents skill-directory path resolution for cold reviewers"
 
-for f in skills/diagnose-fix/SKILL.md skills/model-the-domain/SKILL.md; do
-  [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
-done
-
-has "$ROOT/agents/builder.md" 'model-the-domain' && ok "builder shape-first pointer present" || no "builder shape-first pointer present"
-has "$ROOT/agents/builder.md" 'prototype-variants' && ok "builder prototype-variants pointer present" || no "builder prototype-variants pointer present"
 has "$ROOT/agents/reviewer.md" 'named shapes' && ok "reviewer shape check present" || no "reviewer shape check present"
 has "$ROOT/agents/reviewer.md" 'parent of `SKILL.md`' && ok "reviewer resolves verification skill-relative paths against the skill directory" || no "reviewer resolves verification skill-relative paths against the skill directory"
 has "$ROOT/agents/reviewer.md" 'Two-axis' && ok "reviewer two-axis present" || no "reviewer two-axis present"
@@ -159,11 +157,6 @@ has "$ROOT/agents/head.md" 'planner' && ok "head planner trigger present" || no 
 has "$DURABLE_INDEX" 'eventTail' && ok "pause/resume tail renders from the ledger events" || no "pause/resume tail renders from the ledger events"
 has "$DURABLE_INDEX" 'taskEventCount' && ok "the event bookmark is counted from the ledger" || no "the event bookmark is counted from the ledger"
 
-for f in skills/garden/SKILL.md skills/retro/SKILL.md skills/prototype-variants/SKILL.md skills/build-the-lever/SKILL.md; do
-  [ -f "$ROOT/$f" ] && ok "$f exists" || no "$f exists"
-done
-
-[ -f "$ROOT/agents/evaluator.md" ] && ok "agents/evaluator.md exists" || no "agents/evaluator.md exists"
 has "$ROOT/agents/head.md" 'one-way door' && ok "head one-way-door pause present" || no "head one-way-door pause present"
 
 has "$EXT" 'requestHuman' && ok "requestHuman tool present" || no "requestHuman tool present"
