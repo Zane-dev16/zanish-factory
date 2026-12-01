@@ -1680,18 +1680,18 @@ test("setup without a UI records the full flow", async () => {
 
   const config = readConfig(dir);
   record(
-    JSON.stringify(config.flow?.roles) === JSON.stringify(["builder", "reviewer", "planner", "docs-updater", "evaluator"]),
+    JSON.stringify(config.flow?.roles) === JSON.stringify(["builder", "reviewer", "planner", "docs-updater"]),
     "no-UI setup writes the full proposed flow",
     JSON.stringify(config.flow?.roles),
   );
   record(
-    JSON.stringify(config.flow?.optional) === JSON.stringify(["planner", "docs-updater", "evaluator"]),
+    JSON.stringify(config.flow?.optional) === JSON.stringify(["planner", "docs-updater"]),
     "the flow records the optional roles it opted into",
     JSON.stringify(config.flow?.optional),
   );
   record(
     config.scopeDir === dir &&
-      JSON.stringify(config.agents) === JSON.stringify(["head", "builder", "reviewer", "planner", "docs-updater", "evaluator"]),
+      JSON.stringify(config.agents) === JSON.stringify(["head", "builder", "reviewer", "planner", "docs-updater"]),
     "setup keeps scopeDir and agents",
     JSON.stringify({ scopeDir: config.scopeDir, agents: config.agents }),
   );

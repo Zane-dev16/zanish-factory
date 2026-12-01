@@ -575,7 +575,6 @@ function proposeFlow(facts: RepoFacts): FlowProposal {
         : "architecture-sized work needs a plan before builders run",
   });
   if (facts.docs) optional.push({ role: "docs-updater", why: "docs or README exists and will drift" });
-  if (facts.ui) optional.push({ role: "evaluator", why: "UI surface exists, so variants need a judge" });
   const full = [...core, ...optional.map((o) => o.role)];
   return {
     core,

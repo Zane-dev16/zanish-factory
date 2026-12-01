@@ -158,6 +158,7 @@ has "$DURABLE_INDEX" 'eventTail' && ok "pause/resume tail renders from the ledge
 has "$DURABLE_INDEX" 'taskEventCount' && ok "the event bookmark is counted from the ledger" || no "the event bookmark is counted from the ledger"
 
 has "$ROOT/agents/head.md" 'one-way door' && ok "head one-way-door pause present" || no "head one-way-door pause present"
+[ ! -e "$ROOT/agents/evaluator.md" ] && ok "agents/evaluator.md is deleted" || no "agents/evaluator.md is deleted"
 
 has "$EXT" 'requestHuman' && ok "requestHuman tool present" || no "requestHuman tool present"
 has "$EXT" 'doneForNow' && ok "doneForNow tool present" || no "doneForNow tool present"
