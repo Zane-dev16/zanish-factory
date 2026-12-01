@@ -1,6 +1,7 @@
 import type {
   FactoryLedger,
   LedgerEvent,
+  LedgerReview,
   LedgerTask,
   TaskStatus,
 } from "./definitions.ts";
@@ -23,7 +24,7 @@ import {
  * Mapping: the head is the scope ledger conversation; a task's lane is its recorded worktree;
  * each factory task owns one `factory.task` anchor.
  */
-export type { LedgerBlocker, LedgerCheck, LedgerEvent, LedgerReview, LedgerTask, FactoryLedger, TaskStatus, TaskSize } from "./definitions.ts";
+export type { LedgerBlocker, LedgerCheck, LedgerEvent, LedgerReview, LedgerTask, FactoryLedger, ReviewAxis, TaskStatus, TaskSize } from "./definitions.ts";
 export { DurableUnavailableError, INSTALL_LINE, closeStores, resolveScopeDir, runInScope, storeFor, storePath };
 
 export type LedgerSnapshot = FactoryLedger;
@@ -61,6 +62,27 @@ function clone<T>(value: T): T {
   }
 }
 
+/** Keep only well-formed two-axis verdicts; a malformed axis is dropped, never repaired. */
+function normalizeReview(review: LedgerReview | null): void {
+  if (!review) return;
+  // Reviews written before the two-axis gate have no `standards`/`spec`; they stay absent so
+  // `checkColdReview` refuses them instead of treating a legacy combined `ok` as approval. A
+  // malformed axis is dropped for the same reason: without both axes with findings, no approval.
+  for (const axis of ["standards", "spec"] as const) {
+    const value = review[axis];
+    if (value === undefined) continue;
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      typeof value.ok !== "boolean" ||
+      typeof value.findings !== "string" ||
+      value.findings.trim().length === 0
+    ) {
+      review[axis] = undefined;
+    }
+  }
+}
+
 /**
  * A ledger written by an earlier factory may lack `authorSessionId`, `review`, `baseBranch`, or
  * `lane`, and may still carry deleted legacy keys (`dispatched`, `worktreePath`, `sessions`,
@@ -72,6 +94,7 @@ function normalizeTask(task: LedgerTask): void {
   if (task.lane === undefined) task.lane = null;
   if (typeof task.authorSessionId !== "string") task.authorSessionId = null;
   if (task.review === undefined) task.review = null;
+  normalizeReview(task.review);
   const legacy: LedgerTask & { dispatched?: unknown; worktreePath?: unknown; sessions?: unknown; approvals?: unknown } = task;
   delete legacy.dispatched;
   delete legacy.worktreePath;
