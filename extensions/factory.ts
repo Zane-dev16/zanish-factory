@@ -2169,6 +2169,21 @@ export default function factory(pi: ExtensionAPI): void {
       let wasPresent = false;
       let removal = "";
       let removed = false;
+      type ResourceStatus = "deleted" | "already-absent" | "preserved" | "skipped" | "not-applicable" | "failed";
+      const resources: {
+        worktree: { status: ResourceStatus; detail?: string };
+        registration: { status: ResourceStatus; detail?: string };
+        localBranch: { status: ResourceStatus; detail?: string };
+        remoteBranch: { status: ResourceStatus; detail?: string };
+        trackingRef: { status: ResourceStatus; detail?: string };
+      } = {
+        worktree: { status: target ? "failed" : "not-applicable" },
+        registration: { status: target ? "failed" : "not-applicable" },
+        localBranch: { status: "not-applicable" },
+        remoteBranch: { status: "not-applicable" },
+        trackingRef: { status: "not-applicable" },
+      };
+      const failures: string[] = [];
       if (target) {
         if (!isWorktreePathSafe(target))
           return textResult(`Refused: invalid worktree path "${target}".`, { taskId: params.taskId });
@@ -2181,23 +2196,118 @@ export default function factory(pi: ExtensionAPI): void {
           const dir = safeQuote(ctx.cwd);
           const wt = safeQuote(target);
           const outcome = await ctx.executeTool("bash", {
-            // Prune after remove so a stale registration for an already-gone path is cleaned too.
-            command: `git -C '${dir}' worktree remove --force '${wt}' 2>&1; git -C '${dir}' worktree prune 2>&1`,
+            // Prune after remove so a stale registration for an already-gone path is cleaned too,
+            // then check git worktree list --porcelain to prove the registration is actually gone.
+            command: [
+              `RM_OUT=$(git -C '${dir}' worktree remove --force '${wt}' 2>&1); RM_CODE=$?`,
+              `PRUNE_OUT=$(git -C '${dir}' worktree prune 2>&1); PRUNE_CODE=$?`,
+              `LIST_OUT=$(git -C '${dir}' worktree list --porcelain 2>&1); LIST_CODE=$?`,
+              `REG_PRESENT=0`,
+              `if [ "$LIST_CODE" = "0" ]; then`,
+              `  if printf '%s\\n' "$LIST_OUT" | grep -Fxq -- "worktree ${wt}"; then REG_PRESENT=1; fi`,
+              `fi`,
+              `printf 'CLEAN_WT:%s:%s:%s:%s\\n' "$RM_CODE" "$PRUNE_CODE" "$LIST_CODE" "$REG_PRESENT"`,
+              `[ -n "$RM_OUT" ] && printf '%s\\n' "$RM_OUT"`,
+              `[ -n "$PRUNE_OUT" ] && printf '%s\\n' "$PRUNE_OUT"`,
+            ].join("\n"),
           });
-          removal = toolText(outcome).trim();
+          const rawOutcome = toolText(outcome);
+          const wtMarker = /^CLEAN_WT:(\d+):(\d+):(\d+):([01])$/m.exec(rawOutcome);
+          removal = rawOutcome.replace(/^CLEAN_WT:\d+:\d+:\d+:[01]\r?\n?/m, "").trim();
           notes.push(removal || "worktree removal attempted");
           removed = !fs.existsSync(target);
+          if (outcome?.isError === true) {
+            resources.worktree = { status: "failed", detail: removal || "bash tool returned error during worktree removal" };
+            resources.registration = { status: "failed", detail: "bash tool returned error during worktree prune" };
+            failures.push(`worktree(${resources.worktree.detail})`);
+          } else {
+            resources.worktree = removed
+              ? { status: wasPresent ? "deleted" : "already-absent" }
+              : { status: "failed", detail: `directory still present at ${target}` };
+            if (!removed) failures.push(`worktree(still present at ${target})`);
+            if (wtMarker) {
+              const pruneCode = Number(wtMarker[2]);
+              const listCode = Number(wtMarker[3]);
+              const regPresent = wtMarker[4] === "1";
+              if (listCode !== 0 || pruneCode !== 0 || regPresent) {
+                const detail = regPresent
+                  ? `worktree registration for ${target} survived git worktree prune`
+                  : pruneCode !== 0
+                    ? `git worktree prune exited ${pruneCode}`
+                    : `git worktree list exited ${listCode}`;
+                resources.registration = { status: "failed", detail };
+                failures.push(`registration(${detail})`);
+              } else {
+                resources.registration = { status: "deleted" };
+              }
+            } else if (removed) {
+              // Non-git test stubs (e.g. laneStub) answer remove without emitting CLEAN_WT.
+              resources.registration = { status: "deleted" };
+            } else {
+              resources.registration = { status: "failed", detail: "worktree removal did not complete" };
+            }
+          }
           // After a merged task's worktree is gone, delete its local lane branch and any surviving
           // remote lane branch on `origin` (whether the PR was merged by the head without
           // `--delete-branch` or merged externally by a human). Non-merged tasks keep both branches
           // so unmerged work is preserved.
-          if (removed && task?.status === "merged" && lane && lane.path === target && lane.branch) {
+          const isMergedOwnLane = task?.status === "merged" && lane && lane.path === target && lane.branch;
+          if (lane && lane.path === target && lane.branch && task && task.status !== "merged") {
+            resources.localBranch = { status: "preserved", detail: `task is ${task.status}` };
+            resources.remoteBranch = { status: "preserved", detail: `task is ${task.status}` };
+            resources.trackingRef = { status: "preserved", detail: `task is ${task.status}` };
+          } else if (isMergedOwnLane && (!removed || resources.registration.status === "failed")) {
+            resources.localBranch = { status: "skipped", detail: "worktree still present or registered" };
+            resources.remoteBranch = { status: "skipped", detail: "worktree still present or registered" };
+            resources.trackingRef = { status: "skipped", detail: "worktree still present or registered" };
+          } else if (isMergedOwnLane) {
             const br = safeQuote(lane.branch);
             const branchOut = await ctx.executeTool("bash", {
-              command: `if git -C '${dir}' show-ref --verify --quiet 'refs/heads/${br}'; then git -C '${dir}' branch -D '${br}' 2>&1; fi`,
+              command: [
+                `if git -C '${dir}' show-ref --verify --quiet 'refs/heads/${br}'; then`,
+                `  DEL_OUT=$(git -C '${dir}' branch -D '${br}' 2>&1); DEL_CODE=$?`,
+                `  if git -C '${dir}' show-ref --verify --quiet 'refs/heads/${br}'; then STILL=1; else STILL=0; fi`,
+                `  printf 'CLEAN_LOCAL:%s:%s:%s\\n' "present" "$DEL_CODE" "$STILL"`,
+                `  [ -n "$DEL_OUT" ] && printf '%s\\n' "$DEL_OUT"`,
+                `else`,
+                `  SHOW_ERR=$(git -C '${dir}' rev-parse --git-dir 2>&1); GIT_CODE=$?`,
+                `  if [ "$GIT_CODE" = "0" ]; then`,
+                `    printf 'CLEAN_LOCAL:absent:0:0\\n'`,
+                `  else`,
+                `    printf 'CLEAN_LOCAL:error:%s:1\\n' "$GIT_CODE"`,
+                `    [ -n "$SHOW_ERR" ] && printf '%s\\n' "$SHOW_ERR"`,
+                `  fi`,
+                `fi`,
+              ].join("\n"),
             });
-            const brNote = toolText(branchOut).trim();
+            const rawBranch = toolText(branchOut);
+            const localMarker = /^CLEAN_LOCAL:(present|absent|error):(\d+):([01])$/m.exec(rawBranch);
+            const brNote = rawBranch.replace(/^CLEAN_LOCAL:(?:present|absent|error):\d+:[01]\r?\n?/m, "").trim();
             if (brNote) notes.push(brNote);
+            if (branchOut?.isError === true) {
+              const detail = brNote || `bash tool returned error deleting local branch ${lane.branch}`;
+              resources.localBranch = { status: "failed", detail };
+              failures.push(`local-branch(${detail})`);
+            } else if (!localMarker) {
+              const detail = `could not verify local branch ${lane.branch} deletion (no status marker)`;
+              resources.localBranch = { status: "failed", detail };
+              failures.push(`local-branch(${detail})`);
+            } else {
+              const kind = localMarker[1];
+              const delCode = Number(localMarker[2]);
+              const stillPresent = localMarker[3] === "1";
+              if (kind === "absent") {
+                resources.localBranch = { status: "already-absent" };
+              } else if (kind === "present" && delCode === 0 && !stillPresent) {
+                resources.localBranch = { status: "deleted" };
+              } else {
+                const detail = brNote
+                  ? `local branch ${lane.branch} could not be deleted: ${brNote.replace(/\s+/g, " ")}`
+                  : `local branch ${lane.branch} still exists (exit ${delCode})`;
+                resources.localBranch = { status: "failed", detail };
+                failures.push(`local-branch(${detail})`);
+              }
+            }
             const remoteOut = await ctx.executeTool("bash", {
               command: [
                 `if git -C '${dir}' remote get-url origin >/dev/null 2>&1; then`,
@@ -2205,25 +2315,108 @@ export default function factory(pi: ExtensionAPI): void {
                 `  if [ "$LS_CODE" = "0" ]; then`,
                 `    DEL_OUT=$(git -C '${dir}' push origin --delete 'refs/heads/${br}' 2>&1); DEL_CODE=$?`,
                 `    if [ "$DEL_CODE" = "0" ]; then`,
-                `      printf 'Deleted remote branch origin/${br}.\\n'`,
-                `      git -C '${dir}' update-ref -d 'refs/remotes/origin/${br}' 2>/dev/null || true`,
+                `      VER_OUT=$(git -C '${dir}' ls-remote --exit-code --heads origin 'refs/heads/${br}' 2>&1); VER_CODE=$?`,
+                `      if [ "$VER_CODE" = "2" ]; then`,
+                `        printf 'Deleted remote branch origin/${br}.\\n'`,
+                `        if git -C '${dir}' show-ref --verify --quiet 'refs/remotes/origin/${br}'; then`,
+                `          if git -C '${dir}' update-ref -d 'refs/remotes/origin/${br}' 2>&1; then`,
+                `            printf 'CLEAN_REMOTE:deleted:pruned\\n'`,
+                `          else`,
+                `            printf 'CLEAN_REMOTE:deleted:prune-failed\\n'`,
+                `          fi`,
+                `        else`,
+                `          printf 'CLEAN_REMOTE:deleted:already-absent\\n'`,
+                `        fi`,
+                `      else`,
+                `        printf 'Remote branch origin/${br} delete verification failed (ls-remote exit %s): %s\\n' "$VER_CODE" "$(printf '%s' "$VER_OUT" | tr '\\n' ' ' | sed 's/  */ /g')"`,
+                `        printf 'CLEAN_REMOTE:failed:skipped\\n'`,
+                `      fi`,
                 `    else`,
                 `      printf 'Remote branch origin/${br} could not be deleted: %s\\n' "$(printf '%s' "$DEL_OUT" | tr '\\n' ' ' | sed 's/  */ /g')"`,
+                `      printf 'CLEAN_REMOTE:failed:skipped\\n'`,
                 `    fi`,
-                `  elif [ "$LS_CODE" != "2" ]; then`,
-                `    printf 'Remote branch origin/${br} check failed: %s\\n' "$(printf '%s' "$LS_OUT" | tr '\\n' ' ' | sed 's/  */ /g')"`,
-                `  elif git -C '${dir}' show-ref --verify --quiet 'refs/remotes/origin/${br}'; then`,
-                `    git -C '${dir}' update-ref -d 'refs/remotes/origin/${br}' 2>/dev/null || true`,
+                `  elif [ "$LS_CODE" = "2" ]; then`,
+                `    if git -C '${dir}' show-ref --verify --quiet 'refs/remotes/origin/${br}'; then`,
+                `      if git -C '${dir}' update-ref -d 'refs/remotes/origin/${br}' 2>&1; then`,
+                `        printf 'CLEAN_REMOTE:already-absent:pruned\\n'`,
+                `      else`,
+                `        printf 'CLEAN_REMOTE:already-absent:prune-failed\\n'`,
+                `      fi`,
+                `    else`,
+                `      printf 'CLEAN_REMOTE:already-absent:already-absent\\n'`,
+                `    fi`,
+                `  else`,
+                `    printf 'Remote branch origin/${br} check failed (exit %s): %s\\n' "$LS_CODE" "$(printf '%s' "$LS_OUT" | tr '\\n' ' ' | sed 's/  */ /g')"`,
+                `    printf 'CLEAN_REMOTE:failed:skipped\\n'`,
                 `  fi`,
+                `else`,
+                `  printf 'CLEAN_REMOTE:no-origin:not-applicable\\n'`,
                 `fi`,
               ].join("\n"),
             });
-            const remoteNote = toolText(remoteOut).trim();
+            const rawRemote = toolText(remoteOut);
+            const remoteMarker = /^CLEAN_REMOTE:(deleted|already-absent|no-origin|failed):(pruned|already-absent|prune-failed|skipped|not-applicable)$/m.exec(
+              rawRemote,
+            );
+            const remoteNote = rawRemote
+              .replace(
+                /^CLEAN_REMOTE:(?:deleted|already-absent|no-origin|failed):(?:pruned|already-absent|prune-failed|skipped|not-applicable)\r?\n?/m,
+                "",
+              )
+              .trim();
             if (remoteNote) notes.push(remoteNote);
+            if (remoteOut?.isError === true) {
+              const detail = remoteNote || `bash tool returned error checking/deleting remote branch origin/${lane.branch}`;
+              resources.remoteBranch = { status: "failed", detail };
+              resources.trackingRef = { status: "skipped", detail: "remote cleanup errored" };
+              failures.push(`remote-branch(${detail})`);
+            } else if (!remoteMarker) {
+              const detail = `ambiguous remote cleanup result for origin/${lane.branch} (no status marker)`;
+              resources.remoteBranch = { status: "failed", detail };
+              resources.trackingRef = { status: "skipped", detail };
+              failures.push(`remote-branch(${detail})`);
+            } else {
+              const rState = remoteMarker[1];
+              const tState = remoteMarker[2];
+              if (rState === "deleted") {
+                resources.remoteBranch = { status: "deleted" };
+              } else if (rState === "already-absent") {
+                resources.remoteBranch = { status: "already-absent" };
+              } else if (rState === "no-origin") {
+                resources.remoteBranch = { status: "not-applicable", detail: "no origin remote" };
+              } else {
+                const detail = remoteNote || `remote branch origin/${lane.branch} could not be verified or deleted`;
+                resources.remoteBranch = { status: "failed", detail };
+                failures.push(`remote-branch(${detail})`);
+              }
+              if (tState === "pruned") {
+                resources.trackingRef = { status: "deleted" };
+              } else if (tState === "already-absent") {
+                resources.trackingRef = { status: "already-absent" };
+              } else if (tState === "not-applicable") {
+                resources.trackingRef = { status: "not-applicable" };
+              } else if (tState === "skipped") {
+                resources.trackingRef = { status: "skipped" };
+              } else {
+                const detail = `stale tracking ref refs/remotes/origin/${lane.branch} could not be pruned`;
+                resources.trackingRef = { status: "failed", detail };
+                failures.push(`tracking-ref(${detail})`);
+              }
+            }
           }
         } else {
           notes.push(`Remove worktree manually: git worktree remove --force '${safeQuote(target)}'`);
           removed = !fs.existsSync(target);
+          resources.worktree = removed
+            ? { status: "already-absent" }
+            : { status: "failed", detail: `no bash tool; directory still present at ${target}` };
+          resources.registration = { status: "failed", detail: "no bash tool to prune worktree registration" };
+          failures.push("no-bash(cannot verify worktree registration or delete branches)");
+          if (task?.status === "merged" && lane && lane.path === target && lane.branch) {
+            resources.localBranch = { status: "failed", detail: "no bash tool to delete local branch" };
+            resources.remoteBranch = { status: "failed", detail: "no bash tool to delete remote branch" };
+            resources.trackingRef = { status: "failed", detail: "no bash tool to prune tracking ref" };
+          }
         }
       } else if (task) {
         notes.push(`No lane recorded for "${params.taskId}"; nothing to remove.`);
@@ -2232,7 +2425,13 @@ export default function factory(pi: ExtensionAPI): void {
         notes.push(
           `Cleanup incomplete for "${params.taskId}": the lane at ${target} is still present after git worktree remove --force.${removal ? ` Output: ${removal.split("\n").slice(-2).join("\n")}` : ""}`,
         );
-      const released = !target || removed;
+      else if (task && target && failures.length > 0)
+        notes.push(`Cleanup incomplete for "${params.taskId}": ${failures.join("; ")}.`);
+      const released = !target || (removed && failures.length === 0);
+      const resourceSummary = target
+        ? `Resources: worktree=${resources.worktree.status}, registration=${resources.registration.status}, localBranch=${resources.localBranch.status}, remoteBranch=${resources.remoteBranch.status}, trackingRef=${resources.trackingRef.status}.`
+        : "";
+      if (resourceSummary) notes.push(resourceSummary);
       if (task && task.status !== "merged")
         notes.push(
           released
@@ -2246,10 +2445,13 @@ export default function factory(pi: ExtensionAPI): void {
             : `Task "${params.taskId}" merged. Resources were not released.`,
         );
       else notes.push(`Unknown task "${params.taskId}".`);
-      // The ledger keeps the lane record with the truth: removed only once the path is gone, dead
-      // (incomplete) when it survived removal. The recorded lane still points at the path, so a
-      // later runCheck refuses instead of silently measuring the scope dir.
+      // The ledger keeps the lane record with the truth: removed only once every applicable
+      // resource (worktree directory, git worktree registration, and for merged tasks the local
+      // branch, origin remote branch, and tracking ref) is verified released; dead (incomplete)
+      // whenever any part failed. The recorded lane still points at the path, so a later runCheck
+      // refuses instead of silently measuring the scope dir.
       if (task && target) {
+        const failureText = failures.length > 0 ? failures.join("; ") : removal.split("\n").slice(-2).join(" ");
         const event = released
           ? {
               kind: "cleanup",
@@ -2259,7 +2461,7 @@ export default function factory(pi: ExtensionAPI): void {
           : {
               kind: "cleanup",
               commit: task.commit,
-              note: `incomplete lane=${target} tip=${tip ?? "unknown"}: ${removal.split("\n").slice(-2).join(" ").slice(0, 200)}`,
+              note: `incomplete lane=${target} tip=${tip ?? "unknown"}: ${failureText.slice(0, 200)}`,
             };
         await updateTask(
           ctx.cwd,
@@ -2271,7 +2473,15 @@ export default function factory(pi: ExtensionAPI): void {
           { event },
         );
       }
-      return textResult(notes.join(" "), { taskId: params.taskId, lane: target, removed });
+      return textResult(notes.join(" "), {
+        taskId: params.taskId,
+        lane: target,
+        removed,
+        released,
+        incomplete: Boolean(target && !released),
+        resources,
+        failures,
+      });
     },
   }));
 
