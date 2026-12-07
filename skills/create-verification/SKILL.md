@@ -1,40 +1,41 @@
 ---
 name: create-verification
-description: Generate a project-local verification skill that drives the app the way a user does. Model-invoked when head finds no `.pi/skills/verify-<app>/`.
+description: >-
+  Generates and proves a project-local verification skill at .pi/skills/verify-<app>/SKILL.md
+  that drives the real running application like a user. Use during /setup-factory Task Zero or when
+  no .pi/skills/verify-* skill exists yet. Do not use to initialize factory config or hooks (use
+  /setup-factory) or for routine coding tasks.
 ---
 
-# Create verification
+# Create Verification Skill (Task Zero)
 
-Head checks for `.pi/skills/verify-<app>/` first. If it exists, use it. If missing, task zero is to generate it, then prove it before handing over.
+Generate `.pi/skills/verify-<app>/SKILL.md` only if no `.pi/skills/verify-*` exists yet; if one exists, use it directly.
 
-## Interview the repo, not the user
+## 1. Interview the Repo (Not the User)
+Inspect the codebase first; ask the user only what cannot be observed:
+- **Surface:** Primary user-facing surface (web UI, CLI/TUI, API, library) plus secondary surfaces.
+- **Run command:** Exact documented start command, ports, env vars, seed data, and auth.
+- **Drive harness:** Reuse existing harnesses first (Playwright, Cypress, PTY helpers, curl scripts); otherwise pick a generic recipe (browser/CDP, PTY/tmux, HTTP).
+- **Evidence:** What proves real execution (screenshots, transcripts, response bodies, logs, exit codes, DB state).
+- **Isolation:** Note whether two instances can run side by side (ports, data dirs).
 
-Answer from the codebase. Ask the user only what you cannot observe.
+If the checkout fails to build or start as-is, fix or report that first—never write a skill against a broken base.
 
-- **Surface:** what does a user touch? Web UI, CLI/TUI, API, library? Pick the primary one, note the rest.
-- **Run command:** how does the app start locally? Prefer the repo's own documented command. Note ports, env vars, seed data, auth.
-- **Drive harness:** how can an agent drive it? Existing harnesses first: Playwright/Cypress specs, PTY helpers, curl-able endpoints. Only then pick a generic recipe (browser/CDP for web, tmux/PTY for CLI/TUI, plain HTTP for services).
-- **Evidence:** what proves it worked? Screenshots, transcripts, response bodies, logs, exit codes, DB state.
-- **Isolation:** can two instances run side by side (ports, data dirs)? If not, say so in the generated skill.
+## 2. Generate `.pi/skills/verify-<app>/SKILL.md`
+Write the skill with zero placeholders and follow these authoring constraints:
+- **Frontmatter:** `name: verify-<app>` and a third-person `description` naming the app, surface, when to use it, and when not to use it.
+- **Progressive disclosure:** Keep `SKILL.md` under 200 lines; place feature details strictly one level deep under `features/*.md` using forward-slash paths.
+- **Required sections:**
+  - **Launch:** Exact start command, readiness signal (log line, port, prompt), and teardown.
+  - **Doctor:** One read-only sanity check confirming the instance is worth driving.
+  - **Drive:** Real commands/selectors from this repo (prefer stable handles like ARIA labels, routes, or CLI flags over coordinates).
+  - **Evidence:** What to capture and where proof artifacts persist.
+  - **Cleanup:** Tear down only what the run created; never kill by process name. Proof artifacts must survive teardown.
 
-If the checkout does not build or start as-is, fix that first or report it precisely. A skill written against a broken base teaches wrong steps.
+## 3. Seed `features/` (1 Level Deep)
+Create `.pi/skills/verify-<app>/features/` with one file per top feature (top 3–5 from routes, commands, menus, or docs). Each file states: what it is, how a user reaches it, how to drive it with the harness, and the observable end state that proves it works.
 
-## Generate the skill
+Explicitly state in `SKILL.md` that skill-relative references (`features/*.md`) resolve against the parent directory of `SKILL.md`—never against the verifier’s working tree or worktree—because `.pi/` is gitignored.
 
-Write `.pi/skills/verify-<app>/SKILL.md` with frontmatter (`name: verify-<app>`, description naming app, surface, and when to use it) and these sections, grounded in what the interview found, no placeholders:
-
-- **Launch:** exact start command, how to tell it is ready (log line, port answering, prompt), teardown.
-- **Doctor:** one read-only check answering "is this instance worth driving?"
-- **Drive:** harness recipe with real selectors/commands from this repo, not examples. Prefer stable handles (ARIA labels, routes, prompt strings) over coordinates.
-- **Evidence:** what to capture and where it goes. Drive the real user path, capture action plus resulting state, verify side effects alongside what is visible.
-- **Cleanup:** tear down what the run created. Never kill by process name. Proof artifacts survive teardown.
-
-## Seed the features map
-
-Create `.pi/skills/verify-<app>/features/` with one file per top feature (top 3-5 from routes, commands, menus, docs). Each file answers: what it is, how a user reaches it, how to drive it with the harness, what end state proves it works.
-
-In `SKILL.md`, state that skill-relative references (such as `features/*.md`) resolve against the skill directory (the parent of `SKILL.md`), never against the verifier's task lane or working directory, because `.pi/` is gitignored and absent from lanes.
-
-## Prove it before handing over
-
-Run the generated instructions once on one feature: launch, doctor, drive, evidence, cleanup. Confirm the evidence still exists after cleanup. Fix what fails. Never-executed counts as draft, not a deliverable.
+## 4. Prove Before Handing Over
+Execute the generated skill end to end on one feature (`Launch -> Doctor -> Drive -> Evidence -> Cleanup`). Verify proof artifacts survive cleanup and fix anything that fails. Never-executed instructions are a draft, not a deliverable.
