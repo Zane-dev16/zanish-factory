@@ -174,24 +174,66 @@ try {
   const st0 = await h.tools.get("commitStatus").execute("t1", {}, null, null, ctx);
   check(st0.details.ready === false && st0.content[0].text.includes("NOT RUN"), "commitStatus flags NOT RUN before check");
 
-  // Dirty tracked tree fails runCheck
+  // Dirty tracked tree fails fast without running check command; dryRun runs without stamping
+  fs.writeFileSync(path.join(repo, "scripts", "prove.sh"), "#!/usr/bin/env bash\necho ran >> ran.log\necho ok\n", { mode: 0o755 });
+  runGit(repo, ["add", "scripts/prove.sh"]);
+  runGit(repo, ["commit", "-m", "chore(demo-app): log prove runs"]);
+  const shaLog = runGit(repo, ["rev-parse", "HEAD"]).stdout.trim();
+
   fs.writeFileSync(path.join(repo, "README.md"), "# dirty\n");
   const chkDirty = await h.tools.get("runCheck").execute("t2", {}, null, null, ctx);
-  check(chkDirty.details.ok === false && chkDirty.details.clean === false, "runCheck fails on dirty tracked tree");
+  check(chkDirty.details.ok === false && chkDirty.details.clean === false && chkDirty.details.refused === true, "runCheck fails fast on dirty tracked tree");
+  check(!fs.existsSync(path.join(repo, "ran.log")), "dirty-tree runCheck does not execute check command");
 
-  // Clean tree passes runCheck
+  const chkDry = await h.tools.get("runCheck").execute("t2b", { dryRun: true }, null, null, ctx);
+  check(chkDry.details.ok === true && chkDry.details.dryRun === true && fs.existsSync(path.join(repo, "ran.log")), "runCheck dryRun runs without stamping SQLite");
+  fs.unlinkSync(path.join(repo, "ran.log"));
+
+  // recordReview refuses dirty working tree by default
+  const revDirty = await h.tools.get("recordReview").execute(
+    "t2c",
+    { commit: shaLog, standards: { ok: true, findings: "ok" }, spec: { ok: true, findings: "ok" } },
+    null,
+    null,
+    ctx,
+  );
+  check(revDirty.details.ok === false && revDirty.details.refused === true, "recordReview refuses dirty working tree by default");
+
+  // Untracked source file also marks tree dirty (while .pi/ stays excluded)
   runGit(repo, ["checkout", "--", "README.md"]);
+  fs.writeFileSync(path.join(repo, "new_untracked.ts"), "export const x = 1;\n");
+  const chkUntracked = await h.tools.get("runCheck").execute("t2d", {}, null, null, ctx);
+  check(chkUntracked.details.ok === false && chkUntracked.details.refused === true, "untracked source file marks tree dirty");
+  fs.unlinkSync(path.join(repo, "new_untracked.ts"));
+
+  // Clean tree passes runCheck (restore pure exit-0 prove.sh)
+  fs.writeFileSync(path.join(repo, "scripts", "prove.sh"), "#!/usr/bin/env bash\necho ok\n", { mode: 0o755 });
+  runGit(repo, ["add", "scripts/prove.sh"]);
+  runGit(repo, ["commit", "-m", "chore(demo-app): restore clean prove script"]);
+  const shaClean = runGit(repo, ["rev-parse", "HEAD"]).stdout.trim();
   const chkOk = await h.tools.get("runCheck").execute("t3", {}, null, null, ctx);
-  check(chkOk.details.ok === true && chkOk.details.sha === sha1, "runCheck passes on clean tree and stamps exact SHA");
+  check(chkOk.details.ok === true && chkOk.details.sha === shaClean, "runCheck passes on clean tree and stamps exact SHA");
 
   // CRITICAL FLEXIBILITY RULE: commitStatus is ready WITHOUT requiring a reviewer
   const st1 = await h.tools.get("commitStatus").execute("t4", {}, null, null, ctx);
   check(st1.details.ready === true && st1.content[0].text.includes("none recorded (optional)"), "commitStatus is ready without forcing a reviewer");
 
+  // allowDirty records a non-passing draft verdict (never stamps PASS)
+  fs.writeFileSync(path.join(repo, "README.md"), "# draft\n");
+  const revDraft = await h.tools.get("recordReview").execute(
+    "t4b",
+    { commit: shaClean, standards: { ok: true, findings: "ok" }, spec: { ok: true, findings: "ok" }, allowDirty: true },
+    null,
+    null,
+    ctx,
+  );
+  check(revDraft.details.ok === false && revDraft.content[0].text.includes("tree=DIRTY"), "recordReview allowDirty stores non-passing draft verdict");
+  runGit(repo, ["checkout", "--", "README.md"]);
+
   // Optional review validation & recording
   const revBad = await h.tools.get("recordReview").execute(
     "t5",
-    { commit: sha1, standards: { ok: true, findings: "   " }, spec: { ok: true, findings: "ok" } },
+    { commit: shaClean, standards: { ok: true, findings: "   " }, spec: { ok: true, findings: "ok" } },
     null,
     null,
     ctx,
@@ -201,7 +243,7 @@ try {
   const revOk = await h.tools.get("recordReview").execute(
     "t6",
     {
-      commit: sha1,
+      commit: shaClean,
       standards: { ok: true, findings: "clean: checked scripts/prove.sh:1" },
       spec: { ok: true, findings: "initial demo app complete" },
       verify: { ok: true, findings: "ran prove.sh exit 0" },
@@ -211,7 +253,9 @@ try {
     null,
     ctx,
   );
-  check(revOk.details.ok === true && revOk.details.sha === sha1, "recordReview stamps passing two-axis review");
+  check(revOk.details.ok === true && revOk.details.sha === shaClean, "recordReview stamps passing two-axis review");
+  const stVerified = await h.tools.get("commitStatus").execute("t6b", {}, null, null, ctx);
+  check(stVerified.details.ready === true && stVerified.content[0].text.includes("verify=PASS"), "commitStatus displays verify=PASS on verified reviews");
 
   // New commit invalidates BOTH check and review (anti-staleness)
   fs.writeFileSync(path.join(repo, "README.md"), "# v2\n");

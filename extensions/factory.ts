@@ -130,6 +130,11 @@ function resolveCommit(cwd: string, ref: string): string | null {
   return res.ok && res.stdout ? res.stdout : null;
 }
 
+function isTreeClean(cwd: string): { clean: boolean; dirtyOutput: string } {
+  const status = git(cwd, ["status", "--porcelain", "--untracked-files=normal", "--", ".", ":(exclude).pi"]);
+  return { clean: status.ok && status.stdout === "", dirtyOutput: status.stdout };
+}
+
 function resolveBaseRef(cwd: string): string {
   const head = git(cwd, ["symbolic-ref", "refs/remotes/origin/HEAD"]);
   if (head.ok && head.stdout && resolveCommit(cwd, head.stdout)) return head.stdout;
@@ -486,10 +491,11 @@ export default function factory(pi: ExtensionAPI): void {
     name: "runCheck",
     label: "Run repo check",
     description:
-      "Run the configured check command from .pi/factory.json on a clean git tree and stamp the exact HEAD SHA in SQLite.",
+      "Run the configured check command from .pi/factory.json on a clean git tree and stamp the exact HEAD SHA in SQLite. Fails fast on dirty trees unless dryRun is true.",
     parameters: Type.Object({
       cwd: Type.Optional(Type.String({ minLength: 1, description: "Directory or worktree to run in (defaults to project root)" })),
       timeoutSeconds: Type.Optional(Type.Number({ minimum: 1, description: "Timeout in seconds (default 900)" })),
+      dryRun: Type.Optional(Type.Boolean({ description: "Run check without stamping SQLite or requiring a clean tree" })),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const scopeDir = ctx.cwd;
@@ -506,8 +512,19 @@ export default function factory(pi: ExtensionAPI): void {
         return textResult(`Refused: ${runCwd} does not exist.`, { ok: false });
       }
       const sha = resolveCommit(runCwd, "HEAD") ?? "no-commit";
-      const status = git(runCwd, ["status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude).pi"]);
-      const clean = status.ok && status.stdout === "";
+      const { clean, dirtyOutput } = isTreeClean(runCwd);
+      const dryRun = params.dryRun === true;
+      if (!clean && !dryRun) {
+        const preview = dirtyOutput
+          .split(/\r?\n/)
+          .filter((l) => l.trim())
+          .slice(0, 5)
+          .join(", ");
+        return textResult(
+          `Refused: working tree is dirty in ${runCwd} (tree dirty; commit changes first or pass dryRun: true).${preview ? `\nDirty paths: ${preview}` : ""}`,
+          { ok: false, clean: false, sha, refused: true },
+        );
+      }
       const timeoutMs = (typeof params.timeoutSeconds === "number" ? params.timeoutSeconds : 900) * 1000;
       const proc = spawnSync("bash", ["-c", command], { cwd: runCwd, encoding: "utf8", timeout: timeoutMs });
       const timedOut = proc.error && (proc.error as any).code === "ETIMEDOUT";
@@ -517,6 +534,12 @@ export default function factory(pi: ExtensionAPI): void {
         : `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`.trim();
       const summary = output.split(/\r?\n/).filter((l) => l.trim()).slice(-6).join("\n").slice(0, 400);
       const ok = exitCode === 0 && clean && sha !== "no-commit";
+      if (dryRun) {
+        return textResult(
+          `Dry-run check ${exitCode === 0 ? "PASS" : "FAIL"} at ${sha} (exit ${exitCode}, tree ${clean ? "clean" : "dirty"}, not stamped) in ${runCwd}.${summary ? `\n${summary}` : ""}`,
+          { sha, command, cwd: runCwd, exitCode, ok: exitCode === 0, clean, dryRun: true, summary },
+        );
+      }
       const record: CheckRecord = {
         sha,
         command,
@@ -539,7 +562,7 @@ export default function factory(pi: ExtensionAPI): void {
     name: "recordReview",
     label: "Record optional cold review",
     description:
-      "Optionally record a two-axis (standards + spec, plus optional verify) cold review on an exact commit SHA. Only call when you chose to run a reviewer.",
+      "Optionally record a two-axis (standards + spec, plus optional verify) cold review on a clean exact commit SHA. Only call when you chose to run a reviewer.",
     parameters: Type.Object({
       commit: Type.String({ minLength: 1, description: "Exact commit SHA reviewed" }),
       standards: reviewAxisSchema("Standards axis: no comments, dead code, tests, named shapes, Fowler smells, commit protocol"),
@@ -548,6 +571,7 @@ export default function factory(pi: ExtensionAPI): void {
       reviewerSessionId: Type.Optional(Type.String({ minLength: 1, description: "Reviewer subagent run/session id" })),
       summary: Type.Optional(Type.String({ description: "Optional short summary" })),
       cwd: Type.Optional(Type.String({ minLength: 1, description: "Worktree path if commit lives in a worktree" })),
+      allowDirty: Type.Optional(Type.Boolean({ description: "Record a non-passing draft review on a dirty tree" })),
     }),
     async execute(_id: string, params: any, _signal?: any, _onUpdate?: any, ctx: any = null) {
       const scopeDir = ctx.cwd;
@@ -564,12 +588,22 @@ export default function factory(pi: ExtensionAPI): void {
       if (!stdFindings || !specFindings) {
         return textResult("Refused: both standards and spec require non-empty findings/evidence.", { ok: false });
       }
+      const head = resolveCommit(runCwd, "HEAD");
+      const { clean } = isTreeClean(runCwd);
+      const allowDirty = params.allowDirty === true;
+      const dirtyBlock = !clean && (sha === head || params.verify?.ok === true);
+      if (dirtyBlock && !allowDirty) {
+        return textResult(
+          `Refused: working tree is dirty in ${runCwd}; commit changes before recording an exact-SHA review (or pass allowDirty: true for a non-passing draft review).`,
+          { ok: false, clean: false, refused: true },
+        );
+      }
       const standards: ReviewAxis = { ok: params.standards.ok === true, findings: stdFindings.slice(0, 800) };
       const spec: ReviewAxis = { ok: params.spec.ok === true, findings: specFindings.slice(0, 800) };
       const verify: ReviewAxis | undefined = params.verify
         ? { ok: params.verify.ok === true, findings: String(params.verify.findings ?? "").trim().slice(0, 800) }
         : undefined;
-      const ok = standards.ok && spec.ok && (verify ? verify.ok : true);
+      const ok = standards.ok && spec.ok && (verify ? verify.ok : true) && !dirtyBlock;
       const record: ReviewRecord = {
         sha,
         ok,
@@ -581,7 +615,7 @@ export default function factory(pi: ExtensionAPI): void {
         createdAt: new Date().toISOString(),
       };
       saveReview(scopeDir, record);
-      const axes = `standards=${standards.ok ? "PASS" : "FAIL"} spec=${spec.ok ? "PASS" : "FAIL"}${verify ? ` verify=${verify.ok ? "PASS" : "FAIL"}` : ""}`;
+      const axes = `standards=${standards.ok ? "PASS" : "FAIL"} spec=${spec.ok ? "PASS" : "FAIL"}${verify ? ` verify=${verify.ok ? "PASS" : "FAIL"}` : ""}${dirtyBlock ? " tree=DIRTY" : ""}`;
       return textResult(`Recorded review at ${sha}: ${ok ? "PASS" : "FAIL"} (${axes}).`, record);
     },
   });
@@ -630,7 +664,8 @@ export default function factory(pi: ExtensionAPI): void {
         reviewLine = `STALE (${lastRev.ok ? "PASS" : "FAIL"} at ${lastRev.sha.slice(0, 7)}, HEAD is now ${head.slice(0, 7)})`;
         failures.push(`review is stale (${lastRev.sha.slice(0, 7)} != ${head.slice(0, 7)})`);
       } else if (lastRev.ok) {
-        reviewLine = `PASS at ${lastRev.sha.slice(0, 7)} (standards=PASS, spec=PASS)`;
+        const axes = `standards=PASS, spec=PASS${lastRev.verify?.ok ? ", verify=PASS" : ""}`;
+        reviewLine = `PASS at ${lastRev.sha.slice(0, 7)} (${axes})`;
       } else {
         const failedAxes = [
           !lastRev.standards.ok ? "STANDARDS" : null,
