@@ -24,6 +24,7 @@ Generate 3–5 ranked hypotheses before editing code. Each must predict an obser
 ## 5. Fix the Shared Root Cause + Regression Test
 - Turn the minimized repro into a failing regression test at the **real seam** where callers hit the bug (watch it fail first).
 - Fix the shared root cause—never patch one symptom site while leaving callers broken.
+- Keep the fix focused on the root cause—never bundle unrelated refactors into a bug-fix commit.
 - Re-run both the regression test and the original un-minimized repro loop; confirm green.
 
 ## 6. Clean Up
