@@ -1,7 +1,7 @@
 {
   "name": "zanish-factory",
-  "version": "0.1.0",
-  "description": "Autonomous software workspace operated through Pi.",
+  "version": "0.2.0",
+  "description": "Ultra-thin Pi software factory for launching typed, multiplayer agent teams with structured engineering principles and exact-commit honesty.",
   "license": "MIT",
   "author": "Irell Zane",
   "repository": {
@@ -18,9 +18,8 @@
     "pi-extension",
     "factory",
     "subagents",
-    "worktree",
-    "code-review",
-    "durable"
+    "multiplayer",
+    "code-review"
   ],
   "engines": {
     "node": ">=22.19.0"
@@ -29,14 +28,10 @@
   "pi": {
     "extensions": ["./extensions/factory.ts"],
     "agents": ["./agents"],
-    "skills": ["./skills/create-verification", "./skills/addressing-blockers"]
+    "skills": ["./skills/create-verification"]
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
-  },
-  "dependencies": {
-    "@earendil-works/pi-durable": "1.6.0"
   }
 }
