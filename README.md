@@ -28,13 +28,19 @@ Zero runtime npm dependencies (uses Node’s built-in `node:sqlite`), zero force
 
 ## Install
 
-Install directly from GitHub with Pi (zero `npm install` dependencies):
+Install from npm with Pi (zero runtime dependencies):
+
+```bash
+pi install npm:zanish-factory
+```
+
+Or install directly from GitHub:
 
 ```bash
 pi install https://github.com/Zane-dev16/zanish-factory
 ```
 
-*(Also supports `pi install git:github.com/Zane-dev16/zanish-factory`, or `pi install -l https://github.com/Zane-dev16/zanish-factory` for project-local install.)*
+*(Pass `-l` for project-local install, e.g. `pi install -l npm:zanish-factory`.)*
 
 Or install from a local clone (for editing `principles/` or developing the extension):
 
