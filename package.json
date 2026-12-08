@@ -25,6 +25,15 @@
     "node": ">=22.19.0"
   },
   "type": "module",
+  "files": [
+    "extensions",
+    "principles",
+    "agents",
+    "skills",
+    "scripts",
+    "README.md",
+    "LICENSE"
+  ],
   "pi": {
     "extensions": ["./extensions/factory.ts"],
     "agents": ["./agents"],
