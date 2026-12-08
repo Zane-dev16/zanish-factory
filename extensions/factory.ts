@@ -408,6 +408,13 @@ function reviewAxisSchema(description: string) {
   );
 }
 
+function isSubagentSession(ctx: any): boolean {
+  const sm = ctx?.sessionManager;
+  const sessionName = sm?.getSessionName?.();
+  if (typeof sessionName === "string" && /#[0-9a-f]{8}$/i.test(sessionName)) return true;
+  return ctx?.hasUI === false && Boolean(sm?.getHeader?.()?.parentSession);
+}
+
 export default function factory(pi: ExtensionAPI): void {
   let modeOn = false;
   let lastCtx: any = null;
@@ -464,13 +471,14 @@ export default function factory(pi: ExtensionAPI): void {
     else if (!modeOn && ctx?.cwd && factoryExists(ctx.cwd) && ACTIVATING.some((r) => r.test(text))) setMode(true, ctx);
   });
 
-  pi.on("before_agent_start", (event: any) => {
+  pi.on("before_agent_start", (event: any, ctx: any) => {
     const sections = event?.systemPromptOptions?.sections;
-    if (!modeOn) {
+    const activeCtx = ctx ?? lastCtx;
+    if (!modeOn || isSubagentSession(activeCtx)) {
       if (sections && typeof sections === "object") delete sections.factory;
       return;
     }
-    const cwd = lastCtx?.cwd;
+    const cwd = activeCtx?.cwd;
     if (!cwd || !factoryExists(cwd)) return;
     let configRaw: string;
     try {
@@ -661,8 +669,14 @@ export default function factory(pi: ExtensionAPI): void {
       if (!lastRev) {
         reviewLine = "none recorded (optional)";
       } else if (head && lastRev.sha !== head) {
-        reviewLine = `STALE (${lastRev.ok ? "PASS" : "FAIL"} at ${lastRev.sha.slice(0, 7)}, HEAD is now ${head.slice(0, 7)})`;
-        failures.push(`review is stale (${lastRev.sha.slice(0, 7)} != ${head.slice(0, 7)})`);
+        if (lastRev.ok) {
+          reviewLine = `STALE (PASS at ${lastRev.sha.slice(0, 7)}, HEAD is now ${head.slice(0, 7)}; optional for HEAD)`;
+        } else if (git(runCwd, ["merge-base", "--is-ancestor", lastRev.sha, head]).ok) {
+          reviewLine = `STALE (FAIL at ${lastRev.sha.slice(0, 7)}, ancestor of HEAD ${head.slice(0, 7)})`;
+          failures.push(`review failed on ancestor ${lastRev.sha.slice(0, 7)}`);
+        } else {
+          reviewLine = `STALE (FAIL at ${lastRev.sha.slice(0, 7)}, not on HEAD ${head.slice(0, 7)} lineage)`;
+        }
       } else if (lastRev.ok) {
         const axes = `standards=PASS, spec=PASS${lastRev.verify?.ok ? ", verify=PASS" : ""}`;
         reviewLine = `PASS at ${lastRev.sha.slice(0, 7)} (${axes})`;

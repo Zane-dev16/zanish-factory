@@ -157,6 +157,42 @@ try {
   for (const fn of h.handlers.get("input") ?? []) fn({ text: "start factory", source: "user" }, ctx);
   check(JSON.parse(fs.readFileSync(cfgPath, "utf8")).mode === "on", '"start factory" persists mode=on');
 
+  const childPersistedCtx = {
+    ...ctx,
+    hasUI: false,
+    sessionManager: {
+      ...ctx.sessionManager,
+      getHeader: () => ({ parentSession: "/tmp/parent.jsonl" }),
+    },
+  };
+  const childSections = {};
+  for (const fn of h.handlers.get("before_agent_start") ?? []) fn({ systemPromptOptions: { sections: childSections } }, childPersistedCtx);
+  check(childSections.factory === undefined, "before_agent_start skips head.md injection in persisted subagent session");
+
+  const childMemCtx = {
+    ...ctx,
+    hasUI: false,
+    sessionManager: {
+      ...ctx.sessionManager,
+      getSessionName: () => "builder#a1b2c3d4",
+    },
+  };
+  const childMemSections = {};
+  for (const fn of h.handlers.get("before_agent_start") ?? []) fn({ systemPromptOptions: { sections: childMemSections } }, childMemCtx);
+  check(childMemSections.factory === undefined, "before_agent_start skips head.md injection in in-memory subagent session");
+
+  const forkedTuiCtx = {
+    ...ctx,
+    hasUI: true,
+    sessionManager: {
+      ...ctx.sessionManager,
+      getHeader: () => ({ parentSession: "/tmp/parent.jsonl" }),
+    },
+  };
+  const forkedTuiSections = {};
+  for (const fn of h.handlers.get("before_agent_start") ?? []) fn({ systemPromptOptions: { sections: forkedTuiSections } }, forkedTuiCtx);
+  check(typeof forkedTuiSections.factory === "string" && forkedTuiSections.factory.includes("principles"), "before_agent_start still injects head.md in forked TUI session");
+
   // 5. Commit guard + exact-SHA check + optional review + staleness
   fs.writeFileSync(path.join(repo, "README.md"), "# demo\n");
   runGit(repo, ["add", "README.md", "scripts/prove.sh"]);
@@ -271,6 +307,12 @@ try {
 
   // Partial-axis review failure keeps ready: false even when check passes on sha2
   await h.tools.get("runCheck").execute("t8", {}, null, null, ctx);
+  const stOlderPass = await h.tools.get("commitStatus").execute("t8b", {}, null, null, ctx);
+  check(
+    stOlderPass.details.ready === true && stOlderPass.content[0].text.includes("optional for HEAD"),
+    "older PASS review (sha != HEAD) does not block ready when HEAD check passes",
+  );
+
   const revFail = await h.tools.get("recordReview").execute(
     "t9",
     {
@@ -285,6 +327,40 @@ try {
   check(revFail.details.ok === false, "partial-axis failure stores ok=false");
   const stFail = await h.tools.get("commitStatus").execute("t10", {}, null, null, ctx);
   check(stFail.details.ready === false && stFail.content[0].text.includes("STANDARDS"), "commitStatus surfaces failing STANDARDS axis");
+
+  fs.writeFileSync(path.join(repo, "README.md"), "# v3\n");
+  runGit(repo, ["add", "README.md"]);
+  runGit(repo, ["commit", "-m", "docs(docs): advance head to v3"]);
+  await h.tools.get("runCheck").execute("t11", {}, null, null, ctx);
+  const stAncestorFail = await h.tools.get("commitStatus").execute("t12", {}, null, null, ctx);
+  check(
+    stAncestorFail.details.ready === false && stAncestorFail.content[0].text.includes("ancestor"),
+    "older FAIL review on HEAD ancestor still blocks ready",
+  );
+
+  const mainBranch = runGit(repo, ["branch", "--show-current"]).stdout.trim() || "master";
+  runGit(repo, ["checkout", "-b", "abandoned", shaClean]);
+  fs.writeFileSync(path.join(repo, "README.md"), "# abandoned\n");
+  runGit(repo, ["add", "README.md"]);
+  runGit(repo, ["commit", "-m", "docs(docs): abandoned branch commit"]);
+  const shaAbandoned = runGit(repo, ["rev-parse", "HEAD"]).stdout.trim();
+  await h.tools.get("recordReview").execute(
+    "t13",
+    {
+      commit: shaAbandoned,
+      standards: { ok: false, findings: "README.md:1 abandoned branch failure" },
+      spec: { ok: true, findings: "matches request" },
+    },
+    null,
+    null,
+    ctx,
+  );
+  runGit(repo, ["checkout", mainBranch]);
+  const stNonAncestorFail = await h.tools.get("commitStatus").execute("t14", {}, null, null, ctx);
+  check(
+    stNonAncestorFail.details.ready === true && stNonAncestorFail.content[0].text.includes("not on HEAD"),
+    "older FAIL review on abandoned non-ancestor branch does not block ready",
+  );
 
   if (oldGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
   else process.env.GIT_CONFIG_GLOBAL = oldGlobal;
