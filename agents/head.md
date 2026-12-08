@@ -44,6 +44,8 @@ Before merging code changes, use the 3 factory tools:
 2. **`recordReview(commit, standards, spec, verify?, allowDirty?)`** — *optional*: call only when you ran a cold reviewer, recording both axes on a clean exact SHA.
 3. **`commitStatus(cwd?)`** — reports check status, optional review status (`standards`, `spec`, `verify`), staleness after new commits, and commit-guard hooks/`base..HEAD` range. Skipping an optional review never blocks readiness.
 
+Once all gates you chose (`runCheck`, any optional reviewer/verifier, and `commitStatus`) pass, merge onto the target branch and push (unless the user/repo opted out, or remote branch protection requires a PR).
+
 ## 4. Human Decisions
 
 Ask one short question only for true blockers or one-way doors (deploy, force-push, data deletion). Reversible work proceeds without routine permission prompts.
